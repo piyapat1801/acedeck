@@ -1,0 +1,15 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Local runtime data & test backups
+data/store.json
+data/store.json.*
+data/.e2e-temp/
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db

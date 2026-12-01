@@ -1,0 +1,102 @@
+[
+  {
+    "id": "preset-acestream-api-all",
+    "name": "Ace Stream API /all",
+    "type": "acestream-api",
+    "url": "https://api.acestream.me/all?api_version=1.0&api_key=test_api_key",
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-acestream-api-sport",
+    "name": "Ace Stream API /search?query=sport",
+    "type": "acestream-api",
+    "url": "https://api.acestream.me/search?query=sport&api_version=1.0&api_key=test_api_key",
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-acestream-api-bein",
+    "name": "Ace Stream API /search?query=bein",
+    "type": "acestream-api",
+    "url": "https://api.acestream.me/search?query=bein&api_version=1.0&api_key=test_api_key",
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-acestreamid-root",
+    "name": "AceStreamID.com / (root)",
+    "type": "html",
+    "url": "https://acestreamid.com/",
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-search-ace-f1",
+    "name": "search-ace.stream ?query=f1",
+    "type": "html",
+    "url": "https://search-ace.stream/?query=f1",
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-search-ace-bein",
+    "name": "search-ace.stream ?query=bein",
+    "type": "html",
+    "url": "https://search-ace.stream/?query=bein",
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-search-ace-sky",
+    "name": "search-ace.stream ?query=sky",
+    "type": "html",
+    "url": "https://search-ace.stream/?query=sky",
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-iptv-org-th",
+    "name": "iptv-org Thailand M3U",
+    "type": "m3u",
+    "url": "https://iptv-org.github.io/iptv/countries/th.m3u",
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-iptv-org-sports",
+    "name": "iptv-org Sports M3U",
+    "type": "m3u",
+    "url": "https://iptv-org.github.io/iptv/categories/sports.m3u",
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-iptv-org-tha",
+    "name": "iptv-org Thai Language M3U",
+    "type": "m3u",
+    "url": "https://iptv-org.github.io/iptv/languages/tha.m3u",
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  }
+]
