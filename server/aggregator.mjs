@@ -4,6 +4,7 @@ import { fetch, fetchWithTimeout } from './fetch-polyfill.mjs';
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const SOURCE_TIMEOUT = 15_000;
+const MULTI_KEYWORD_SOURCE_TIMEOUT = 30_000;
 const PER_ATTEMPT_TIMEOUT = 8_000;
 
 /**
@@ -51,7 +52,11 @@ export async function fetchAllSources(sources) {
  */
 async function fetchSingleSource(source) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), SOURCE_TIMEOUT);
+  const timeoutMs =
+    source.type === 'acestream-api' && Array.isArray(source.keywords) && source.keywords.length > 0
+      ? MULTI_KEYWORD_SOURCE_TIMEOUT
+      : SOURCE_TIMEOUT;
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   if (timeout.unref) timeout.unref();
 
   try {
@@ -310,38 +315,69 @@ export async function searchAceStreamPublic(query) {
   }
 }
 
+function abortableDelay(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    if (timer.unref) timer.unref();
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
 async function fetchAceStreamApiMultiKeyword(baseUrl, keywords, signal) {
   const seen = new Set();
   const allItems = [];
   let succeededCount = 0;
+  let nextIdx = 0;
 
-  for (const kw of keywords) {
-    if (signal?.aborted) {
-      const abortErr = new Error('Request timed out');
-      abortErr.name = 'AbortError';
-      throw abortErr;
-    }
-    try {
-      const kwUrl = buildKeywordQueryUrl(baseUrl, kw);
-      const res = await fetchWithTimeout(kwUrl, {
-        signal,
-        headers: { 'User-Agent': BROWSER_UA, 'Accept': 'application/json' },
-      }, PER_ATTEMPT_TIMEOUT);
-      if (!res.ok) continue;
-      succeededCount++;
-      const data = await res.json();
-      const items = extractAceStreamApiItems(data);
-      for (const item of items) {
-        const key = item.cid || item.streamUrl || '';
-        if (key && !seen.has(key)) {
-          seen.add(key);
-          allItems.push(item);
+  const workerCount = Math.min(2, keywords.length);
+
+  async function worker() {
+    while (nextIdx < keywords.length) {
+      if (signal?.aborted) return;
+      const kw = keywords[nextIdx++];
+      try {
+        const kwUrl = buildKeywordQueryUrl(baseUrl, kw);
+        const res = await fetchWithTimeout(kwUrl, {
+          signal,
+          headers: { 'User-Agent': BROWSER_UA, 'Accept': 'application/json' },
+        }, PER_ATTEMPT_TIMEOUT);
+        if (!res.ok) continue;
+        succeededCount++;
+        const data = await res.json();
+        const items = extractAceStreamApiItems(data);
+        for (const item of items) {
+          const key = item.cid || item.streamUrl || '';
+          if (key && !seen.has(key)) {
+            seen.add(key);
+            allItems.push(item);
+          }
         }
+        if (nextIdx < keywords.length && !signal?.aborted) {
+          await abortableDelay(150, signal);
+        }
+      } catch {
+        if (signal?.aborted) return;
       }
-      await new Promise(r => setTimeout(r, 300));
-    } catch (err) {
-      if (signal?.aborted) throw err;
     }
+  }
+
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+  if (signal?.aborted) {
+    if (allItems.length > 0) {
+      return { status: 'ok', items: allItems };
+    }
+    const abortErr = new Error('Request timed out');
+    abortErr.name = 'AbortError';
+    throw abortErr;
   }
 
   if (succeededCount === 0 && allItems.length === 0) {

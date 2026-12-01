@@ -8,6 +8,8 @@ dist/
 data/store.json
 data/store.json.*
 data/.e2e-temp/
+data/.ui-harness-temp/
+tests/.tmp-*.mjs
 
 # Logs & OS files
 *.log

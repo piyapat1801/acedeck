@@ -15,7 +15,14 @@ import {
 } from '../shared/channel-rules.mjs';
 import { parseM3UText, extractFromHTMLText, buildKeywordQueryUrl } from '../server/aggregator.mjs';
 import { linkEventsToChannels } from '../server/schedule-fetcher.mjs';
-import { mergeExtracted, validateStorePayload, isValidHttpUrl } from '../server/index.mjs';
+import {
+  mergeExtracted,
+  validateStorePayload,
+  isValidHttpUrl,
+  isAllowedEngineHost,
+  isValidExternalHttpUrl,
+  migrateStoreIfNeeded,
+} from '../server/index.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = join(__dirname, '..');
@@ -92,6 +99,67 @@ async function main() {
     assert.equal(isValidHttpUrl('http://127.0.0.1:8080/live.m3u8'), true);
     assert.equal(isValidHttpUrl('file:///etc/passwd'), false);
     assert.equal(isValidHttpUrl('javascript:alert(1)'), false);
+  });
+
+  test('Security & Prototype Safety: reserved keys, engineHost allowlist, cloud metadata SSRF block, tags persistence', () => {
+    assert.equal(generateChannelKey('Constructor'), 'ch-constructor');
+    const channels = {};
+    mergeExtracted(channels, [
+      { cid: 'e'.repeat(40), name: 'Constructor', tags: ['Movies'], protocol: 'acestream', sourceId: 's1' },
+    ]);
+    assert.ok(Object.prototype.hasOwnProperty.call(channels, 'ch-constructor'));
+    assert.deepEqual(channels['ch-constructor'].ids[0].tags, ['Movies']);
+
+    assert.equal(isAllowedEngineHost('127.0.0.1'), true);
+    assert.equal(isAllowedEngineHost('192.168.1.50'), true);
+    assert.equal(isAllowedEngineHost('169.254.169.254'), false);
+    assert.equal(isAllowedEngineHost('evil.example.com'), false);
+    assert.equal(isValidExternalHttpUrl('http://169.254.169.254/latest/meta-data/'), false);
+    assert.equal(isValidExternalHttpUrl('https://example.com/stream.m3u8'), true);
+  });
+
+  test('Auto-Migration v2: splits "" key, re-categorizes channels, preserves manualCategory & custom sources', () => {
+    const legacy = {
+      settings: { engineHost: '127.0.0.1', enginePort: 6878, probeDurationSec: 10, autoPromote: true },
+      sources: [
+        { id: 'preset-acestream-api-sport', name: 'Old Sport', type: 'acestream-api', url: 'https://api.acestream.me/search?query=sport', enabled: true },
+        { id: 'custom-1', name: 'My Custom', type: 'm3u', url: 'https://example.com/my.m3u', enabled: true },
+      ],
+      channels: {
+        '': {
+          canonicalName: 'Broken',
+          category: 'international',
+          favorite: false,
+          manualCategory: null,
+          ids: [
+            { cid: 'a'.repeat(40), originalName: 'Матч! ТВ', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null },
+          ],
+        },
+        'ufc-old': {
+          canonicalName: 'UFC Fight Pass',
+          category: 'international',
+          favorite: false,
+          manualCategory: null,
+          ids: [{ cid: 'b'.repeat(40), originalName: 'UFC Fight Pass', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null }],
+        },
+        'manual-pinned': {
+          canonicalName: 'HBO HD',
+          category: 'international',
+          favorite: false,
+          manualCategory: 'thai',
+          ids: [{ cid: 'c'.repeat(40), originalName: 'HBO HD', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null }],
+        },
+      },
+      schedule: [],
+    };
+    const migrated = migrateStoreIfNeeded(legacy, null);
+    assert.equal(migrated.storeVersion, 2);
+    assert.equal(Object.prototype.hasOwnProperty.call(migrated.channels, ''), false);
+    assert.equal(migrated.channels['ufc-old'].category, 'combat');
+    assert.equal(migrated.channels['manual-pinned'].category, 'thai');
+    assert.ok(migrated.sources.some(s => s.id === 'custom-1'));
+    assert.equal(migrated.sources.some(s => s.id === 'preset-acestream-api-sport'), false);
+    assert.ok(migrated.sources.some(s => s.id === 'preset-acestream-api-combat'));
   });
 
   // ── P1-13: Curation & Categorizer regex fixes ──
@@ -277,6 +345,21 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
     assert.ok(out.includes('https://live.example.com/tpbs.m3u8'));
     assert.ok(out.includes(`http://127.0.0.1:6878/ace/getstream?infohash=${'a'.repeat(40)}`));
     assert.ok(out.includes(`http://127.0.0.1:6878/ace/getstream?id=${'b'.repeat(40)}`));
+    // Explicit content_id from acestream-api must NOT be misclassified as infohash
+    assert.equal(
+      m3u.isInfohashStream({
+        cid: 'f'.repeat(40),
+        protocol: 'acestream',
+        streamKind: 'content_id',
+        originalName: 'Explicit CID',
+        qualityTags: [],
+        sources: ['preset-acestream-api-all'],
+        isPrimary: true,
+        isPinned: false,
+        lastProbe: null,
+      }),
+      false
+    );
   });
 
   test('P0-4 & P1-15: storeReducer guards missing channelKey/bad cidIndex and clears old isPinned on PROMOTE', () => {

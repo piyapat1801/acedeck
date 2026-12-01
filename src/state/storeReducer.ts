@@ -123,6 +123,7 @@ export function storeReducer(state: AppState, action: Action): AppState {
       };
 
     case 'UPDATE_PROBE': {
+      if (!Object.prototype.hasOwnProperty.call(s.store.channels, action.channelKey)) return state;
       const existing = s.store.channels[action.channelKey];
       if (!existing || !Array.isArray(existing.ids)) return state;
       if (action.cidIndex < 0 || action.cidIndex >= existing.ids.length) return state;
@@ -143,6 +144,7 @@ export function storeReducer(state: AppState, action: Action): AppState {
       return s;
 
     case 'TOGGLE_FAVORITE': {
+      if (!Object.prototype.hasOwnProperty.call(s.store.channels, action.channelKey)) return state;
       const existing = s.store.channels[action.channelKey];
       if (!existing) return state;
       s.store.channels = {
@@ -153,6 +155,7 @@ export function storeReducer(state: AppState, action: Action): AppState {
     }
 
     case 'UPDATE_CHANNEL_BANNER': {
+      if (!Object.prototype.hasOwnProperty.call(s.store.channels, action.channelKey)) return state;
       const existing = s.store.channels[action.channelKey];
       if (!existing) return state;
       s.store.channels = {
@@ -163,6 +166,7 @@ export function storeReducer(state: AppState, action: Action): AppState {
     }
 
     case 'PIN_PRIMARY': {
+      if (!Object.prototype.hasOwnProperty.call(s.store.channels, action.channelKey)) return state;
       const existing = s.store.channels[action.channelKey];
       if (!existing || !Array.isArray(existing.ids)) return state;
       if (action.cidIndex < 0 || action.cidIndex >= existing.ids.length) return state;
@@ -176,6 +180,7 @@ export function storeReducer(state: AppState, action: Action): AppState {
     }
 
     case 'PROMOTE': {
+      if (!Object.prototype.hasOwnProperty.call(s.store.channels, action.channelKey)) return state;
       const existing = s.store.channels[action.channelKey];
       if (!existing || !Array.isArray(existing.ids)) return state;
       if (action.cidIndex < 0 || action.cidIndex >= existing.ids.length) return state;

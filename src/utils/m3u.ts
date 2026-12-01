@@ -7,7 +7,8 @@ export function isHLSStream(sid: StreamID): boolean {
 }
 
 export function isInfohashStream(sid: StreamID): boolean {
-  return sid.streamKind === 'infohash' || sid.sources.some(s => s.includes('acestream-api'));
+  if (sid.streamKind) return sid.streamKind === 'infohash';
+  return sid.sources.some(s => s.includes('acestream-api'));
 }
 
 export function buildStreamUrl(sid: StreamID, settings: Pick<Settings, 'engineHost' | 'enginePort'>): string {

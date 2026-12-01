@@ -158,6 +158,15 @@ export function normalizeChannelName(raw) {
   return { canonical, tags, isBackup };
 }
 
+const RESERVED_KEYS = new Set([
+  'constructor',
+  'prototype',
+  '__proto__',
+  'tostring',
+  'valueof',
+  'hasownproperty',
+]);
+
 /** Deterministic non-empty Unicode-safe channel key (prevents Cyrillic/CJK/Arabic collapsing into "") */
 export function generateChannelKey(canonical, fallbackSeed = '') {
   const slug = String(canonical || '')
@@ -166,7 +175,7 @@ export function generateChannelKey(canonical, fallbackSeed = '') {
     .replace(/[^\p{L}\p{N}]+/gu, '-')
     .replace(/(^-|-$)/g, '');
 
-  if (slug) return slug;
+  if (slug) return RESERVED_KEYS.has(slug) ? `ch-${slug}` : slug;
 
   const seed = String(fallbackSeed || canonical || 'unknown');
   let hash = 0;
@@ -257,14 +266,16 @@ export function curateChannel(channel) {
   };
 }
 
-/** Apply curation metadata (`tier`, `curationScore`) to every channel in a channels map. */
+/** Apply curation metadata (`category`, `tier`, `curationScore`) to every channel in a channels map. */
 export function curateChannelMap(channels, { purgeJunk = false } = {}) {
   const out = {};
   const stats = { total: 0, S: 0, A: 0, B: 0, junk: 0, purged: 0 };
 
   for (const [key, ch] of Object.entries(channels || {})) {
     stats.total++;
-    const { tier, curationScore } = curateChannel(ch);
+    const tags = Array.isArray(ch.ids) ? ch.ids.flatMap(i => i.tags || []) : [];
+    const category = ch.manualCategory || categorizeChannel(ch.canonicalName, tags);
+    const { tier, curationScore } = curateChannel({ ...ch, category });
     stats[tier]++;
 
     if (purgeJunk && tier === 'junk') {
@@ -274,6 +285,7 @@ export function curateChannelMap(channels, { purgeJunk = false } = {}) {
 
     out[key] = {
       ...ch,
+      category,
       tier,
       curationScore,
     };

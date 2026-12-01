@@ -1,6 +1,6 @@
 // ── Node 16 Fetch Polyfill ──
-// Node 18+ has global fetch and AbortSignal.timeout; Node 16 does not.
-// This module provides them using node-fetch@2 and AbortController.
+// Node 18+ has global fetch; Node 16 does not.
+// This module provides fetch and fetchWithTimeout using node-fetch@2 and AbortController.
 
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
@@ -10,18 +10,6 @@ if (typeof globalThis.fetch === 'function') {
   _fetch = globalThis.fetch;
 } else {
   _fetch = require('node-fetch');
-}
-
-/**
- * AbortSignal.timeout polyfill for Node 16.
- * Returns an AbortSignal that aborts after `ms` milliseconds, with optional cleanup.
- */
-function abortSignalTimeout(ms) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), ms);
-  if (timer.unref) timer.unref();
-  controller.signal.addEventListener?.('abort', () => clearTimeout(timer), { once: true });
-  return controller.signal;
 }
 
 /**
@@ -50,4 +38,4 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
   }
 }
 
-export { _fetch as fetch, abortSignalTimeout, fetchWithTimeout };
+export { _fetch as fetch, fetchWithTimeout };

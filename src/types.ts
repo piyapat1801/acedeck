@@ -24,6 +24,7 @@ export interface StreamID {
   availability?: number;
   originalName: string;
   qualityTags: string[];
+  tags?: string[];
   sources: string[];
   isPrimary: boolean;
   isPinned: boolean;
@@ -121,6 +122,7 @@ export interface Settings {
 }
 
 export interface AppStore {
+  storeVersion?: number;
   settings: Settings;
   sources: Source[];
   channels: Record<string, Channel>;
@@ -157,7 +159,9 @@ export interface DiscoverItem {
   protocol: 'acestream' | 'hls';
   streamKind?: 'content_id' | 'infohash';
   name: string;
+  originalName?: string;
   canonicalName: string;
+  qualityTags?: string[];
   category: CategoryKey;
   tier: CurationTier;
   curationScore: number;
@@ -165,6 +169,7 @@ export interface DiscoverItem {
   logoUrl?: string;
   inLibrary: boolean;
   channelKey?: string;
+  origin?: 'live' | 'library';
 }
 
 export interface DiscoverResponse {
@@ -257,13 +262,13 @@ export function generateDemoData(): { channels: Record<string, Channel>; schedul
     ch('thairath-tv', 'Thairath TV', 'thai', [
       { cid: 'de'.repeat(20), oname: 'Thairath TV 32', tags: [], score: 58 },
     ]),
-    ch('espn', 'ESPN', 'international', [
+    ch('espn', 'ESPN', 'sports', [
       { cid: 'ea'.repeat(20), oname: 'ESPN HD', tags: ['HD'], score: 74 },
     ]),
-    ch('fox-sports', 'Fox Sports', 'international', [
+    ch('fox-sports', 'Fox Sports', 'sports', [
       { cid: 'eb'.repeat(20), oname: 'Fox Sports 1 HD', tags: ['HD'], score: 60 },
     ]),
-    ch('eurosport', 'Eurosport', 'international', [
+    ch('eurosport', 'Eurosport', 'sports', [
       { cid: 'ec'.repeat(20), oname: 'Eurosport 1 HD', tags: ['HD'], score: 52 },
     ]),
     ch('ufc-fight-night', 'UFC Fight Night', 'combat', [

@@ -3,7 +3,7 @@
 // Leave running for browser-based verification.
 
 import { createServer } from 'node:http';
-import { readFileSync, writeFileSync, existsSync, copyFileSync, mkdirSync, unlinkSync } from 'node:fs';
+import { writeFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
@@ -140,10 +140,10 @@ function startMockEngine() {
 
 // ── Main ──
 async function main() {
-  // Reset store.json to point at mock engine
-  const storePath = join(PROJECT_ROOT, 'data', 'store.json');
-  const backupPath = join(PROJECT_ROOT, 'data', 'store.json.ui-backup');
-  if (existsSync(storePath)) copyFileSync(storePath, backupPath);
+  // Isolate UI harness data dir so real data/store.json is never touched
+  const tempDataDir = join(PROJECT_ROOT, 'data', '.ui-harness-temp');
+  if (!existsSync(tempDataDir)) mkdirSync(tempDataDir, { recursive: true });
+  const storePath = join(tempDataDir, 'store.json');
 
   const store = {
     settings: { engineHost: '127.0.0.1', enginePort: MOCK_ENGINE_PORT, probeDurationSec: 10, autoPromote: true },
@@ -157,23 +157,24 @@ async function main() {
   await startMockEngine();
 
   console.log('\n[info] Mock servers ready. Starting AceDeck...');
+  console.log(`[info] Isolated Data Dir: ${tempDataDir}`);
   console.log(`[info] Mock Source: ${MOCK_SOURCE_URL}`);
   console.log(`[info] Mock Engine: ${MOCK_ENGINE_URL}`);
   console.log(`[info] Use these URLs in the UI for testing.\n`);
 
-  // Start real AceDeck (server + vite)
+  // Start real AceDeck (server + vite) pointed at isolated temp data dir
   const child = spawn('npx', ['concurrently', '-n', 'server,client', '-c', 'blue,green',
     'node server/index.mjs', 'npx vite'], {
     cwd: PROJECT_ROOT,
+    env: { ...process.env, ACEDECK_DATA_DIR: tempDataDir },
     stdio: 'inherit',
     shell: true,
   });
 
   process.on('SIGINT', () => {
-    console.log('\n[cleanup] Restoring store.json...');
-    if (existsSync(backupPath)) {
-      copyFileSync(backupPath, storePath);
-      try { unlinkSync(backupPath); } catch {}
+    console.log('\n[cleanup] Cleaning up temporary UI harness data...');
+    if (existsSync(tempDataDir)) {
+      try { rmSync(tempDataDir, { recursive: true, force: true }); } catch {}
     }
     child.kill();
     process.exit(0);

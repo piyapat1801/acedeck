@@ -57,7 +57,7 @@ const LEAGUE_NETWORKS = {
     'Movistar LaLiga', 'DAZN LaLiga', 'beIN SPORTS', 'ESPN',
   ],
   Bundesliga: [
-    'Sky Sports', 'ESPN', 'DAZN', 'beIN SPORTS', 'PPTV', 'Sat.1',
+    'Sky Sports Football', 'ESPN', 'DAZN', 'beIN SPORTS', 'PPTV', 'Sat.1',
   ],
   SerieA: [
     'TNT Sports', 'CBS Sports', 'beIN SPORTS', 'DAZN', 'Paramount',
@@ -75,13 +75,13 @@ const LEAGUE_NETWORKS = {
     'Sky Sports Main Event', 'Sky Sports NFL', 'NFL Network', 'NBC', 'ESPN', 'CBS Sports', 'Fox Sports',
   ],
   NBA: [
-    'ESPN', 'TNT Sports', 'NBA TV', 'Sky Sports', 'beIN SPORTS',
+    'ESPN', 'TNT Sports', 'NBA TV', 'Sky Sports NBA', 'beIN SPORTS',
   ],
   Tennis: [
-    'Tennis Channel', 'Sky Sports', 'Eurosport', 'beIN SPORTS', 'ESPN',
+    'Tennis Channel', 'Sky Sports Tennis', 'Eurosport', 'beIN SPORTS', 'ESPN',
   ],
   Golf: [
-    'Golf Channel', 'Sky Sports', 'CBS Sports', 'NBC', 'ESPN', 'True Sports',
+    'Golf Channel', 'Sky Sports Golf', 'CBS Sports', 'NBC', 'ESPN', 'True Sports',
   ],
 };
 

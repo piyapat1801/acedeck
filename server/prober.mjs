@@ -4,6 +4,36 @@ import { fetch, fetchWithTimeout } from './fetch-polyfill.mjs';
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const HLS_MAX_BYTES = 64 * 1024;
+const BLOCKED_METADATA_HOSTS = new Set([
+  '169.254.169.254',
+  'metadata.google.internal',
+  'metadata.goog',
+]);
+
+function isSameOrigin(urlStr, baseOrigin) {
+  if (typeof urlStr !== 'string' || !baseOrigin) return false;
+  try {
+    return new URL(urlStr).origin === baseOrigin;
+  } catch {
+    return false;
+  }
+}
+
+function isBlockedMetadataUrl(urlStr) {
+  try {
+    const u = new URL(String(urlStr || '').trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return true;
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!host) return true;
+    return (
+      BLOCKED_METADATA_HOSTS.has(host) ||
+      host.startsWith('169.254.') ||
+      host.startsWith('::ffff:a9fe:')
+    );
+  } catch {
+    return true;
+  }
+}
 
 /**
  * Probe a single Ace Stream Content ID against the local engine.
@@ -13,6 +43,10 @@ const HLS_MAX_BYTES = 64 * 1024;
 export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', durationSec = 10, streamKind = 'content_id') {
   let commandUrl = null;
   const t0 = Date.now();
+  let engineOrigin = null;
+  try {
+    engineOrigin = new URL(engineUrl).origin;
+  } catch {}
 
   try {
     // 1. Start session with format=json.
@@ -38,10 +72,12 @@ export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', dura
 
         const foundStat = startData.stat_url ?? startData.response?.stat_url ?? null;
         const foundCmd = startData.command_url ?? startData.response?.command_url ?? null;
+        const safeStat = foundStat && isSameOrigin(foundStat, engineOrigin) ? foundStat : null;
+        const safeCmd = foundCmd && isSameOrigin(foundCmd, engineOrigin) ? foundCmd : null;
 
-        if (foundStat) {
-          statUrl = foundStat;
-          commandUrl = foundCmd;
+        if (safeStat) {
+          statUrl = safeStat;
+          commandUrl = safeCmd;
           activeParam = param;
           break;
         }
@@ -111,6 +147,10 @@ export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', dura
  * Probe an HLS/HTTP stream URL with a bounded 64KB body read (safe against infinite live TS streams).
  */
 export async function probeHLSUrl(streamUrl) {
+  if (isBlockedMetadataUrl(streamUrl)) {
+    return makeDeadResult('blocked');
+  }
+
   const t0 = Date.now();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8000);

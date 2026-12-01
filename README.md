@@ -1,0 +1,91 @@
+# AceDeck
+
+**AceDeck** คือศูนย์รวมจัดการและสตรีมช่องรายการสด (Live TV & Sports Aggregator) ที่รองรับทั้ง **HLS (`.m3u8`)** และ **Ace Stream P2P** พร้อมระบบคัดกรองคุณภาพอัตโนมัติ ตารางแข่งกีฬาสด และเครื่องเล่นวิดีโอในตัว
+
+---
+
+## Features / ความสามารถหลัก
+
+- **11 Curated Content Categories**: จัดหมวดหมู่ช่องอัตโนมัติ 11 หมวด (`ทั้งหมด`, `รายการโปรด`, `ฟุตบอล`, `beIN SPORTS`, `มวย / Combat`, `F1 & มอเตอร์สปอร์ต`, `กีฬาอื่นๆ`, `ช่องไทย`, `หนัง & บันเทิง`, `สารคดี & ข่าว`, `ต่างประเทศ`) พร้อมระบบจัดระดับคุณภาพ (Tier S / A / B) และกรองช่องขยะอัตโนมัติ
+- **Live Discover**: ค้นหาช่องสดแบบเรียลไทม์ทั้งจากคลังช่องในระบบและ Ace Stream Search API พร้อมเพิ่มเข้าคลังหรือเปิดดูได้ทันที
+- **12-League Live Sports Schedule**: ตารางการแข่งขันกีฬาสดอัตโนมัติครอบคลุม 12 ลีกหลัก (EPL, UCL, LaLiga, Bundesliga, Serie A, UEL, UFC, F1, NBA, NFL, Tennis, Golf) พร้อมจับคู่ช่องถ่ายทอดสดอัตโนมัติ
+- **Built-in `hls.js` Web Player**: เล่นสตรีม HLS ได้โดยตรงบนเบราว์เซอร์ทันทีโดยไม่ต้องติดตั้งโปรแกรมเสริม พร้อมปรับระดับความคมชัดและสถานะบัฟเฟอร์
+- **Ace Stream Auto-Failover & Prober**: ทดสอบความเสถียรของแต่ละ Stream ID (ความเร็ว, peers, startup latency) ให้คะแนนอัตโนมัติ และสลับไปยังสำรอง (Auto-Failover / Auto-Promote) เมื่อช่องหลักมีปัญหา
+- **shadcn/ui Zinc Dark UI**: อินเทอร์เฟซโทนมืดแบบโมเดิร์น ออกแบบด้วย React, Tailwind CSS และ Radix UI เน้นความคมชัดและใช้งานง่ายทั้งบนเดสก์ท็อปและหน้าจอขนาดเล็ก
+
+---
+
+## Requirements / สิ่งที่ต้องมี
+
+- **Node.js 16+** (แนะนำ Node.js 16.20+ หรือใหม่กว่า)
+- **Ace Stream Engine (Optional)**: สำหรับเล่นสตรีม P2P (`acestream://`) ต้องรัน Ace Stream Engine ภายในเครื่องที่ `127.0.0.1:6878` (สามารถปรับแก้ Host/Port ได้ในหน้า Settings)
+  - หมายเหตุ: สตรีมแบบ **HLS (`.m3u8`)** สามารถรับชมได้ทันทีในเบราว์เซอร์โดยไม่ต้องติดตั้ง Ace Stream Engine
+
+---
+
+## Quick Start / เริ่มต้นใช้งาน
+
+### 1. ติดตั้ง Dependencies
+
+```bash
+npm install
+```
+
+### 2. โหมดพัฒนา (Development)
+
+รันทั้ง Express Backend (port `3069`) และ Vite Frontend Dev Server (port `5173`) พร้อมกัน:
+
+```bash
+npm run dev
+```
+
+จากนั้นเปิดเบราว์เซอร์ไปที่ `http://localhost:5173`
+
+### 3. โหมด Production
+
+Build ฝั่ง Frontend แล้วรัน Backend เพื่อให้บริการทั้ง API และ Static Assets:
+
+```bash
+npm run build && npm start
+```
+
+จากนั้นเปิดเบราว์เซอร์ไปที่ `http://localhost:3069`
+
+---
+
+## Available Scripts / คำสั่งทั้งหมด
+
+| Script | คำอธิบาย |
+| --- | --- |
+| `npm run dev` | รัน Backend (`server/index.mjs`) และ Vite Dev Server พร้อมกัน |
+| `npm run build` | ตรวจสอบ TypeScript (`tsc --noEmit`) และ Build ไฟล์ Production ไปยัง `dist/` |
+| `npm start` | รันเซิร์ฟเวอร์ Backend (`node server/index.mjs`) |
+| `npm run typecheck` | ตรวจสอบ TypeScript ทั้งโปรเจกต์โดยไม่สร้างไฟล์ |
+| `npm run test:unit` | รัน Unit Tests สำหรับตรรกะจัดหมวดหมู่, จัดเกรด และทำความสะอาดชื่อช่อง |
+| `npm run test:e2e:api` | รัน Backend E2E API Tests กับ Mock Source & Mock Ace Stream Engine |
+| `npm test` | รันชุดตรวจสอบทั้งหมด (`typecheck` + `test:unit` + `test:e2e:api`) |
+
+---
+
+## Architecture Overview / โครงสร้างโปรเจกต์
+
+```text
+acedeck/
+├── shared/                     # กฎการจัดการช่องที่ใช้ร่วมกันระหว่าง Backend และ Frontend
+│   ├── channel-rules.mjs       # Normalization, Categorization, Quality Tags, Junk Filter, Curation Tier
+│   └── channel-rules.d.mts     # TypeScript type definitions สำหรับ shared rules
+├── server/                     # Node.js / Express Backend API (port 3069)
+│   ├── index.mjs               # REST API, Store persistence (data/store.json), Discover, CORS & Validation
+│   ├── aggregator.mjs          # ดึงและรวมแหล่งสตรีม (M3U, HTML, JSON, Ace Stream API) พร้อม Deduplication
+│   ├── prober.mjs              # ทดสอบความเสถียรของ HLS และ Ace Stream (TTFB, speed, peers, auto-stop)
+│   ├── schedule-fetcher.mjs    # ดึงตารางการแข่งขัน 12 ลีกและจับคู่กับช่องในคลัง
+│   ├── fetch-polyfill.mjs      # Fetch helper ที่รองรับ Node 16+ พร้อม timeout
+│   └── verified-presets.json   # รายการแหล่งสตรีมแนะนำเริ่มต้น
+├── src/                        # React 18 + TypeScript + Vite + Tailwind CSS Frontend
+│   ├── App.tsx                 # Main application shell และ orchestration
+│   ├── types.ts                # Core TypeScript interfaces และ Demo Data generator
+│   ├── state/storeReducer.ts   # Pure state reducer สำหรับจัดการ store และตัวกรอง UI
+│   ├── utils/                  # M3U builder, client-side curation, API helpers
+│   └── components/             # UI Components (Channel Cards, Web Player, Discover, Schedule, Modals, shadcn/ui)
+└── tests/                      # Unit tests, E2E backend test suite และ UI mock harness
+```

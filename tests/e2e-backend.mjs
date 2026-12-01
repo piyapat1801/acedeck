@@ -3,7 +3,7 @@
 // Run: npm run test:e2e:api
 
 import { createServer } from 'node:http';
-import { readFileSync, writeFileSync, existsSync, copyFileSync, mkdirSync, unlinkSync, rmSync } from 'node:fs';
+import { writeFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -34,7 +34,6 @@ let backendProcess = null;
 let mockSourceServer = null;
 let mockEngineServer = null;
 let tempDataDir = null;
-let backupStorePath = null;
 
 const BACKEND_PORT = 13069;
 const MOCK_SOURCE_PORT = 13070;
@@ -633,15 +632,30 @@ async function testSecurityAndValidation() {
   });
   assert(badEngine.status === 400, 'POST /api/probe rejects external engineUrl SSRF with 400', `status=${badEngine.status}`);
 
-  // 4. Disallowed CORS origin receives no Access-Control-Allow-Origin header
+  // 4. Disallowed CORS / CSRF origin is explicitly rejected with HTTP 403
   const corsRes = await nodeFetch(`${BACKEND_URL}/api/presets`, {
     headers: { Origin: 'https://evil.example.com' },
   });
   assert(
-    !corsRes.headers.get('access-control-allow-origin'),
-    'CORS blocks untrusted external origins',
-    `acao=${corsRes.headers.get('access-control-allow-origin')}`
+    corsRes.status === 403 && !corsRes.headers.get('access-control-allow-origin'),
+    'CSRF/CORS blocks untrusted external origins with HTTP 403',
+    `status=${corsRes.status}, acao=${corsRes.headers.get('access-control-allow-origin')}`
   );
+
+  // 4b. Cross-origin state-mutating POST /api/store/curate rejected with 403
+  const csrfPost = await nodeFetch(`${BACKEND_URL}/api/store/curate`, {
+    method: 'POST',
+    headers: { Origin: 'https://evil.example.com', 'Content-Type': 'text/plain' },
+    body: 'purge',
+  });
+  assert(csrfPost.status === 403, 'CSRF blocks cross-origin POST /api/store/curate with 403', `status=${csrfPost.status}`);
+
+  // 4c. Cloud metadata SSRF on /api/probe rejected with 400
+  const metaProbe = await fetchJSON(`${BACKEND_URL}/api/probe`, {
+    method: 'POST',
+    body: JSON.stringify({ streamUrl: 'http://169.254.169.254/latest/meta-data/' }),
+  });
+  assert(metaProbe.status === 400, 'SSRF blocks cloud metadata URL in /api/probe with 400', `status=${metaProbe.status}`);
 
   // 5. Localhost CORS origin allowed
   const okCors = await nodeFetch(`${BACKEND_URL}/api/presets`, {
@@ -731,14 +745,6 @@ async function main() {
     if (mockEngineServer) {
       mockEngineServer.close();
       console.log('  Mock engine server closed');
-    }
-
-    // Restore store.json from backup
-    const storePath = join(PROJECT_ROOT, 'data', 'store.json');
-    if (backupStorePath && existsSync(backupStorePath)) {
-      copyFileSync(backupStorePath, storePath);
-      try { unlinkSync(backupStorePath); } catch {}
-      console.log('  Restored store.json from backup');
     }
 
     // Clean temp data dir
