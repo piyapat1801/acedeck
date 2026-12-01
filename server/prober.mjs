@@ -1,8 +1,9 @@
 // ── AceDeck Prober — Real Ace Stream Engine Telemetry + HLS Prober ──
 
-import { fetch, abortSignalTimeout } from './fetch-polyfill.mjs';
+import { fetch, fetchWithTimeout } from './fetch-polyfill.mjs';
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const HLS_MAX_BYTES = 64 * 1024;
 
 /**
  * Probe a single Ace Stream Content ID against the local engine.
@@ -15,44 +16,47 @@ export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', dura
 
   try {
     // 1. Start session with format=json.
-    // Try preferred param first (infohash vs id), then auto-fallback to the other
-    // if the engine responds with "failed to load content" / no stat_url.
+    // Try preferred param first (infohash vs id), then auto-fallback to the other.
     const primaryParam = streamKind === 'infohash' ? 'infohash' : 'id';
     const secondaryParam = primaryParam === 'infohash' ? 'id' : 'infohash';
 
     let statUrl = null;
     let activeParam = primaryParam;
+    let lastErr = null;
 
     for (const param of [primaryParam, secondaryParam]) {
-      const startRes = await fetch(
-        `${engineUrl}/ace/getstream?${param}=${cid}&format=json`,
-        { signal: abortSignalTimeout(5000) }
-      );
-      if (!startRes.ok) {
-        if (param === secondaryParam) return await fallbackByteProbe(cid, engineUrl, durationSec, primaryParam);
-        continue;
-      }
-
-      let startData;
       try {
-        startData = await startRes.json();
-      } catch {
-        if (param === secondaryParam) return await fallbackByteProbe(cid, engineUrl, durationSec, primaryParam);
-        continue;
-      }
+        const startRes = await fetchWithTimeout(
+          `${engineUrl}/ace/getstream?${param}=${cid}&format=json`,
+          {},
+          5000
+        );
+        if (!startRes.ok) continue;
 
-      const foundStat = startData.stat_url ?? startData.response?.stat_url ?? null;
-      const foundCmd = startData.command_url ?? startData.response?.command_url ?? null;
+        const startData = await startRes.json().catch(() => null);
+        if (!startData) continue;
 
-      if (foundStat) {
-        statUrl = foundStat;
-        commandUrl = foundCmd;
-        activeParam = param;
-        break;
+        const foundStat = startData.stat_url ?? startData.response?.stat_url ?? null;
+        const foundCmd = startData.command_url ?? startData.response?.command_url ?? null;
+
+        if (foundStat) {
+          statUrl = foundStat;
+          commandUrl = foundCmd;
+          activeParam = param;
+          break;
+        }
+      } catch (err) {
+        lastErr = err;
+        // Try next param before giving up
       }
     }
 
     if (!statUrl) {
+      if (lastErr && !commandUrl) {
+        // Only fall back to byte probe if engine was reachable; otherwise return timeout/error
+        const isTimeout = lastErr?.name === 'AbortError' || lastErr?.name === 'TimeoutError';
+        if (isTimeout) return makeDeadResult('timeout');
+      }
       return await fallbackByteProbe(cid, engineUrl, durationSec, activeParam);
     }
 
@@ -63,7 +67,7 @@ export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', dura
 
     for (let tick = 0; tick < durationSec; tick++) {
       try {
-        const statRes = await fetch(statUrl, { signal: abortSignalTimeout(3000) });
+        const statRes = await fetchWithTimeout(statUrl, {}, 3000);
         const stat = await statRes.json();
         samples.push(stat);
 
@@ -81,28 +85,21 @@ export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', dura
         samples.push({ status: 'poll_error', speed_down: 0, peers: 0 });
       }
 
-      await delay(1000);
+      if (tick < durationSec - 1) {
+        await delay(1000);
+      }
     }
 
-    return calculateScore(samples, startupMs, Date.now() - t0);
+    return calculateScore(samples, startupMs);
 
   } catch (err) {
-    return {
-      score: 0,
-      rating: 'dead',
-      startupMs: null,
-      avgSpeedKbps: 0,
-      peakSpeedKbps: 0,
-      peers: 0,
-      rebufferCount: 0,
-      finalStatus: err?.name === 'TimeoutError' ? 'timeout' : 'error',
-      testedAt: new Date().toISOString(),
-    };
+    const isTimeout = err?.name === 'AbortError' || err?.name === 'TimeoutError';
+    return makeDeadResult(isTimeout ? 'timeout' : 'error');
   } finally {
     // 3. MANDATORY teardown — ALWAYS stop the P2P session
     if (commandUrl) {
       try {
-        await fetch(`${commandUrl}?method=stop`, { signal: abortSignalTimeout(3000) });
+        await fetchWithTimeout(`${commandUrl}?method=stop`, {}, 3000);
       } catch {
         // Best-effort — swallow errors
       }
@@ -111,34 +108,62 @@ export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', dura
 }
 
 /**
- * Probe an HLS/HTTP stream URL.
- * Fetches the playlist, checks for valid #EXTM3U content, and measures TTFB.
- * Returns the same TelemetryResult shape as probeStream().
+ * Probe an HLS/HTTP stream URL with a bounded 64KB body read (safe against infinite live TS streams).
  */
 export async function probeHLSUrl(streamUrl) {
   const t0 = Date.now();
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  if (timeout.unref) timeout.unref();
 
   try {
     const res = await fetch(streamUrl, {
-      signal: abortSignalTimeout(8000),
+      signal: controller.signal,
       headers: { 'User-Agent': BROWSER_UA },
     });
 
     const ttfb = Date.now() - t0;
 
     if (!res.ok) {
+      controller.abort();
       return makeDeadResult(`HTTP ${res.status}`);
     }
 
-    const text = await res.text();
+    // Read up to 64KB safely so direct infinite TS streams never OOM
+    let text = '';
+    if (res.body && typeof res.body[Symbol.asyncIterator] === 'function') {
+      const chunks = [];
+      let total = 0;
+      let capped = false;
+      try {
+        for await (const chunk of res.body) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          const remaining = HLS_MAX_BYTES - total;
+          if (buf.length >= remaining) {
+            chunks.push(buf.subarray(0, remaining));
+            total += remaining;
+            capped = true;
+            break;
+          }
+          chunks.push(buf);
+          total += buf.length;
+        }
+      } catch (readErr) {
+        if (!capped) throw readErr;
+      } finally {
+        if (capped) controller.abort();
+      }
+      text = Buffer.concat(chunks).toString('utf-8');
+    } else {
+      text = (await res.text()).slice(0, HLS_MAX_BYTES);
+    }
+
     const isValidM3U = text.includes('#EXTM3U') || text.includes('#EXT-X-');
 
     if (!isValidM3U) {
-      // Could be a direct TS stream — still count as reachable but score lower
-      let score = 25;
-      if (ttfb <= 500) score += 10;
+      // Non-M3U8 response: keep score strictly < 30 to stay consistent with rating: 'dead'
       return {
-        score,
+        score: ttfb <= 500 ? 25 : 15,
         rating: 'dead',
         startupMs: ttfb,
         avgSpeedKbps: 0,
@@ -150,13 +175,12 @@ export async function probeHLSUrl(streamUrl) {
       };
     }
 
-    // Score based on TTFB latency
-    let score = 30; // reachable + valid M3U
+    let score = 30;
     if (ttfb <= 300) score += 40;
     else if (ttfb <= 800) score += 30;
     else if (ttfb <= 1500) score += 20;
     else if (ttfb <= 3000) score += 10;
-    score += 15; // baseline for no measurable rebuffers
+    score += 15;
 
     const rating = score >= 70 ? 'smooth' : score >= 30 ? 'unstable' : 'dead';
 
@@ -173,19 +197,24 @@ export async function probeHLSUrl(streamUrl) {
     };
 
   } catch (err) {
-    return makeDeadResult(err?.name === 'AbortError' ? 'timeout' : 'error');
+    const isTimeout = err?.name === 'AbortError' || err?.name === 'TimeoutError';
+    return makeDeadResult(isTimeout ? 'timeout' : 'error');
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
 /**
- * Fallback: stream raw bytes, measure TTFB and throughput, abort after 512KB or timeout.
+ * Fallback: stream raw bytes, measure TTFB and throughput, stop cleanly after 512KB or timeout.
  */
 async function fallbackByteProbe(cid, engineUrl, durationSec, param = 'id') {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), durationSec * 1000);
+  if (timeout.unref) timeout.unref();
   const t0 = Date.now();
   let bytesReceived = 0;
   let startupMs = null;
+  let reachedLimit = false;
   const MAX_BYTES = 512 * 1024;
 
   try {
@@ -197,14 +226,20 @@ async function fallbackByteProbe(cid, engineUrl, durationSec, param = 'id') {
       return makeDeadResult('error');
     }
 
-    for await (const chunk of res.body) {
-      if (startupMs === null) startupMs = Date.now() - t0;
-      bytesReceived += chunk.length;
+    try {
+      for await (const chunk of res.body) {
+        if (startupMs === null) startupMs = Date.now() - t0;
+        bytesReceived += chunk.length;
 
-      if (bytesReceived >= MAX_BYTES) {
-        controller.abort();
-        break;
+        if (bytesReceived >= MAX_BYTES) {
+          reachedLimit = true;
+          break;
+        }
       }
+    } catch (readErr) {
+      if (!reachedLimit) throw readErr;
+    } finally {
+      if (reachedLimit) controller.abort();
     }
 
     const elapsed = (Date.now() - t0) / 1000;
@@ -250,7 +285,8 @@ async function fallbackByteProbe(cid, engineUrl, durationSec, param = 'id') {
         testedAt: new Date().toISOString(),
       };
     }
-    return makeDeadResult(err?.name === 'AbortError' ? 'timeout' : 'error');
+    const isTimeout = err?.name === 'AbortError' || err?.name === 'TimeoutError';
+    return makeDeadResult(isTimeout ? 'timeout' : 'error');
   } finally {
     clearTimeout(timeout);
   }
@@ -259,7 +295,7 @@ async function fallbackByteProbe(cid, engineUrl, durationSec, param = 'id') {
 /**
  * Deterministic scoring from stat samples. No randomness.
  */
-function calculateScore(samples, startupMs, totalMs) {
+function calculateScore(samples, startupMs) {
   if (!samples.length) return makeDeadResult('timeout');
 
   const statuses = samples.map(s => s.status ?? s.response?.status ?? '');

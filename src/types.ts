@@ -64,7 +64,7 @@ export const CATEGORIES: { key: CategoryKey; label: string; emoji: string }[] = 
 export interface Source {
   id: string;
   name: string;
-  type: 'm3u' | 'json' | 'html' | 'search' | 'manual' | 'acestream-api';
+  type: 'm3u' | 'json' | 'html' | 'search' | 'acestream-api';
   url: string;
   enabled: boolean;
   lastSyncStatus: 'ok' | 'timeout' | 'error' | null;
@@ -119,16 +119,16 @@ export interface ProbeResult {
   telemetry: TelemetryResult;
 }
 
-export interface SyncResult {
-  sourceId: string;
-  status: 'ok' | 'timeout' | 'error';
-  extractedCount: number;
-  error?: string;
-}
-
 export interface SyncAllResponse {
-  results: SyncResult[];
+  results: {
+    sourceId: string;
+    status: 'ok' | 'timeout' | 'error';
+    extractedCount: number;
+    error?: string;
+  }[];
   channels: Record<string, Channel>;
+  schedule?: ScheduleEvent[];
+  sources?: Source[];
 }
 
 /* ── Demo Data Generator ── */
@@ -236,7 +236,7 @@ export function generateDemoData(): { channels: Record<string, Channel>; schedul
 
   const schedule: ScheduleEvent[] = [
     { id: 'ev1', title: 'Arsenal vs Chelsea', competition: 'Premier League', startTime: today(21, 0), endTime: today(23, 0), linkedChannels: ['sky-sports-premier', 'bein-sports-1', 'monomax'], source: 'manual' },
-    { id: 'ev2', title: 'F1 Grand Prix — Abu Dhabi', competition: 'Formula 1', startTime: today(23, 0), endTime: today(1, 30), linkedChannels: ['sky-sports-f1', 'f1-tv', 'bein-sports-2'], source: 'manual' },
+    { id: 'ev2', title: 'F1 Grand Prix — Abu Dhabi', competition: 'Formula 1', startTime: today(23, 0), endTime: tomorrow(1, 30), linkedChannels: ['sky-sports-f1', 'f1-tv', 'bein-sports-2'], source: 'manual', origin: 'manual' },
     { id: 'ev3', title: 'Liverpool vs Man United', competition: 'Premier League', startTime: tomorrow(0, 30), endTime: tomorrow(2, 30), linkedChannels: ['sky-sports-main', 'tnt-sports-1', 'true-premier'], source: 'manual' },
     { id: 'ev4', title: 'Barcelona vs Real Madrid', competition: 'La Liga', startTime: tomorrow(2, 0), endTime: tomorrow(4, 0), linkedChannels: ['bein-sports-1', 'bein-sports-3'], source: 'manual' },
     { id: 'ev5', title: 'แมนซิตี้ vs ท็อตแนม', competition: 'Premier League', startTime: tomorrow(19, 0), endTime: tomorrow(21, 0), linkedChannels: ['monomax', 'true-premier', 'bein-sports-1'], source: 'manual' },

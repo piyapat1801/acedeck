@@ -14,14 +14,40 @@ if (typeof globalThis.fetch === 'function') {
 
 /**
  * AbortSignal.timeout polyfill for Node 16.
- * Returns an AbortSignal that aborts after `ms` milliseconds.
+ * Returns an AbortSignal that aborts after `ms` milliseconds, with optional cleanup.
  */
 function abortSignalTimeout(ms) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
-  // Prevent timer from keeping Node process alive
   if (timer.unref) timer.unref();
+  controller.signal.addEventListener?.('abort', () => clearTimeout(timer), { once: true });
   return controller.signal;
 }
 
-export { _fetch as fetch, abortSignalTimeout };
+/**
+ * Run a fetch with a bounded timeout and guaranteed timer cleanup.
+ */
+async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  if (timer.unref) timer.unref();
+
+  const onParentAbort = () => controller.abort();
+  if (options.signal) {
+    if (options.signal.aborted) {
+      clearTimeout(timer);
+      controller.abort();
+    } else {
+      options.signal.addEventListener?.('abort', onParentAbort, { once: true });
+    }
+  }
+
+  try {
+    return await _fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener?.('abort', onParentAbort);
+  }
+}
+
+export { _fetch as fetch, abortSignalTimeout, fetchWithTimeout };

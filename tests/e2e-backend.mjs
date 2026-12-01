@@ -157,7 +157,7 @@ function createMockEngineServer() {
 
       // ── Start stream endpoint ──
       if (path === '/ace/getstream') {
-        const cid = params.get('id');
+        const cid = params.get('id') || params.get('infohash');
         const format = params.get('format');
 
         if (format === 'json') {
@@ -566,22 +566,74 @@ async function testPresetsEndpoint() {
 async function testExactErrorMessages() {
   console.log('\n── Test: Exact Error Messages in Sync Results ──');
 
-  // The broken source should have an error field (not just status='error')
-  // This was already synced in testSyncAll — read back the store to check
+  // Must run after testSyncAll and BEFORE testPersistence wipes sources
   const { data: store } = await fetchJSON(`${BACKEND_URL}/api/store`);
   const brokenSrc = store.sources?.find(s => s.id === 'src-broken');
 
-  // The broken source has lastSyncStatus of 'error' or 'timeout' AND should have lastSyncError set
-  if (brokenSrc && (brokenSrc.lastSyncStatus === 'error' || brokenSrc.lastSyncStatus === 'timeout')) {
-    assert(
-      brokenSrc.lastSyncError !== undefined,
-      'Broken source has lastSyncError field',
-      `error="${brokenSrc.lastSyncError}"`
-    );
-  } else {
-    // Not synced yet — skip this check
-    assert(true, 'Exact error message check (skipped — source not synced)', '');
-  }
+  assert(
+    Boolean(brokenSrc && (brokenSrc.lastSyncStatus === 'error' || brokenSrc.lastSyncStatus === 'timeout')),
+    'Broken source recorded error/timeout status',
+    `status=${brokenSrc?.lastSyncStatus}`
+  );
+  assert(
+    typeof brokenSrc?.lastSyncError === 'string' && brokenSrc.lastSyncError.length > 0,
+    'Broken source has non-empty lastSyncError field',
+    `error="${brokenSrc?.lastSyncError}"`
+  );
+}
+
+async function testSecurityAndValidation() {
+  console.log('\n── Test: Security & Schema Validation ──');
+
+  // 1. Invalid store payload rejected with 400 and does NOT wipe store
+  const before = (await fetchJSON(`${BACKEND_URL}/api/store`)).data;
+  const badStore = await fetchJSON(`${BACKEND_URL}/api/store`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+  assert(badStore.status === 400, 'POST /api/store rejects invalid {} with HTTP 400', `status=${badStore.status}`);
+  const after = (await fetchJSON(`${BACKEND_URL}/api/store`)).data;
+  assert(
+    Object.keys(after.channels || {}).length === Object.keys(before.channels || {}).length,
+    'Rejected store payload did not wipe existing data'
+  );
+
+  // 2. Non-http(s) streamUrl rejected with 400
+  const badUrl = await fetchJSON(`${BACKEND_URL}/api/probe`, {
+    method: 'POST',
+    body: JSON.stringify({ streamUrl: 'file:///etc/passwd' }),
+  });
+  assert(badUrl.status === 400, 'POST /api/probe rejects file:// streamUrl with 400', `status=${badUrl.status}`);
+
+  // 3. External engineUrl SSRF override rejected with 400
+  const badEngine = await fetchJSON(`${BACKEND_URL}/api/probe`, {
+    method: 'POST',
+    body: JSON.stringify({ cid: ID_SMOOTH, engineUrl: 'http://169.254.169.254:80' }),
+  });
+  assert(badEngine.status === 400, 'POST /api/probe rejects external engineUrl SSRF with 400', `status=${badEngine.status}`);
+
+  // 4. Disallowed CORS origin receives no Access-Control-Allow-Origin header
+  const corsRes = await nodeFetch(`${BACKEND_URL}/api/presets`, {
+    headers: { Origin: 'https://evil.example.com' },
+  });
+  assert(
+    !corsRes.headers.get('access-control-allow-origin'),
+    'CORS blocks untrusted external origins',
+    `acao=${corsRes.headers.get('access-control-allow-origin')}`
+  );
+
+  // 5. Localhost CORS origin allowed
+  const okCors = await nodeFetch(`${BACKEND_URL}/api/presets`, {
+    headers: { Origin: 'http://localhost:5173' },
+  });
+  assert(
+    okCors.headers.get('access-control-allow-origin') === 'http://localhost:5173',
+    'CORS allows localhost Vite dev origin'
+  );
+
+  // 6. Removed dead SSRF routes return 404
+  const deadPage = await nodeFetch(`${BACKEND_URL}/api/parse/page`, { method: 'POST' });
+  assert(deadPage.status === 404, 'Removed /api/parse/page returns 404', `status=${deadPage.status}`);
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -597,14 +649,7 @@ async function main() {
   try {
     // ── Setup ──
     console.log('\n── Setup ──');
-
-    // Backup existing store.json
-    const storePath = join(PROJECT_ROOT, 'data', 'store.json');
-    backupStorePath = join(PROJECT_ROOT, 'data', 'store.json.e2e-backup');
-    if (existsSync(storePath)) {
-      copyFileSync(storePath, backupStorePath);
-      console.log('  Backed up store.json');
-    }
+    // Backend runs strictly in isolated ACEDECK_DATA_DIR (data/.e2e-temp); never touches real data/store.json
 
     mockSourceServer = await createMockSourceServer();
     mockEngineServer = await createMockEngineServer();
@@ -617,13 +662,14 @@ async function main() {
     // ── Run Tests ──
     await testEngineStatus();
     await testSyncAll();
+    await testExactErrorMessages();
     await testProbe();
+    await testSecurityAndValidation();
     await testPersistence();
     await testInvalidProbe();
     await testAceStreamApiSource();
     await testHLSProbe();
     await testPresetsEndpoint();
-    await testExactErrorMessages();
 
     // ── Report ──
     console.log('\n╔══════════════════════════════════════════════════╗');

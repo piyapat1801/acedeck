@@ -1,15 +1,13 @@
 /* ── SourcesModal — Multi-Source Manager, Raw Paste Importer, Import/Export ── */
 
 import React, { useState, useMemo } from 'react';
-import type { Source, AppStore, Channel, Settings } from '../types';
+import type { Source, AppStore } from '../types';
 import { parseRawText } from '../utils/parser';
-import { IconX, IconPlus, IconSync, IconTrash, IconExport, IconImport, IconPaste, IconCheck } from './Icons';
+import { IconX, IconPlus, IconSync, IconTrash, IconExport, IconImport } from './Icons';
 
 interface SourcesModalProps {
   sources: Source[];
   store: AppStore;
-  channels: Record<string, Channel>;
-  settings: Settings;
   onClose: () => void;
   onAddSource: (source: Source) => void;
   onRemoveSource: (id: string) => void;
@@ -26,7 +24,7 @@ interface SourcesModalProps {
 type Tab = 'sources' | 'add' | 'paste' | 'export';
 
 export const SourcesModal: React.FC<SourcesModalProps> = ({
-  sources, store, channels, settings, onClose,
+  sources, store, onClose,
   onAddSource, onRemoveSource, onToggleSource,
   onSyncAll, onSyncOne,
   onImportPaste, onImportStore, onExportM3U,
@@ -231,12 +229,14 @@ const AddSourceForm: React.FC<{ onAdd: (src: Source) => void }> = ({ onAdd }) =>
   const [url, setUrl] = useState('');
 
   const submit = () => {
-    if (!name.trim() || !url.trim()) return;
+    const trimmedName = name.trim();
+    const trimmedUrl = url.trim();
+    if (!trimmedName || !/^https?:\/\/\S+$/i.test(trimmedUrl)) return;
     onAdd({
       id: `src-${Date.now()}`,
-      name: name.trim(),
+      name: trimmedName,
       type,
-      url: url.trim(),
+      url: trimmedUrl,
       enabled: true,
       lastSyncStatus: null,
       lastSyncAt: null,
@@ -402,11 +402,23 @@ const ExportTab: React.FC<{
       try {
         const text = await file.text();
         const data = JSON.parse(text);
-        if (data.settings && data.sources !== undefined && data.channels !== undefined) {
-          onImportStore(data);
+        if (
+          data &&
+          typeof data === 'object' &&
+          data.settings &&
+          typeof data.settings === 'object' &&
+          Array.isArray(data.sources) &&
+          data.channels &&
+          typeof data.channels === 'object' &&
+          !Array.isArray(data.channels)
+        ) {
+          onImportStore({
+            ...data,
+            schedule: Array.isArray(data.schedule) ? data.schedule : [],
+          });
           setImportError('');
         } else {
-          setImportError('Invalid store format — missing settings/sources/channels');
+          setImportError('Invalid store format — missing valid settings/sources/channels');
         }
       } catch (err) {
         setImportError(`Parse error: ${err}`);

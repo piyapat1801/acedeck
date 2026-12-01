@@ -1,14 +1,13 @@
 /* ── SchedulePanel — Live Sports Schedule Board (ICT GMT+7) ── */
 
-import React, { useState, useMemo } from 'react';
-import type { ScheduleEvent, ScheduleLeague, Channel, Settings } from '../types';
-import { isOnAir, formatRelativeTime, parseMatchlistText } from '../utils/parser';
+import React, { useState, useMemo, useEffect } from 'react';
+import type { ScheduleEvent, ScheduleLeague, Channel } from '../types';
+import { isEventLive, formatRelativeTime, parseMatchlistText, getTodayICTDateString } from '../utils/parser';
 import { IconCalendar, IconPlus, IconPaste, IconPlay, IconTrash, IconSync, IconX } from './Icons';
 
 interface SchedulePanelProps {
   schedule: ScheduleEvent[];
   channels: Record<string, Channel>;
-  settings: Settings;
   engineOnline: boolean;
   syncingSchedule: boolean;
   onSyncSchedule: () => void;
@@ -66,13 +65,19 @@ function formatDateGroupICT(iso: string): string {
 }
 
 export const SchedulePanel: React.FC<SchedulePanelProps> = ({
-  schedule, channels, settings, engineOnline,
+  schedule, channels, engineOnline,
   syncingSchedule, onSyncSchedule,
   onAddEvent, onRemoveEvent, onBulkAddEvents, onPlayChannel,
 }) => {
   const [showAddForm, setShowAddForm] = useState(false);
   const [showPaste, setShowPaste] = useState(false);
   const [leagueFilter, setLeagueFilter] = useState<'ALL' | ScheduleLeague>('ALL');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 60000);
+    return () => clearInterval(id);
+  }, []);
 
   // Filter & sort events: LIVE first, then chronological
   const sorted = useMemo(() => {
@@ -81,12 +86,12 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
       : schedule.filter(ev => ev.league === leagueFilter);
 
     return [...filtered].sort((a, b) => {
-      const aLive = a.status === 'live' || isOnAir(a) ? 1 : 0;
-      const bLive = b.status === 'live' || isOnAir(b) ? 1 : 0;
+      const aLive = isEventLive(a, nowMs) ? 1 : 0;
+      const bLive = isEventLive(b, nowMs) ? 1 : 0;
       if (aLive !== bLive) return bLive - aLive;
       return new Date(a.startTime).getTime() - new Date(b.startTime).getTime();
     });
-  }, [schedule, leagueFilter]);
+  }, [schedule, leagueFilter, nowMs]);
 
   // Group by ICT date
   const groups = useMemo(() => {
@@ -100,8 +105,8 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
   }, [sorted]);
 
   const liveCount = useMemo(
-    () => schedule.filter(ev => ev.status === 'live' || isOnAir(ev)).length,
-    [schedule]
+    () => schedule.filter(ev => isEventLive(ev, nowMs)).length,
+    [schedule, nowMs]
   );
 
   return (
@@ -178,8 +183,8 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
                   key={ev.id}
                   event={ev}
                   channels={channels}
-                  settings={settings}
                   engineOnline={engineOnline}
+                  nowMs={nowMs}
                   onRemove={() => onRemoveEvent(ev.id)}
                   onPlayChannel={onPlayChannel}
                 />
@@ -215,14 +220,14 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
 const EventRow: React.FC<{
   event: ScheduleEvent;
   channels: Record<string, Channel>;
-  settings: Settings;
   engineOnline: boolean;
+  nowMs: number;
   onRemove: () => void;
   onPlayChannel: (key: string) => void;
-}> = ({ event, channels, engineOnline, onRemove, onPlayChannel }) => {
-  const live = event.status === 'live' || (!event.status && isOnAir(event));
+}> = ({ event, channels, engineOnline, nowMs, onRemove, onPlayChannel }) => {
+  const live = isEventLive(event, nowMs);
   const finished = event.status === 'finished';
-  const upcoming = !live && !finished && new Date(event.startTime).getTime() > Date.now();
+  const upcoming = !live && !finished && new Date(event.startTime).getTime() > nowMs;
 
   const validLinked = (event.linkedChannels || []).filter(k => !!channels[k]);
 
@@ -351,7 +356,7 @@ const AddEventModal: React.FC<{
 }> = ({ channelKeys, channels, onAdd, onClose }) => {
   const [title, setTitle] = useState('');
   const [competition, setCompetition] = useState('');
-  const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [date, setDate] = useState(() => getTodayICTDateString());
   const [time, setTime] = useState('21:00');
   const [duration, setDuration] = useState('2');
   const [linked, setLinked] = useState<string[]>([]);
@@ -365,10 +370,12 @@ const AddEventModal: React.FC<{
   });
 
   const submit = () => {
-    if (!title.trim()) return;
-    const startTime = new Date(`${date}T${time}:00+07:00`).toISOString();
+    if (!title.trim() || !date || !time) return;
+    const startObj = new Date(`${date}T${time}:00+07:00`);
+    if (Number.isNaN(startObj.getTime())) return;
+    const startTime = startObj.toISOString();
     const hours = parseFloat(duration) || 2;
-    const endTime = new Date(new Date(startTime).getTime() + hours * 3600000).toISOString();
+    const endTime = new Date(startObj.getTime() + hours * 3600000).toISOString();
 
     onAdd({
       id: `ev-${Date.now()}`,

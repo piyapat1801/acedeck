@@ -1,22 +1,23 @@
 // ── AceDeck Aggregator — Multi-Source Fetcher & ID Extractor ──
 
-import { fetch } from './fetch-polyfill.mjs';
+import { fetch, fetchWithTimeout } from './fetch-polyfill.mjs';
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const SOURCE_TIMEOUT = 15_000;
+const PER_ATTEMPT_TIMEOUT = 8_000;
 
 /**
  * Fetch all enabled sources concurrently with Promise.allSettled.
  * Never crashes if a source is down. Returns per-source status.
  */
 export async function fetchAllSources(sources) {
-  const enabled = sources.filter(s => s.enabled);
+  const enabled = (sources || []).filter(s => s.enabled);
 
   const tasks = enabled.map(source => fetchSingleSource(source));
   const settled = await Promise.allSettled(tasks);
 
   const results = [];
-  const allExtracted = []; // { cid?, streamUrl?, protocol, name, tags, sourceId }[]
+  const allExtracted = [];
 
   for (let i = 0; i < settled.length; i++) {
     const s = settled[i];
@@ -51,6 +52,7 @@ export async function fetchAllSources(sources) {
 async function fetchSingleSource(source) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), SOURCE_TIMEOUT);
+  if (timeout.unref) timeout.unref();
 
   try {
     switch (source.type) {
@@ -62,7 +64,7 @@ async function fetchSingleSource(source) {
       default: return { status: 'error', items: [], error: `Unknown type: ${source.type}` };
     }
   } catch (err) {
-    if (err?.name === 'AbortError') {
+    if (err?.name === 'AbortError' || err?.name === 'TimeoutError') {
       return { status: 'timeout', items: [], error: 'Request timed out' };
     }
     return { status: 'error', items: [], error: String(err?.message || err) };
@@ -92,9 +94,24 @@ function validHttpUrl(val) {
   return undefined;
 }
 
+/** Extract display name from an #EXTINF line without breaking on commas inside quotes or channel names */
+function extractExtInfName(line) {
+  let inQuotes = false;
+  let splitIdx = -1;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') inQuotes = !inQuotes;
+    else if (ch === ',' && !inQuotes) {
+      splitIdx = i;
+      break;
+    }
+  }
+  return splitIdx >= 0 ? line.slice(splitIdx + 1).trim() : '';
+}
+
 export function parseM3UText(text) {
   const items = [];
-  const lines = text.split(/\r?\n/);
+  const lines = String(text || '').split(/\r?\n/);
   let currentName = '';
   let currentTags = [];
   let currentLogo = undefined;
@@ -103,27 +120,19 @@ export function parseM3UText(text) {
     const line = lines[i].trim();
 
     if (line.startsWith('#EXTINF')) {
-      // Extract name after the last comma (avoids commas inside quoted attributes like http-user-agent="(KHTML, like Gecko)")
-      const nameMatch = line.match(/,([^,]+)$/);
-      currentName = nameMatch ? nameMatch[1].trim() : '';
+      currentName = extractExtInfName(line);
 
-      // tvg-name overrides comma name
       const tvgMatch = line.match(/tvg-name="([^"]+)"/);
-      if (tvgMatch) currentName = tvgMatch[1].trim();
+      if (tvgMatch && tvgMatch[1].trim()) currentName = tvgMatch[1].trim();
 
-      // Extract group-title
       const groupMatch = line.match(/group-title="([^"]+)"/);
-      if (groupMatch) currentTags = [groupMatch[1]];
-      else currentTags = [];
+      currentTags = groupMatch ? [groupMatch[1]] : [];
 
-      // Extract tvg-logo (only valid http/https URLs)
       const logoMatch = line.match(/tvg-logo="([^"]+)"/i);
       currentLogo = logoMatch ? validHttpUrl(logoMatch[1]) : undefined;
-
       continue;
     }
 
-    // Check for acestream:// protocol
     const aceMatch = line.match(/acestream:\/\/([a-fA-F0-9]{40})/);
     if (aceMatch) {
       items.push({ cid: aceMatch[1].toLowerCase(), name: currentName || aceMatch[1], tags: currentTags, protocol: 'acestream', logoUrl: currentLogo });
@@ -131,15 +140,15 @@ export function parseM3UText(text) {
       continue;
     }
 
-    // Check for /ace/getstream?id= pattern
-    const getStreamMatch = line.match(/\/ace\/getstream\?id=([a-fA-F0-9]{40})/);
+    const getStreamMatch = line.match(/\/ace\/getstream\?(?:[^#\s]*&)?(id|infohash)=([a-fA-F0-9]{40})/i);
     if (getStreamMatch) {
-      items.push({ cid: getStreamMatch[1].toLowerCase(), name: currentName || getStreamMatch[1], tags: currentTags, protocol: 'acestream', logoUrl: currentLogo });
+      const kind = getStreamMatch[1].toLowerCase() === 'infohash' ? 'infohash' : 'content_id';
+      const cid = getStreamMatch[2].toLowerCase();
+      items.push({ cid, name: currentName || cid, tags: currentTags, protocol: 'acestream', streamKind: kind, logoUrl: currentLogo });
       currentName = ''; currentTags = []; currentLogo = undefined;
       continue;
     }
 
-    // Check for raw 40-char hex ID as a URL line
     const rawMatch = line.match(/^([a-fA-F0-9]{40})$/);
     if (rawMatch) {
       items.push({ cid: rawMatch[1].toLowerCase(), name: currentName || rawMatch[1], tags: currentTags, protocol: 'acestream', logoUrl: currentLogo });
@@ -147,7 +156,6 @@ export function parseM3UText(text) {
       continue;
     }
 
-    // HLS: http(s):// URL that is NOT acestream
     if ((line.startsWith('http://') || line.startsWith('https://')) && !line.includes('acestream')) {
       items.push({ streamUrl: line, name: currentName || line, tags: currentTags, protocol: 'hls', logoUrl: currentLogo });
       currentName = ''; currentTags = []; currentLogo = undefined;
@@ -184,24 +192,41 @@ function extractFromJSON(data, parentKey = '') {
       }
     }
   } else if (typeof data === 'object' && data !== null) {
+    // Pass 1: collect scalar fields so nameHint & content_id priority don't depend on key order
     let nameHint = '';
-    let cidFound = '';
+    let contentId = '';
+    let infohash = '';
+    let fallbackHex = '';
     let logoFound = undefined;
+    const nested = [];
 
     for (const [key, val] of Object.entries(data)) {
       if (typeof val === 'string') {
-        if (HEX40.test(val)) cidFound = val.toLowerCase();
-        if (/name|title|channel|label/i.test(key)) nameHint = val;
+        if (/name|title|channel|label/i.test(key) && !nameHint) nameHint = val;
         if (/^(logo|icon|tvg_logo|tvgLogo|logoUrl)$/i.test(key)) {
           logoFound = validHttpUrl(val) || logoFound;
         }
-      } else if (typeof val === 'object') {
-        items.push(...extractFromJSON(val, nameHint || key));
+        if (HEX40.test(val)) {
+          const lower = val.toLowerCase();
+          if (/^content_?id$/i.test(key)) contentId = lower;
+          else if (/^infohash$/i.test(key)) infohash = lower;
+          else if (!fallbackHex) fallbackHex = lower;
+        }
+      } else if (typeof val === 'object' && val !== null) {
+        nested.push([key, val]);
       }
     }
 
+    const cidFound = contentId || infohash || fallbackHex;
+    const streamKind = !contentId && infohash ? 'infohash' : 'content_id';
+
     if (cidFound) {
-      items.push({ cid: cidFound, name: nameHint || cidFound, tags: [], protocol: 'acestream', logoUrl: logoFound });
+      items.push({ cid: cidFound, name: nameHint || parentKey || cidFound, tags: [], protocol: 'acestream', streamKind, logoUrl: logoFound });
+    }
+
+    // Pass 2: recurse into nested objects with resolved nameHint
+    for (const [key, val] of nested) {
+      items.push(...extractFromJSON(val, nameHint || key));
     }
   }
 
@@ -213,7 +238,6 @@ function extractFromJSON(data, parentKey = '') {
 async function fetchAceStreamApi(source, signal) {
   const url = typeof source === 'string' ? source : source.url;
 
-  // Support multi-keyword batching via source.keywords
   const keywords = source.keywords;
   if (Array.isArray(keywords) && keywords.length > 0) {
     return await fetchAceStreamApiMultiKeyword(url, keywords, signal);
@@ -238,18 +262,31 @@ async function fetchAceStreamApi(source, signal) {
   return { status: 'ok', items };
 }
 
+export function buildKeywordQueryUrl(baseUrl, kw) {
+  const u = new URL(baseUrl);
+  u.searchParams.set('query', kw);
+  return u.toString();
+}
+
 async function fetchAceStreamApiMultiKeyword(baseUrl, keywords, signal) {
   const seen = new Set();
   const allItems = [];
+  let succeededCount = 0;
 
   for (const kw of keywords) {
+    if (signal?.aborted) {
+      const abortErr = new Error('Request timed out');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
     try {
-      const kwUrl = `${baseUrl}&query=${encodeURIComponent(kw)}`;
-      const res = await fetch(kwUrl, {
+      const kwUrl = buildKeywordQueryUrl(baseUrl, kw);
+      const res = await fetchWithTimeout(kwUrl, {
         signal,
         headers: { 'User-Agent': BROWSER_UA, 'Accept': 'application/json' },
-      });
+      }, PER_ATTEMPT_TIMEOUT);
       if (!res.ok) continue;
+      succeededCount++;
       const data = await res.json();
       const items = extractAceStreamApiItems(data);
       for (const item of items) {
@@ -259,11 +296,14 @@ async function fetchAceStreamApiMultiKeyword(baseUrl, keywords, signal) {
           allItems.push(item);
         }
       }
-      // Polite rate spacing
       await new Promise(r => setTimeout(r, 300));
-    } catch {
-      // Skip failed keyword
+    } catch (err) {
+      if (signal?.aborted) throw err;
     }
+  }
+
+  if (succeededCount === 0 && allItems.length === 0) {
+    return { status: 'error', items: [], error: 'All keyword queries failed' };
   }
 
   return { status: 'ok', items: allItems };
@@ -273,7 +313,6 @@ function extractAceStreamApiItems(data) {
   const HEX40 = /^[a-fA-F0-9]{40}$/;
   const items = [];
 
-  // Normalize: handle root array, or {result:[], results:[], channels:[]}
   let arr = [];
   if (Array.isArray(data)) arr = data;
   else if (Array.isArray(data?.result)) arr = data.result;
@@ -284,7 +323,6 @@ function extractAceStreamApiItems(data) {
   for (const entry of arr) {
     if (!entry || typeof entry !== 'object') continue;
 
-    // CID: prefer content_id, then infohash, then id
     const isInfohash = !entry.content_id && !!entry.infohash;
     const rawCid = entry.content_id || entry.infohash || entry.id || '';
     if (!rawCid || !HEX40.test(rawCid)) continue;
@@ -294,9 +332,8 @@ function extractAceStreamApiItems(data) {
     const cats = entry.categories || entry.category || [];
     const tags = Array.isArray(cats) ? cats : [cats].filter(Boolean);
 
-    // availability: 0-1 float; pass through for curation engine
     const avail = typeof entry.availability === 'number' ? entry.availability : null;
-    if (avail !== null && avail < 0.2) continue; // skip dead/stale availability
+    if (avail !== null && avail < 0.2) continue;
 
     const logoUrl = validHttpUrl(entry.logo || entry.icon || entry.tvg_logo || entry.logoUrl);
 
@@ -306,32 +343,30 @@ function extractAceStreamApiItems(data) {
   return items;
 }
 
-/* ── HTML Page Extractor (full HTML scan — does NOT strip <script> first) ── */
+/* ── HTML Page Extractor ── */
 
 async function fetchHTML(source, signal) {
   const url = typeof source === 'string' ? source : source.url;
   const mirrorUrls = source.mirrorUrls || [];
-
-  // Try primary URL, then mirrors on failure
   const urlsToTry = [url, ...mirrorUrls];
+  const perTryTimeout = urlsToTry.length > 1 ? PER_ATTEMPT_TIMEOUT : SOURCE_TIMEOUT;
+  let lastError = 'All mirrors failed';
+  let sawTimeout = false;
 
-  for (const tryUrl of urlsToTry) {
+  for (let i = 0; i < urlsToTry.length; i++) {
+    const tryUrl = urlsToTry[i];
     try {
-      const res = await fetch(tryUrl, {
+      const res = await fetchWithTimeout(tryUrl, {
         signal,
         headers: {
           'User-Agent': BROWSER_UA,
           'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
           'Accept-Language': 'en-US,en;q=0.9',
         },
-      });
+      }, perTryTimeout);
 
       if (!res.ok) {
-        const errLabel = detectCloudflare(res) ? `HTTP ${res.status} Cloudflare` : `HTTP ${res.status} ${res.statusText || ''}`.trim();
-        if (tryUrl === urlsToTry[urlsToTry.length - 1]) {
-          return { status: 'error', items: [], error: errLabel };
-        }
-        // Try next mirror
+        lastError = detectCloudflare(res) ? `HTTP ${res.status} Cloudflare` : `HTTP ${res.status} ${res.statusText || ''}`.trim();
         continue;
       }
 
@@ -339,14 +374,17 @@ async function fetchHTML(source, signal) {
       const items = extractFromHTMLText(html);
       return { status: 'ok', items };
     } catch (err) {
-      if (err?.name === 'AbortError') throw err; // propagate timeout
-      if (tryUrl === urlsToTry[urlsToTry.length - 1]) {
-        return { status: 'error', items: [], error: String(err?.message || err) };
+      if (signal?.aborted) throw err;
+      if (err?.name === 'AbortError' || err?.name === 'TimeoutError') {
+        sawTimeout = true;
+        lastError = 'Request timed out';
+      } else {
+        lastError = String(err?.message || err);
       }
     }
   }
 
-  return { status: 'error', items: [], error: 'All mirrors failed' };
+  return { status: sawTimeout ? 'timeout' : 'error', items: [], error: lastError };
 }
 
 export function extractFromHTMLText(html) {
@@ -354,31 +392,30 @@ export function extractFromHTMLText(html) {
   const items = [];
   const seen = new Set();
 
-  // Phase 1: scan acestream:// links with inline names
+  // Phase 1: scan acestream:// links
   const aceHrefRe = /acestream:\/\/([a-fA-F0-9]{40})/g;
   let m;
   while ((m = aceHrefRe.exec(html)) !== null) {
-    const cid = m[0].replace('acestream://', '').toLowerCase();
+    const cid = m[1].toLowerCase();
     if (!seen.has(cid)) {
       seen.add(cid);
-      // Try to find name in nearby context (200 chars before)
       const before = html.substring(Math.max(0, m.index - 200), m.index);
       const label = extractNearbyLabel(before);
       items.push({ cid, name: label || cid, tags: [], protocol: 'acestream' });
     }
   }
 
-  // Phase 2: scan JSON embedded in <script> tags
+  // Phase 2: scan JSON embedded in <script> tags ONLY when near Ace Stream field names
+  // (avoids harvesting webpack chunk hashes, git SHAs, SRI hashes, etc.)
   const scriptRe = /<script[^>]*>([\s\S]*?)<\/script>/gi;
+  const aceKeyRe = /"(?:content_id|infohash|acestream|ace_id|stream_id|cid|url)"\s*:\s*"(?:acestream:\/\/)?([a-fA-F0-9]{40})"/gi;
   while ((m = scriptRe.exec(html)) !== null) {
     const scriptContent = m[1];
-    const hexRe = /\b([a-fA-F0-9]{40})\b/g;
     let hm;
-    while ((hm = hexRe.exec(scriptContent)) !== null) {
+    while ((hm = aceKeyRe.exec(scriptContent)) !== null) {
       const cid = hm[1].toLowerCase();
       if (!seen.has(cid)) {
         seen.add(cid);
-        // Try to find nearby name in script JSON (look for "name"/"title" key nearby)
         const before = scriptContent.substring(Math.max(0, hm.index - 150), hm.index);
         const nameMatch = before.match(/"(?:name|title|channel)"\s*:\s*"([^"]{2,80})"/i);
         const label = nameMatch ? nameMatch[1].trim() : '';
@@ -387,8 +424,8 @@ export function extractFromHTMLText(html) {
     }
   }
 
-  // Phase 3: scan data-* attributes for 40-hex
-  const dataAttrRe = /data-[a-z-]+=["']([a-fA-F0-9]{40})["']/gi;
+  // Phase 3: scan data-* attributes explicitly for 40-hex
+  const dataAttrRe = /data-(?:ace|stream|cid|id|infohash|channel)[a-z-]*=["']([a-fA-F0-9]{40})["']/gi;
   while ((m = dataAttrRe.exec(html)) !== null) {
     const cid = m[1].toLowerCase();
     if (!seen.has(cid)) {
@@ -399,9 +436,11 @@ export function extractFromHTMLText(html) {
     }
   }
 
-  // Phase 4: scan visible text (strip scripts/styles first for context extraction only)
+  // Phase 4: scan visible text (strip scripts, styles, and tag attributes first)
   let cleanForText = html.replace(/<script[\s\S]*?<\/script>/gi, ' ');
   cleanForText = cleanForText.replace(/<style[\s\S]*?<\/style>/gi, ' ');
+  // Keep tag boundaries for label extraction while removing attribute payloads that can hold hashes
+  cleanForText = cleanForText.replace(/<([a-z][a-z0-9]*)[^>]*>/gi, '<$1>');
 
   while ((m = HEX40.exec(cleanForText)) !== null) {
     const cid = m[0].toLowerCase();
@@ -417,11 +456,9 @@ export function extractFromHTMLText(html) {
 }
 
 function extractNearbyLabel(before) {
-  // Try a tag's text content
   const tagMatch = before.match(/<(?:td|th|span|h[1-6]|a|div|p|li)[^>]*>([^<]{2,80})(?:<[^>]*>)*\s*$/i);
   if (tagMatch) return tagMatch[1].replace(/&[a-z]+;/gi, ' ').replace(/\s+/g, ' ').trim();
 
-  // Try text from same line
   const lineMatch = before.match(/([^\n<>]{3,80})\s*$/);
   if (lineMatch) return lineMatch[1].replace(/<[^>]+>/g, '').replace(/&[a-z]+;/gi, ' ').replace(/\s+/g, ' ').trim();
 
@@ -429,8 +466,9 @@ function extractNearbyLabel(before) {
 }
 
 function detectCloudflare(res) {
-  const cfHeader = res.headers.get('cf-ray') || res.headers.get('server') || '';
-  return cfHeader.toLowerCase().includes('cloudflare') || res.status === 403;
+  const cfRay = res.headers.get('cf-ray') || '';
+  const server = res.headers.get('server') || '';
+  return Boolean(cfRay) || server.toLowerCase().includes('cloudflare');
 }
 
 /* ── Ace Search Connector ── */
@@ -455,27 +493,7 @@ async function fetchSearch(url, signal) {
       return { status: 'ok', items: extractFromHTMLText(text) };
     }
   } catch (err) {
+    if (err?.name === 'AbortError' || err?.name === 'TimeoutError') throw err;
     return { status: 'error', items: [], error: String(err?.message || err) };
-  }
-}
-
-/* ── Page Proxy (for frontend requests) ── */
-
-export async function proxyFetchPage(url) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), SOURCE_TIMEOUT);
-
-  try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: { 'User-Agent': BROWSER_UA },
-    });
-    if (!res.ok) return { error: `HTTP ${res.status}`, html: '' };
-    const html = await res.text();
-    return { error: null, html };
-  } catch (err) {
-    return { error: String(err?.message || err), html: '' };
-  } finally {
-    clearTimeout(timeout);
   }
 }

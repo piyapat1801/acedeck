@@ -2,219 +2,50 @@
 
 import React, { useReducer, useEffect, useCallback, useRef, useState, useMemo } from 'react';
 import type {
-  AppStore, Channel, CategoryKey, CurationFilterMode, EngineStatus, Settings,
-  TelemetryResult, ScheduleEvent, Source, SyncAllResponse, ProbeResult,
+  AppStore, Channel, CurationFilterMode,
+  ScheduleEvent, Source, SyncAllResponse, ProbeResult,
 } from './types';
-import { CATEGORIES, generateDemoData } from './types';
-import { categorizeChannel, generateChannelKey } from './utils/categorizer';
-import { getChannelCuration, TIER_ORDER, getHealthPriority } from './utils/curator';
+import { CATEGORIES } from './types';
+import { categorizeChannel, generateChannelKey, normalizeChannelName } from './utils/categorizer';
+import { curateChannel, getChannelCuration, TIER_ORDER, getHealthPriority } from './utils/curator';
+import { buildSmoothM3U, buildSingleChannelM3U, downloadM3U, isHLSStream, isInfohashStream } from './utils/m3u';
+import { storeReducer, defaultState } from './state/storeReducer';
 import { ChannelCard } from './components/ChannelCard';
 import { SchedulePanel } from './components/SchedulePanel';
 import { SourcesModal } from './components/SourcesModal';
 import {
   IconEngine, IconSync, IconProbe, IconSearch, IconSettings, IconStop,
-  IconExport, IconCheck, IconX, IconCalendar,
+  IconX, IconCalendar,
 } from './components/Icons';
-
-/* ── State ── */
-
-interface AppState {
-  store: AppStore;
-  engine: EngineStatus;
-  activeCategory: CategoryKey;
-  curationMode: CurationFilterMode;
-  searchQuery: string;
-  filterSmooth: boolean;
-  filterHideDead: boolean;
-  sortBy: 'score' | 'name' | 'peers';
-  showSources: boolean;
-  showSettings: boolean;
-  showSchedule: boolean;
-}
-
-type Action =
-  | { type: 'SET_STORE'; store: AppStore }
-  | { type: 'SET_ENGINE'; engine: EngineStatus }
-  | { type: 'SET_CATEGORY'; category: CategoryKey }
-  | { type: 'SET_CURATION_MODE'; mode: CurationFilterMode }
-  | { type: 'SET_SEARCH'; query: string }
-  | { type: 'TOGGLE_SMOOTH' }
-  | { type: 'TOGGLE_HIDE_DEAD' }
-  | { type: 'SET_SORT'; sortBy: 'score' | 'name' | 'peers' }
-  | { type: 'UPDATE_PROBE'; channelKey: string; cidIndex: number; telemetry: TelemetryResult }
-  | { type: 'SET_CHANNELS'; channels: Record<string, Channel> }
-  | { type: 'SET_SCHEDULE'; schedule: ScheduleEvent[] }
-  | { type: 'TOGGLE_FAVORITE'; channelKey: string }
-  | { type: 'PIN_PRIMARY'; channelKey: string; cidIndex: number }
-  | { type: 'PROMOTE'; channelKey: string; cidIndex: number }
-  | { type: 'UPDATE_CHANNEL_BANNER'; channelKey: string; bannerUrl: string | undefined }
-  | { type: 'SET_SOURCES'; sources: Source[] }
-  | { type: 'ADD_SOURCE'; source: Source }
-  | { type: 'REMOVE_SOURCE'; id: string }
-  | { type: 'TOGGLE_SOURCE'; id: string }
-  | { type: 'ADD_EVENT'; event: ScheduleEvent }
-  | { type: 'REMOVE_EVENT'; id: string }
-  | { type: 'BULK_EVENTS'; events: ScheduleEvent[] }
-  | { type: 'UPDATE_SETTINGS'; settings: Partial<Settings> }
-  | { type: 'SHOW_SOURCES'; show: boolean }
-  | { type: 'SHOW_SETTINGS'; show: boolean }
-  | { type: 'SHOW_SCHEDULE'; show: boolean }
-  | { type: 'LOAD_DEMO' };
-
-const defaultStore: AppStore = {
-  settings: { engineHost: '127.0.0.1', enginePort: 6878, probeDurationSec: 10, autoPromote: true },
-  sources: [],
-  channels: {},
-  schedule: [],
-};
-
-const defaultState: AppState = {
-  store: defaultStore,
-  engine: { online: false, version: null, host: '127.0.0.1', port: 6878 },
-  activeCategory: 'all',
-  curationMode: 'curated',
-  searchQuery: '',
-  filterSmooth: false,
-  filterHideDead: false,
-  sortBy: 'score',
-  showSources: false,
-  showSettings: false,
-  showSchedule: false,
-};
-
-function reducer(state: AppState, action: Action): AppState {
-  const s = { ...state, store: { ...state.store } };
-
-  switch (action.type) {
-    case 'SET_STORE':
-      return { ...state, store: action.store };
-    case 'SET_ENGINE':
-      return { ...state, engine: action.engine };
-    case 'SET_CATEGORY':
-      return { ...state, activeCategory: action.category };
-    case 'SET_CURATION_MODE':
-      return { ...state, curationMode: action.mode };
-    case 'SET_SCHEDULE':
-      s.store.schedule = action.schedule;
-      return s;
-    case 'SET_SEARCH':
-      return { ...state, searchQuery: action.query };
-    case 'TOGGLE_SMOOTH':
-      return { ...state, filterSmooth: !state.filterSmooth };
-    case 'TOGGLE_HIDE_DEAD':
-      return { ...state, filterHideDead: !state.filterHideDead };
-    case 'SET_SORT':
-      return { ...state, sortBy: action.sortBy };
-
-    case 'UPDATE_PROBE': {
-      const ch = { ...s.store.channels[action.channelKey] };
-      if (!ch) return state;
-      ch.ids = [...ch.ids];
-      ch.ids[action.cidIndex] = { ...ch.ids[action.cidIndex], lastProbe: action.telemetry };
-      s.store.channels = { ...s.store.channels, [action.channelKey]: ch };
-      return s;
-    }
-
-    case 'SET_CHANNELS':
-      s.store.channels = action.channels;
-      return s;
-
-    case 'TOGGLE_FAVORITE': {
-      const ch = { ...s.store.channels[action.channelKey] };
-      ch.favorite = !ch.favorite;
-      s.store.channels = { ...s.store.channels, [action.channelKey]: ch };
-      return s;
-    }
-
-    case 'UPDATE_CHANNEL_BANNER': {
-      const ch = { ...s.store.channels[action.channelKey], bannerUrl: action.bannerUrl };
-      s.store.channels = { ...s.store.channels, [action.channelKey]: ch };
-      return s;
-    }
-
-    case 'PIN_PRIMARY': {
-      const ch = { ...s.store.channels[action.channelKey] };
-      ch.ids = ch.ids.map((id, i) => ({
-        ...id,
-        isPinned: i === action.cidIndex ? !id.isPinned : id.isPinned,
-      }));
-      s.store.channels = { ...s.store.channels, [action.channelKey]: ch };
-      return s;
-    }
-
-    case 'PROMOTE': {
-      const ch = { ...s.store.channels[action.channelKey] };
-      ch.ids = ch.ids.map((id, i) => ({
-        ...id,
-        isPrimary: i === action.cidIndex,
-      }));
-      s.store.channels = { ...s.store.channels, [action.channelKey]: ch };
-      return s;
-    }
-
-    case 'SET_SOURCES':
-      s.store.sources = action.sources;
-      return s;
-    case 'ADD_SOURCE':
-      s.store.sources = [...s.store.sources, action.source];
-      return s;
-    case 'REMOVE_SOURCE':
-      s.store.sources = s.store.sources.filter(src => src.id !== action.id);
-      return s;
-    case 'TOGGLE_SOURCE':
-      s.store.sources = s.store.sources.map(src =>
-        src.id === action.id ? { ...src, enabled: !src.enabled } : src
-      );
-      return s;
-
-    case 'ADD_EVENT':
-      s.store.schedule = [...s.store.schedule, action.event];
-      return s;
-    case 'REMOVE_EVENT':
-      s.store.schedule = s.store.schedule.filter(ev => ev.id !== action.id);
-      return s;
-    case 'BULK_EVENTS':
-      s.store.schedule = [...s.store.schedule, ...action.events];
-      return s;
-
-    case 'UPDATE_SETTINGS':
-      s.store.settings = { ...s.store.settings, ...action.settings };
-      return s;
-
-    case 'SHOW_SOURCES':
-      return { ...state, showSources: action.show };
-    case 'SHOW_SETTINGS':
-      return { ...state, showSettings: action.show };
-    case 'SHOW_SCHEDULE':
-      return { ...state, showSchedule: action.show };
-
-    case 'LOAD_DEMO': {
-      const demo = generateDemoData();
-      s.store.channels = demo.channels;
-      s.store.schedule = demo.schedule;
-      return s;
-    }
-
-    default:
-      return state;
-  }
-}
 
 /* ── App ── */
 
+interface QueueItem {
+  channelKey: string;
+  cidIndex: number;
+  cid: string;
+  streamUrl?: string;
+  protocol?: string;
+  streamKind?: 'content_id' | 'infohash';
+}
+
 const App: React.FC = () => {
-  const [state, dispatch] = useReducer(reducer, defaultState);
+  const [state, dispatch] = useReducer(storeReducer, defaultState);
   const { store, engine, activeCategory, curationMode, searchQuery, filterSmooth, filterHideDead, sortBy } = state;
   const searchRef = useRef<HTMLInputElement>(null);
 
   // Test queue state
-  const [testQueue, setTestQueue] = useState<{ channelKey: string; cidIndex: number; cid: string; streamUrl?: string; protocol?: string }[]>([]);
+  const [testQueue, setTestQueue] = useState<QueueItem[]>([]);
   const [testingIdx, setTestingIdx] = useState(-1);
   const [testingCid, setTestingCid] = useState<string | null>(null);
   const cancelRef = useRef(false);
+  const batchAbortRef = useRef<AbortController | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncingSchedule, setSyncingSchedule] = useState(false);
   const isHydrated = useRef(false);
+  const skipNextSaveRef = useRef(false);
+  const storeRef = useRef<AppStore>(store);
+  storeRef.current = store;
   const [visibleCount, setVisibleCount] = useState(60);
 
   // Reset pagination when filters/tab/search change
@@ -225,29 +56,56 @@ const App: React.FC = () => {
   /* ── Load store on mount ── */
   useEffect(() => {
     fetch('/api/store')
-      .then(r => r.json())
+      .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then(data => {
+        skipNextSaveRef.current = true;
         dispatch({ type: 'SET_STORE', store: data });
-        // Mark hydrated on the NEXT tick so the save effect triggered
-        // by SET_STORE sees isHydrated === false and skips.
         requestAnimationFrame(() => { isHydrated.current = true; });
       })
       .catch(() => { isHydrated.current = true; });
   }, []);
 
-  /* ── Persist store on change (only after initial hydration) ── */
+  /* ── Persist store on change (skipping server-origin updates + flushing before sync) ── */
   const saveTimer = useRef<ReturnType<typeof setTimeout>>();
+
+  const flushStoreNow = useCallback(async () => {
+    if (!isHydrated.current) return;
+    if (saveTimer.current) {
+      clearTimeout(saveTimer.current);
+      saveTimer.current = undefined;
+      try {
+        await fetch('/api/store', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(storeRef.current),
+        });
+      } catch {}
+    }
+  }, []);
+
   useEffect(() => {
-    if (!isHydrated.current) return;          // ← skip pre-hydration & hydration render
+    if (!isHydrated.current) return;
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false;
+      return;
+    }
     clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => {
+      saveTimer.current = undefined;
       fetch('/api/store', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(store),
+        body: JSON.stringify(storeRef.current),
       }).catch(() => {});
     }, 1000);
   }, [store]);
+
+  useEffect(() => {
+    return () => {
+      clearTimeout(saveTimer.current);
+      batchAbortRef.current?.abort();
+    };
+  }, []);
 
   /* ── Engine status polling ── */
   useEffect(() => {
@@ -270,51 +128,79 @@ const App: React.FC = () => {
         searchRef.current?.focus();
       }
       if (e.key === 'Escape') {
-        searchRef.current?.blur();
-        dispatch({ type: 'SET_SEARCH', query: '' });
+        if (state.showSettings) {
+          dispatch({ type: 'SHOW_SETTINGS', show: false });
+          return;
+        }
+        if (state.showSources) {
+          dispatch({ type: 'SHOW_SOURCES', show: false });
+          return;
+        }
+        if (state.showSchedule) {
+          dispatch({ type: 'SHOW_SCHEDULE', show: false });
+          return;
+        }
+        if (document.activeElement === searchRef.current) {
+          searchRef.current?.blur();
+          dispatch({ type: 'SET_SEARCH', query: '' });
+        }
       }
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, []);
+  }, [state.showSettings, state.showSources, state.showSchedule]);
 
   /* ── Sync All ── */
   const handleSyncAll = useCallback(async () => {
     setSyncing(true);
     try {
+      await flushStoreNow();
       const res = await fetch('/api/sources/sync-all', { method: 'POST' });
-      const data: SyncAllResponse & { schedule?: ScheduleEvent[] } = await res.json();
+      if (!res.ok) return;
+      const data: SyncAllResponse = await res.json();
+      skipNextSaveRef.current = true;
       dispatch({ type: 'SET_CHANNELS', channels: data.channels });
       if (Array.isArray(data.schedule)) dispatch({ type: 'SET_SCHEDULE', schedule: data.schedule });
-      // Refresh sources status
-      const storeRes = await fetch('/api/store').then(r => r.json());
-      dispatch({ type: 'SET_SOURCES', sources: storeRes.sources });
-    } catch {}
-    setSyncing(false);
-  }, []);
+      if (Array.isArray(data.sources)) {
+        dispatch({ type: 'SET_SOURCES', sources: data.sources });
+      } else {
+        const storeRes = await fetch('/api/store').then(r => r.json());
+        if (Array.isArray(storeRes.sources)) dispatch({ type: 'SET_SOURCES', sources: storeRes.sources });
+      }
+    } catch {} finally {
+      setSyncing(false);
+    }
+  }, [flushStoreNow]);
 
   /* ── Sync Live Sports Schedule ── */
   const handleSyncSchedule = useCallback(async () => {
     setSyncingSchedule(true);
     try {
+      await flushStoreNow();
       const res = await fetch('/api/schedule/sync', { method: 'POST' });
+      if (!res.ok) return;
       const data = await res.json();
       if (Array.isArray(data.events)) {
+        skipNextSaveRef.current = true;
         dispatch({ type: 'SET_SCHEDULE', schedule: data.events });
       }
-    } catch {}
-    setSyncingSchedule(false);
-  }, []);
+    } catch {} finally {
+      setSyncingSchedule(false);
+    }
+  }, [flushStoreNow]);
 
   /* ── Purge Junk Channels from Store ── */
   const handlePurgeJunk = useCallback(async () => {
     try {
+      await flushStoreNow();
       const res = await fetch('/api/store/curate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ purgeJunk: true }),
       });
+      if (!res.ok) return null;
       const data = await res.json();
+      skipNextSaveRef.current = true;
       if (data.channels) dispatch({ type: 'SET_CHANNELS', channels: data.channels });
       if (Array.isArray(data.schedule)) dispatch({ type: 'SET_SCHEDULE', schedule: data.schedule });
       return {
@@ -324,62 +210,87 @@ const App: React.FC = () => {
     } catch {
       return null;
     }
-  }, []);
+  }, [flushStoreNow]);
 
   /* ── Sync One ── */
   const handleSyncOne = useCallback(async (sourceId: string) => {
     try {
+      await flushStoreNow();
       const res = await fetch(`/api/sources/sync/${sourceId}`, { method: 'POST' });
+      if (!res.ok) return;
       const data = await res.json();
+      skipNextSaveRef.current = true;
       if (data.channels) dispatch({ type: 'SET_CHANNELS', channels: data.channels });
-      const storeRes = await fetch('/api/store').then(r => r.json());
-      dispatch({ type: 'SET_SOURCES', sources: storeRes.sources });
+      if (Array.isArray(data.schedule)) dispatch({ type: 'SET_SCHEDULE', schedule: data.schedule });
+      if (Array.isArray(data.sources)) {
+        dispatch({ type: 'SET_SOURCES', sources: data.sources });
+      } else {
+        const storeRes = await fetch('/api/store').then(r => r.json());
+        if (Array.isArray(storeRes.sources)) dispatch({ type: 'SET_SOURCES', sources: storeRes.sources });
+      }
     } catch {}
+  }, [flushStoreNow]);
+
+  /* ── Helper: maybe auto-promote after a probe result ── */
+  const maybeAutoPromote = useCallback((channelKey: string, cidIndex: number, telemetry: ProbeResult['telemetry']) => {
+    const currentStore = storeRef.current;
+    if (!currentStore.settings.autoPromote || telemetry.rating !== 'smooth') return;
+    const ch = currentStore.channels[channelKey];
+    if (!ch) return;
+    const primary = ch.ids.find(id => id.isPrimary);
+    if (primary && !primary.isPinned) {
+      const primaryScore = primary.lastProbe?.score ?? -1;
+      if (telemetry.score > primaryScore) {
+        dispatch({ type: 'PROMOTE', channelKey, cidIndex });
+      }
+    }
   }, []);
 
   /* ── Test single ID (Ace Stream or HLS) ── */
-  const testSingleId = useCallback(async (cidOrKey: string, opts?: { streamUrl?: string; protocol?: string }) => {
+  const testSingleId = useCallback(async (
+    cidOrKey: string,
+    opts?: { streamUrl?: string; protocol?: string; streamKind?: 'content_id' | 'infohash'; channelKey?: string; cidIndex?: number }
+  ) => {
     setTestingCid(cidOrKey);
     const isHLS = opts?.protocol === 'hls' || (!cidOrKey && !!opts?.streamUrl);
     try {
       const payload = isHLS && opts?.streamUrl
         ? { streamUrl: opts.streamUrl, protocol: 'hls' }
-        : { cid: cidOrKey };
+        : { cid: cidOrKey, streamKind: opts?.streamKind || 'content_id' };
 
       const res = await fetch('/api/probe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
+      if (!res.ok) return;
       const data: ProbeResult = await res.json();
+      if (!data?.telemetry) return;
 
-      // Find which channel and index this stream belongs to
-      for (const [key, ch] of Object.entries(store.channels)) {
+      // Prefer exact (channelKey, cidIndex) if provided; otherwise scan channels
+      if (opts?.channelKey !== undefined && opts?.cidIndex !== undefined) {
+        dispatch({ type: 'UPDATE_PROBE', channelKey: opts.channelKey, cidIndex: opts.cidIndex, telemetry: data.telemetry });
+        maybeAutoPromote(opts.channelKey, opts.cidIndex, data.telemetry);
+        return;
+      }
+
+      for (const [key, ch] of Object.entries(storeRef.current.channels)) {
         const idx = ch.ids.findIndex(id =>
           isHLS ? id.streamUrl === opts?.streamUrl : id.cid === cidOrKey
         );
         if (idx !== -1) {
           dispatch({ type: 'UPDATE_PROBE', channelKey: key, cidIndex: idx, telemetry: data.telemetry });
-
-          // Auto-promote if enabled
-          if (store.settings.autoPromote && data.telemetry.rating === 'smooth') {
-            const primary = ch.ids.find(id => id.isPrimary);
-            if (primary && !primary.isPinned) {
-              const primaryScore = primary.lastProbe?.score ?? -1;
-              if (data.telemetry.score > primaryScore) {
-                dispatch({ type: 'PROMOTE', channelKey: key, cidIndex: idx });
-              }
-            }
-          }
+          maybeAutoPromote(key, idx, data.telemetry);
           break;
         }
       }
-    } catch {}
-    setTestingCid(null);
-  }, [store.channels, store.settings.autoPromote]);
+    } catch {} finally {
+      setTestingCid(null);
+    }
+  }, [maybeAutoPromote]);
 
   /* ── Batch Test Queue ── */
-  const startBatchTest = useCallback((items: { channelKey: string; cidIndex: number; cid: string; streamUrl?: string; protocol?: string }[]) => {
+  const startBatchTest = useCallback((items: QueueItem[]) => {
     if (items.length === 0) return;
     cancelRef.current = false;
     setTestQueue(items);
@@ -408,75 +319,86 @@ const App: React.FC = () => {
 
     const payload = isHLS && item.streamUrl
       ? { streamUrl: item.streamUrl, protocol: 'hls' }
-      : { cid: item.cid };
+      : { cid: item.cid, streamKind: item.streamKind || 'content_id' };
+
+    const controller = new AbortController();
+    batchAbortRef.current = controller;
 
     fetch('/api/probe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal: controller.signal,
     })
-      .then(r => r.json())
+      .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((data: ProbeResult) => {
+        if (cancelRef.current || !data?.telemetry) return;
         dispatch({ type: 'UPDATE_PROBE', channelKey: item.channelKey, cidIndex: item.cidIndex, telemetry: data.telemetry });
+        maybeAutoPromote(item.channelKey, item.cidIndex, data.telemetry);
       })
       .catch(() => {})
       .finally(() => {
+        if (batchAbortRef.current === controller) batchAbortRef.current = null;
         setTestingCid(null);
-        setTestingIdx(prev => prev + 1);
+        if (!cancelRef.current) {
+          setTestingIdx(prev => prev + 1);
+        } else {
+          setTestQueue([]);
+          setTestingIdx(-1);
+        }
       });
-  }, [testingIdx, testQueue]);
+  }, [testingIdx, testQueue, maybeAutoPromote]);
 
   const cancelBatch = useCallback(() => {
     cancelRef.current = true;
+    batchAbortRef.current?.abort();
   }, []);
 
-  /* ── Import Raw Paste ── */
+  /* ── Import Raw Paste (Immutable + Normalized + Curated) ── */
   const handleImportPaste = useCallback((items: { cid: string; label: string }[]) => {
-    const channels = { ...store.channels };
+    const channels: Record<string, Channel> = { ...storeRef.current.channels };
     for (const item of items) {
-      const key = generateChannelKey(item.label);
-      const category = categorizeChannel(item.label);
-      if (!channels[key]) {
-        channels[key] = {
-          canonicalName: item.label,
-          category,
-          favorite: false,
-          manualCategory: null,
-          ids: [],
-        };
-      }
-      if (!channels[key].ids.find(id => id.cid === item.cid)) {
-        channels[key].ids.push({
+      const { canonical, tags } = normalizeChannelName(item.label);
+      const key = generateChannelKey(canonical, item.cid);
+      const category = categorizeChannel(canonical);
+      const existingCh = channels[key];
+      const nextIds = existingCh ? [...existingCh.ids] : [];
+      if (!nextIds.some(id => id.cid === item.cid)) {
+        nextIds.push({
           cid: item.cid,
+          streamUrl: null,
+          protocol: 'acestream',
+          streamKind: 'content_id',
           originalName: item.label,
-          qualityTags: [],
+          qualityTags: tags,
           sources: ['paste'],
-          isPrimary: channels[key].ids.length === 0,
+          isPrimary: nextIds.length === 0,
           isPinned: false,
           lastProbe: null,
         });
       }
+      const nextCh: Channel = existingCh
+        ? { ...existingCh, ids: nextIds }
+        : {
+            canonicalName: canonical,
+            category,
+            favorite: false,
+            manualCategory: null,
+            ids: nextIds,
+          };
+      const { tier, curationScore } = curateChannel(nextCh);
+      nextCh.tier = tier;
+      nextCh.curationScore = curationScore;
+      channels[key] = nextCh;
     }
     dispatch({ type: 'SET_CHANNELS', channels });
     dispatch({ type: 'SHOW_SOURCES', show: false });
-  }, [store.channels]);
+  }, []);
 
-  /* ── Export M3U ── */
+  /* ── Export M3U (supports HLS + infohash + content_id) ── */
   const exportM3U = useCallback(() => {
-    let m3u = '#EXTM3U\n';
-    const { engineHost, enginePort } = store.settings;
-    for (const ch of Object.values(store.channels)) {
-      const primary = ch.ids.find(id => id.isPrimary) || ch.ids[0];
-      if (!primary || primary.lastProbe?.rating !== 'smooth') continue;
-      m3u += `#EXTINF:-1,${ch.canonicalName}\n`;
-      m3u += `http://${engineHost}:${enginePort}/ace/getstream?id=${primary.cid}\n`;
-    }
-    const blob = new Blob([m3u], { type: 'audio/mpegurl' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `acedeck-smooth-${new Date().toISOString().slice(0, 10)}.m3u`;
-    a.click();
-    URL.revokeObjectURL(a.href);
+    const m3u = buildSmoothM3U(store.channels, store.settings);
+    downloadM3U(m3u, `acedeck-smooth-${new Date().toISOString().slice(0, 10)}.m3u`);
   }, [store.channels, store.settings]);
 
   /* ── Restore Verified Presets ── */
@@ -486,14 +408,12 @@ const App: React.FC = () => {
       if (!res.ok) return;
       const presets: Source[] = await res.json();
       for (const preset of presets) {
-        if (!store.sources.find(s => s.url === preset.url)) {
+        if (!storeRef.current.sources.find(s => s.url === preset.url)) {
           dispatch({ type: 'ADD_SOURCE', source: preset });
         }
       }
-    } catch {
-      // Silently ignore
-    }
-  }, [store.sources]);
+    } catch {}
+  }, []);
 
   /* ── Play channel (via Engine API for Ace Stream, or direct URL for HLS) ── */
   const playChannel = useCallback(async (channelKey: string) => {
@@ -501,13 +421,11 @@ const App: React.FC = () => {
     if (!ch) return;
     const primary = ch.ids.find(id => id.isPrimary) || ch.ids[0];
     if (!primary) return;
-    if (primary.protocol === 'hls' || (!primary.cid && primary.streamUrl)) {
+    if (isHLSStream(primary)) {
       if (primary.streamUrl) window.open(primary.streamUrl, '_blank');
       return;
     }
-    const isInfohash =
-      primary.streamKind === 'infohash' ||
-      primary.sources.some(s => s.includes('acestream-api'));
+    const isInfohash = isInfohashStream(primary);
 
     if (engine.online) {
       try {
@@ -516,12 +434,17 @@ const App: React.FC = () => {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ cid: primary.cid, streamKind: isInfohash ? 'infohash' : 'content_id' }),
         });
-        const data = await res.json();
+        const data = res.ok ? await res.json() : null;
         if (data?.ok || data?.dead) return;
       } catch {}
     }
-    if (!isInfohash) window.open(`acestream://${primary.cid}`, '_blank');
-  }, [store.channels, engine.online]);
+    if (isInfohash) {
+      const m3u = buildSingleChannelM3U(ch.canonicalName, primary, store.settings);
+      downloadM3U(m3u, `${ch.canonicalName.replace(/[^a-zA-Z0-9]/g, '_')}.m3u`);
+    } else {
+      window.open(`acestream://${primary.cid}`, '_blank');
+    }
+  }, [store.channels, store.settings, engine.online]);
 
   /* ── Filter & Sort Channels ── */
   const matchesCurationMode = useCallback((ch: Channel) => {
@@ -557,11 +480,11 @@ const App: React.FC = () => {
           if (!match) return false;
         }
 
-        // Health filters
+        // Health filters (use rating so dead HLS with score 25-35 is properly hidden)
         const primary = ch.ids.find(id => id.isPrimary) || ch.ids[0];
-        const score = primary?.lastProbe?.score ?? -1;
-        if (filterSmooth && score < 70) return false;
-        if (filterHideDead && score >= 0 && score < 30) return false;
+        const rating = primary?.lastProbe?.rating;
+        if (filterSmooth && rating !== 'smooth') return false;
+        if (filterHideDead && rating === 'dead') return false;
 
         return true;
       })
@@ -607,27 +530,37 @@ const App: React.FC = () => {
     });
   }, [filteredChannels, sortBy]);
 
-  /* ── Test visible channels ── */
+  const hasVisibleHLS = useMemo(() => {
+    return sortedKeys.slice(0, visibleCount).some(key => {
+      const ch = filteredChannels[key];
+      const primary = ch?.ids.find(id => id.isPrimary) || ch?.ids[0];
+      return primary ? isHLSStream(primary) : false;
+    });
+  }, [sortedKeys, visibleCount, filteredChannels]);
+
+  /* ── Test visible channels (supports HLS even when engine is offline) ── */
   const testVisible = useCallback(() => {
-    const items: { channelKey: string; cidIndex: number; cid: string; streamUrl?: string; protocol?: string }[] = [];
+    const items: QueueItem[] = [];
     for (const key of sortedKeys.slice(0, visibleCount)) {
       const ch = filteredChannels[key];
       if (!ch) continue;
       const idx = ch.ids.findIndex(id => id.isPrimary);
       const targetIdx = idx !== -1 ? idx : 0;
       const sid = ch.ids[targetIdx];
-      if (sid) {
-        items.push({
-          channelKey: key,
-          cidIndex: targetIdx,
-          cid: sid.cid,
-          streamUrl: sid.streamUrl ?? undefined,
-          protocol: sid.protocol,
-        });
-      }
+      if (!sid) continue;
+      const isHLS = isHLSStream(sid);
+      if (!isHLS && !engine.online) continue;
+      items.push({
+        channelKey: key,
+        cidIndex: targetIdx,
+        cid: sid.cid,
+        streamUrl: sid.streamUrl ?? undefined,
+        protocol: sid.protocol,
+        streamKind: isInfohashStream(sid) ? 'infohash' : 'content_id',
+      });
     }
     startBatchTest(items);
-  }, [sortedKeys, visibleCount, filteredChannels, startBatchTest]);
+  }, [sortedKeys, visibleCount, filteredChannels, engine.online, startBatchTest]);
 
   /* ── Category counts ── */
   const categoryCounts = useMemo(() => {
@@ -712,7 +645,7 @@ const App: React.FC = () => {
           ) : (
             <button
               onClick={testVisible}
-              disabled={!engine.online || sortedKeys.length === 0}
+              disabled={(!engine.online && !hasVisibleHLS) || sortedKeys.length === 0}
               className="btn-ghost py-1 px-2 text-xs"
             >
               <IconProbe className="w-3.5 h-3.5" /> Test Visible
@@ -904,7 +837,6 @@ const App: React.FC = () => {
           <SchedulePanel
             schedule={store.schedule}
             channels={store.channels}
-            settings={store.settings}
             engineOnline={engine.online}
             syncingSchedule={syncingSchedule}
             onSyncSchedule={handleSyncSchedule}
@@ -921,8 +853,6 @@ const App: React.FC = () => {
         <SourcesModal
           sources={store.sources}
           store={store}
-          channels={store.channels}
-          settings={store.settings}
           onClose={() => dispatch({ type: 'SHOW_SOURCES', show: false })}
           onAddSource={src => dispatch({ type: 'ADD_SOURCE', source: src })}
           onRemoveSource={id => dispatch({ type: 'REMOVE_SOURCE', id })}

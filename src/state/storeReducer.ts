@@ -1,0 +1,243 @@
+/* ── AceDeck Application State & Pure Reducer ── */
+
+import type {
+  AppStore,
+  CategoryKey,
+  Channel,
+  CurationFilterMode,
+  EngineStatus,
+  ScheduleEvent,
+  Settings,
+  Source,
+  TelemetryResult,
+} from '../types';
+import { generateDemoData } from '../types';
+import { curateChannel } from '../utils/curator';
+
+export interface AppState {
+  store: AppStore;
+  engine: EngineStatus;
+  activeCategory: CategoryKey;
+  curationMode: CurationFilterMode;
+  searchQuery: string;
+  filterSmooth: boolean;
+  filterHideDead: boolean;
+  sortBy: 'score' | 'name' | 'peers';
+  showSources: boolean;
+  showSettings: boolean;
+  showSchedule: boolean;
+}
+
+export type Action =
+  | { type: 'SET_STORE'; store: AppStore }
+  | { type: 'SET_ENGINE'; engine: EngineStatus }
+  | { type: 'SET_CATEGORY'; category: CategoryKey }
+  | { type: 'SET_CURATION_MODE'; mode: CurationFilterMode }
+  | { type: 'SET_SEARCH'; query: string }
+  | { type: 'TOGGLE_SMOOTH' }
+  | { type: 'TOGGLE_HIDE_DEAD' }
+  | { type: 'SET_SORT'; sortBy: 'score' | 'name' | 'peers' }
+  | { type: 'UPDATE_PROBE'; channelKey: string; cidIndex: number; telemetry: TelemetryResult }
+  | { type: 'SET_CHANNELS'; channels: Record<string, Channel> }
+  | { type: 'SET_SCHEDULE'; schedule: ScheduleEvent[] }
+  | { type: 'TOGGLE_FAVORITE'; channelKey: string }
+  | { type: 'PIN_PRIMARY'; channelKey: string; cidIndex: number }
+  | { type: 'PROMOTE'; channelKey: string; cidIndex: number }
+  | { type: 'UPDATE_CHANNEL_BANNER'; channelKey: string; bannerUrl: string | undefined }
+  | { type: 'SET_SOURCES'; sources: Source[] }
+  | { type: 'ADD_SOURCE'; source: Source }
+  | { type: 'REMOVE_SOURCE'; id: string }
+  | { type: 'TOGGLE_SOURCE'; id: string }
+  | { type: 'ADD_EVENT'; event: ScheduleEvent }
+  | { type: 'REMOVE_EVENT'; id: string }
+  | { type: 'BULK_EVENTS'; events: ScheduleEvent[] }
+  | { type: 'UPDATE_SETTINGS'; settings: Partial<Settings> }
+  | { type: 'SHOW_SOURCES'; show: boolean }
+  | { type: 'SHOW_SETTINGS'; show: boolean }
+  | { type: 'SHOW_SCHEDULE'; show: boolean }
+  | { type: 'RESET_FILTERS' }
+  | { type: 'LOAD_DEMO' };
+
+export const defaultStore: AppStore = {
+  settings: { engineHost: '127.0.0.1', enginePort: 6878, probeDurationSec: 10, autoPromote: true },
+  sources: [],
+  channels: {},
+  schedule: [],
+};
+
+export const defaultState: AppState = {
+  store: defaultStore,
+  engine: { online: false, version: null, host: '127.0.0.1', port: 6878 },
+  activeCategory: 'all',
+  curationMode: 'curated',
+  searchQuery: '',
+  filterSmooth: false,
+  filterHideDead: false,
+  sortBy: 'score',
+  showSources: false,
+  showSettings: false,
+  showSchedule: false,
+};
+
+export function storeReducer(state: AppState, action: Action): AppState {
+  const s = { ...state, store: { ...state.store } };
+
+  switch (action.type) {
+    case 'SET_STORE':
+      return {
+        ...state,
+        store: {
+          ...defaultStore,
+          ...action.store,
+          settings: { ...defaultStore.settings, ...(action.store?.settings || {}) },
+          sources: Array.isArray(action.store?.sources) ? action.store.sources : [],
+          channels: action.store?.channels && typeof action.store.channels === 'object' ? action.store.channels : {},
+          schedule: Array.isArray(action.store?.schedule) ? action.store.schedule : [],
+        },
+      };
+    case 'SET_ENGINE':
+      return { ...state, engine: action.engine };
+    case 'SET_CATEGORY':
+      return { ...state, activeCategory: action.category };
+    case 'SET_CURATION_MODE':
+      return { ...state, curationMode: action.mode };
+    case 'SET_SCHEDULE':
+      s.store.schedule = action.schedule;
+      return s;
+    case 'SET_SEARCH':
+      return { ...state, searchQuery: action.query };
+    case 'TOGGLE_SMOOTH':
+      return { ...state, filterSmooth: !state.filterSmooth };
+    case 'TOGGLE_HIDE_DEAD':
+      return { ...state, filterHideDead: !state.filterHideDead };
+    case 'SET_SORT':
+      return { ...state, sortBy: action.sortBy };
+    case 'RESET_FILTERS':
+      return {
+        ...state,
+        activeCategory: 'all',
+        curationMode: 'curated',
+        searchQuery: '',
+        filterSmooth: false,
+        filterHideDead: false,
+      };
+
+    case 'UPDATE_PROBE': {
+      const existing = s.store.channels[action.channelKey];
+      if (!existing || !Array.isArray(existing.ids)) return state;
+      if (action.cidIndex < 0 || action.cidIndex >= existing.ids.length) return state;
+
+      const ids = [...existing.ids];
+      ids[action.cidIndex] = { ...ids[action.cidIndex], lastProbe: action.telemetry };
+      const updated: Channel = { ...existing, ids };
+      const { tier, curationScore } = curateChannel(updated);
+      updated.tier = tier;
+      updated.curationScore = curationScore;
+
+      s.store.channels = { ...s.store.channels, [action.channelKey]: updated };
+      return s;
+    }
+
+    case 'SET_CHANNELS':
+      s.store.channels = action.channels;
+      return s;
+
+    case 'TOGGLE_FAVORITE': {
+      const existing = s.store.channels[action.channelKey];
+      if (!existing) return state;
+      s.store.channels = {
+        ...s.store.channels,
+        [action.channelKey]: { ...existing, favorite: !existing.favorite },
+      };
+      return s;
+    }
+
+    case 'UPDATE_CHANNEL_BANNER': {
+      const existing = s.store.channels[action.channelKey];
+      if (!existing) return state;
+      s.store.channels = {
+        ...s.store.channels,
+        [action.channelKey]: { ...existing, bannerUrl: action.bannerUrl },
+      };
+      return s;
+    }
+
+    case 'PIN_PRIMARY': {
+      const existing = s.store.channels[action.channelKey];
+      if (!existing || !Array.isArray(existing.ids)) return state;
+      if (action.cidIndex < 0 || action.cidIndex >= existing.ids.length) return state;
+
+      const ids = existing.ids.map((id, i) => ({
+        ...id,
+        isPinned: i === action.cidIndex ? !id.isPinned : id.isPinned,
+      }));
+      s.store.channels = { ...s.store.channels, [action.channelKey]: { ...existing, ids } };
+      return s;
+    }
+
+    case 'PROMOTE': {
+      const existing = s.store.channels[action.channelKey];
+      if (!existing || !Array.isArray(existing.ids)) return state;
+      if (action.cidIndex < 0 || action.cidIndex >= existing.ids.length) return state;
+
+      const ids = existing.ids.map((id, i) => ({
+        ...id,
+        isPrimary: i === action.cidIndex,
+        isPinned: i === action.cidIndex ? id.isPinned : false,
+      }));
+      const updated: Channel = { ...existing, ids };
+      const { tier, curationScore } = curateChannel(updated);
+      updated.tier = tier;
+      updated.curationScore = curationScore;
+
+      s.store.channels = { ...s.store.channels, [action.channelKey]: updated };
+      return s;
+    }
+
+    case 'SET_SOURCES':
+      s.store.sources = action.sources;
+      return s;
+    case 'ADD_SOURCE':
+      s.store.sources = [...s.store.sources, action.source];
+      return s;
+    case 'REMOVE_SOURCE':
+      s.store.sources = s.store.sources.filter(src => src.id !== action.id);
+      return s;
+    case 'TOGGLE_SOURCE':
+      s.store.sources = s.store.sources.map(src =>
+        src.id === action.id ? { ...src, enabled: !src.enabled } : src
+      );
+      return s;
+
+    case 'ADD_EVENT':
+      s.store.schedule = [...s.store.schedule, action.event];
+      return s;
+    case 'REMOVE_EVENT':
+      s.store.schedule = s.store.schedule.filter(ev => ev.id !== action.id);
+      return s;
+    case 'BULK_EVENTS':
+      s.store.schedule = [...s.store.schedule, ...action.events];
+      return s;
+
+    case 'UPDATE_SETTINGS':
+      s.store.settings = { ...s.store.settings, ...action.settings };
+      return s;
+
+    case 'SHOW_SOURCES':
+      return { ...state, showSources: action.show };
+    case 'SHOW_SETTINGS':
+      return { ...state, showSettings: action.show };
+    case 'SHOW_SCHEDULE':
+      return { ...state, showSchedule: action.show };
+
+    case 'LOAD_DEMO': {
+      const demo = generateDemoData();
+      s.store.channels = demo.channels;
+      s.store.schedule = demo.schedule;
+      return s;
+    }
+
+    default:
+      return state;
+  }
+}

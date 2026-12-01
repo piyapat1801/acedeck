@@ -1,12 +1,11 @@
 // ── AceDeck Live Sports Schedule Fetcher & Smart Channel Auto-Linker ──
 
-import { fetch, abortSignalTimeout } from './fetch-polyfill.mjs';
-import { curateChannel } from './curator.mjs';
+import { fetchWithTimeout } from './fetch-polyfill.mjs';
+import { curateChannel } from '../shared/channel-rules.mjs';
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const FEED_TIMEOUT_MS = 10_000;
 
-/** Format YYYYMMDD in UTC for ESPN scoreboard date ranges */
 function formatESPNDate(d) {
   const y = d.getUTCFullYear();
   const m = String(d.getUTCMonth() + 1).padStart(2, '0');
@@ -21,6 +20,16 @@ function getDateRange() {
   return `${formatESPNDate(start)}-${formatESPNDate(end)}`;
 }
 
+function safeEndTime(startTime, durationHours) {
+  const ms = new Date(startTime).getTime();
+  if (Number.isNaN(ms)) return null;
+  return new Date(ms + durationHours * 3600 * 1000).toISOString();
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 const ESPN_FEEDS = [
   { league: 'EPL',    label: 'Premier League',        path: 'soccer/eng.1' },
   { league: 'UCL',    label: 'UEFA Champions League', path: 'soccer/uefa.champions' },
@@ -30,7 +39,6 @@ const ESPN_FEEDS = [
   { league: 'NBA',    label: 'NBA',                   path: 'basketball/nba' },
 ];
 
-/** Deterministic League -> Network priority list */
 const LEAGUE_NETWORKS = {
   EPL: [
     'Sky Sports Premier League', 'Sky Sports Main Event', 'TNT Sports', 'BT Sport',
@@ -53,9 +61,6 @@ const LEAGUE_NETWORKS = {
   ],
 };
 
-/**
- * Fetch all live sports schedules concurrently (7-day window).
- */
 export async function fetchAllSchedules(channels = {}) {
   const range = getDateRange();
 
@@ -88,7 +93,6 @@ export async function fetchAllSchedules(channels = {}) {
     }
   }
 
-  // Fallback to Jolpi Ergast F1 API if ESPN F1 returned 0 events
   if (f1Count === 0) {
     try {
       const f1Fallback = await fetchJolpiF1Fallback();
@@ -106,10 +110,7 @@ export async function fetchAllSchedules(channels = {}) {
     }
   }
 
-  // Auto-link every event to matching curated channels
   events = linkEventsToChannels(events, channels);
-
-  // Sort chronologically
   events.sort((a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime());
 
   return { events, feedResults };
@@ -118,18 +119,37 @@ export async function fetchAllSchedules(channels = {}) {
 async function fetchESPNFeed(feed, range) {
   const baseUrl = `https://site.api.espn.com/apis/site/v2/sports/${feed.path}/scoreboard`;
   const urlsToTry = [`${baseUrl}?dates=${range}`, baseUrl];
+
+  let res = null;
+  let lastErr = null;
+
+  for (const url of urlsToTry) {
+    try {
+      const r = await fetchWithTimeout(
+        url,
+        { headers: { 'User-Agent': BROWSER_UA, 'Accept': 'application/json' } },
+        FEED_TIMEOUT_MS
+      );
+      res = r;
+      if (r.ok) break;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  if (!res || !res.ok) {
+    if (lastErr) {
+      const isTimeout = lastErr?.name === 'AbortError' || lastErr?.name === 'TimeoutError';
+      return {
+        status: isTimeout ? 'timeout' : 'error',
+        events: [],
+        error: isTimeout ? 'Timeout (10s)' : String(lastErr?.message || lastErr),
+      };
+    }
+    return { status: 'error', events: [], error: `HTTP ${res?.status || 'error'}` };
+  }
+
   try {
-    let res = null;
-    for (const url of urlsToTry) {
-      res = await fetch(url, {
-        signal: abortSignalTimeout(FEED_TIMEOUT_MS),
-        headers: { 'User-Agent': BROWSER_UA, 'Accept': 'application/json' },
-      });
-      if (res.ok) break;
-    }
-    if (!res || !res.ok) {
-      return { status: 'error', events: [], error: `HTTP ${res?.status || 'error'}` };
-    }
     const data = await res.json();
     const rawEvents = Array.isArray(data?.events) ? data.events : [];
     const parsed = [];
@@ -145,11 +165,7 @@ async function fetchESPNFeed(feed, range) {
 
     return { status: 'ok', events: parsed };
   } catch (err) {
-    return {
-      status: err?.name === 'AbortError' ? 'timeout' : 'error',
-      events: [],
-      error: err?.name === 'AbortError' ? 'Timeout (10s)' : String(err?.message || err),
-    };
+    return { status: 'error', events: [], error: String(err?.message || err) };
   }
 }
 
@@ -211,7 +227,7 @@ function parseTeamEvent(ev, feed) {
 
   const startTime = ev.date || comp.date || new Date().toISOString();
   const durationHours = feed.league === 'NFL' ? 3.5 : feed.league === 'NBA' ? 2.5 : 2.2;
-  const endTime = new Date(new Date(startTime).getTime() + durationHours * 3600 * 1000).toISOString();
+  const endTime = safeEndTime(startTime, durationHours);
 
   return {
     id: `auto-${feed.league.toLowerCase()}-${ev.id}`,
@@ -230,7 +246,7 @@ function parseTeamEvent(ev, feed) {
   };
 }
 
-function parseF1Event(ev, feed) {
+function parseF1Event(ev) {
   const gpName = ev.shortName || ev.name || 'Formula 1 Grand Prix';
   const comps = Array.isArray(ev?.competitions) ? ev.competitions : [];
   if (comps.length === 0) {
@@ -241,7 +257,7 @@ function parseF1Event(ev, feed) {
       competition: 'Formula 1',
       league: 'F1',
       startTime,
-      endTime: new Date(new Date(startTime).getTime() + 2 * 3600 * 1000).toISOString(),
+      endTime: safeEndTime(startTime, 2),
       status: mapESPNStatus(ev.status),
       clockText: ev.status?.type?.shortDetail || undefined,
       broadcastHints: [],
@@ -264,7 +280,7 @@ function parseF1Event(ev, feed) {
       competition: 'Formula 1',
       league: 'F1',
       startTime,
-      endTime: new Date(new Date(startTime).getTime() + 2 * 3600 * 1000).toISOString(),
+      endTime: safeEndTime(startTime, 2),
       status,
       clockText: status !== 'upcoming' ? (statusObj?.type?.shortDetail || '') : undefined,
       broadcastHints: extractBroadcastHints(comp),
@@ -277,10 +293,11 @@ function parseF1Event(ev, feed) {
 }
 
 async function fetchJolpiF1Fallback() {
-  const res = await fetch('https://api.jolpi.ca/ergast/f1/current.json', {
-    signal: abortSignalTimeout(FEED_TIMEOUT_MS),
-    headers: { 'User-Agent': BROWSER_UA, 'Accept': 'application/json' },
-  });
+  const res = await fetchWithTimeout(
+    'https://api.jolpi.ca/ergast/f1/current.json',
+    { headers: { 'User-Agent': BROWSER_UA, 'Accept': 'application/json' } },
+    FEED_TIMEOUT_MS
+  );
   if (!res.ok) return [];
   const data = await res.json();
   const races = data?.MRData?.RaceTable?.Races || [];
@@ -333,7 +350,6 @@ async function fetchJolpiF1Fallback() {
  * Links each event to the top 3–4 matching Tier S/A non-dead channels in `channels`.
  */
 export function linkEventsToChannels(events, channels) {
-  // Pre-score all eligible channels once
   const eligible = [];
   for (const [key, ch] of Object.entries(channels || {})) {
     const { tier, curationScore } = ch.tier && typeof ch.curationScore === 'number'
@@ -357,7 +373,6 @@ export function linkEventsToChannels(events, channels) {
     });
   }
 
-  // Sort eligible channels by quality so best match wins
   eligible.sort((a, b) =>
     (b.tierRank - a.tierRank) ||
     (b.healthRank - a.healthRank) ||
@@ -365,8 +380,9 @@ export function linkEventsToChannels(events, channels) {
   );
 
   return events.map(ev => {
-    // Preserve manually linked channels on manual events
-    if (ev.origin === 'manual' && ev.linkedChannels && ev.linkedChannels.length > 0) {
+    // Preserve manually linked channels on manual/paste events (supports legacy events without `origin`)
+    const isManual = ev.origin === 'manual' || ev.source === 'manual' || ev.source === 'paste';
+    if (isManual && Array.isArray(ev.linkedChannels) && ev.linkedChannels.length > 0) {
       return ev;
     }
 
@@ -383,10 +399,12 @@ export function linkEventsToChannels(events, channels) {
       const term = rawTerm.toLowerCase().replace(/\s+/g, ' ').trim();
       if (term.length < 2) continue;
 
+      const shortRe = term.length <= 4 ? new RegExp(`\\b${escapeRegExp(term)}\\b`, 'i') : null;
+
       const match = eligible.find(ch => {
         if (seen.has(ch.key)) return false;
+        if (shortRe) return shortRe.test(ch.nameLower);
         if (ch.nameLower.includes(term)) return true;
-        // Handle short abbreviations carefully (e.g. "nbc" shouldn't match random substrings)
         const words = term.split(' ').filter(w => w.length >= 2);
         return words.length >= 2 && words.every(w => ch.nameLower.includes(w));
       });

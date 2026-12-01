@@ -1,4 +1,4 @@
-/* ── Client-Side Parsers: Raw Paste, XMLTV, Matchlist ── */
+/* ── Client-Side Parsers: Raw Paste, Matchlist & Schedule Time Helpers ── */
 
 import type { ScheduleEvent } from '../types';
 
@@ -14,17 +14,14 @@ export function parseRawText(text: string): { cid: string; label: string }[] {
     if (seen.has(cid)) continue;
     seen.add(cid);
 
-    // Find label: check the same line before the ID
     const lineStart = text.lastIndexOf('\n', match.index) + 1;
     const before = text.substring(lineStart, match.index).trim();
 
-    // Also check the line after the ID for context
     const lineEnd = text.indexOf('\n', match.index);
     const after = lineEnd > -1
       ? text.substring(match.index + 40, lineEnd).trim()
       : text.substring(match.index + 40, match.index + 100).trim();
 
-    // Clean up label — remove separators, acestream:// prefix, etc.
     let label = before || after || '';
     label = label
       .replace(/acestream:\/\//gi, '')
@@ -37,11 +34,27 @@ export function parseRawText(text: string): { cid: string; label: string }[] {
   return results;
 }
 
+function parseClock24(timeStr: string, meridiem?: string): [number, number] | null {
+  const [rawH, rawM] = timeStr.split(':').map(Number);
+  if (!Number.isInteger(rawH) || !Number.isInteger(rawM) || rawM < 0 || rawM > 59) return null;
+
+  let h = rawH;
+  if (meridiem) {
+    if (h < 1 || h > 12) return null;
+    const upper = meridiem.toUpperCase();
+    if (upper === 'PM' && h < 12) h += 12;
+    else if (upper === 'AM' && h === 12) h = 0;
+  } else if (h < 0 || h > 23) {
+    return null;
+  }
+  return [h, rawM];
+}
+
 /** Parse bulk matchlist text into schedule events.
  *  Supports formats:
  *    "21:00 Arsenal vs Chelsea - Premier League"
  *    "9:00 PM  F1 Grand Prix — Sky Sports F1"
- *    "2024-12-01 21:00 Match Title"
+ *    "2026-12-01 21:00 Match Title"
  */
 export function parseMatchlistText(text: string): Omit<ScheduleEvent, 'id'>[] {
   const lines = text.split(/\r?\n/).filter(l => l.trim());
@@ -51,36 +64,50 @@ export function parseMatchlistText(text: string): Omit<ScheduleEvent, 'id'>[] {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) continue;
 
-    // Try: "YYYY-MM-DD HH:MM Title - Competition"
-    let m = trimmed.match(/^(\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})\s+(.+)/);
+    // Try: "YYYY-MM-DD HH:MM [AM|PM] Title - Competition"
+    let m = trimmed.match(/^(\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})(?:\s*(AM|PM))?\s+(.+)/i);
     if (m) {
-      const { title, competition } = splitTitleCompetition(m[3]);
-      events.push({
-        title,
-        competition,
-        startTime: new Date(`${m[1]}T${padTime(m[2])}:00`).toISOString(),
-        endTime: null,
-        linkedChannels: [],
-        source: 'paste',
-      });
+      const clock = parseClock24(m[2], m[3]);
+      if (clock) {
+        const hh = String(clock[0]).padStart(2, '0');
+        const mm = String(clock[1]).padStart(2, '0');
+        const d = new Date(`${m[1]}T${hh}:${mm}:00`);
+        if (!Number.isNaN(d.getTime())) {
+          const { title, competition } = splitTitleCompetition(m[4]);
+          events.push({
+            title,
+            competition,
+            startTime: d.toISOString(),
+            endTime: null,
+            linkedChannels: [],
+            source: 'paste',
+          });
+          continue;
+        }
+      }
+      // Invalid date/time — skip without throwing
       continue;
     }
 
-    // Try: "HH:MM Title - Competition"
-    m = trimmed.match(/^(\d{1,2}:\d{2})\s*(?:PM|AM)?\s+(.+)/i);
+    // Try: "HH:MM [AM|PM] Title - Competition"
+    m = trimmed.match(/^(\d{1,2}:\d{2})(?:\s*(AM|PM))?\s+(.+)/i);
     if (m) {
-      const { title, competition } = splitTitleCompetition(m[2]);
-      const today = new Date();
-      const [h, min] = padTime(m[1]).split(':').map(Number);
-      today.setHours(h, min, 0, 0);
-      events.push({
-        title,
-        competition,
-        startTime: today.toISOString(),
-        endTime: null,
-        linkedChannels: [],
-        source: 'paste',
-      });
+      const clock = parseClock24(m[1], m[2]);
+      if (clock) {
+        const { title, competition } = splitTitleCompetition(m[3]);
+        const today = new Date();
+        today.setHours(clock[0], clock[1], 0, 0);
+        if (!Number.isNaN(today.getTime())) {
+          events.push({
+            title,
+            competition,
+            startTime: today.toISOString(),
+            endTime: null,
+            linkedChannels: [],
+            source: 'paste',
+          });
+        }
+      }
       continue;
     }
 
@@ -102,7 +129,6 @@ export function parseMatchlistText(text: string): Omit<ScheduleEvent, 'id'>[] {
 }
 
 function splitTitleCompetition(text: string): { title: string; competition: string } {
-  // Split on " - " or " — " or " | "
   const parts = text.split(/\s+[-—|]\s+/);
   if (parts.length >= 2) {
     return { title: parts[0].trim(), competition: parts.slice(1).join(' ').trim() };
@@ -110,16 +136,11 @@ function splitTitleCompetition(text: string): { title: string; competition: stri
   return { title: text.trim(), competition: '' };
 }
 
-function padTime(t: string): string {
-  const [h, m] = t.split(':');
-  return `${h.padStart(2, '0')}:${m.padStart(2, '0')}`;
-}
-
 /** Format relative time for schedule display */
-export function formatRelativeTime(isoStr: string): string {
-  const now = Date.now();
+export function formatRelativeTime(isoStr: string, nowMs = Date.now()): string {
   const target = new Date(isoStr).getTime();
-  const diff = target - now;
+  if (Number.isNaN(target)) return '';
+  const diff = target - nowMs;
 
   if (diff < 0) {
     const mins = Math.floor(-diff / 60000);
@@ -140,27 +161,28 @@ export function formatRelativeTime(isoStr: string): string {
   return `อีก ${days} วัน`;
 }
 
-/** Check if an event is currently ON AIR */
-export function isOnAir(event: ScheduleEvent): boolean {
-  const now = Date.now();
+/** Check if an event's time window overlaps `nowMs` */
+export function isOnAir(event: ScheduleEvent, nowMs = Date.now()): boolean {
   const start = new Date(event.startTime).getTime();
+  if (Number.isNaN(start)) return false;
   const end = event.endTime ? new Date(event.endTime).getTime() : start + 2 * 60 * 60 * 1000;
-  return start <= now && now < end;
+  if (Number.isNaN(end)) return false;
+  return start <= nowMs && nowMs < end;
 }
 
-/** Format time as HH:MM in local timezone */
-export function formatTime(isoStr: string): string {
-  return new Date(isoStr).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', hour12: false });
+/** Canonical live check — respects explicit `finished` / `upcoming` statuses */
+export function isEventLive(event: ScheduleEvent, nowMs = Date.now()): boolean {
+  if (event.status === 'live') return true;
+  if (event.status === 'finished' || event.status === 'upcoming') return false;
+  return isOnAir(event, nowMs);
 }
 
-/** Format date header */
-export function formatDateGroup(isoStr: string): string {
-  const d = new Date(isoStr);
-  const today = new Date();
-  const tomorrow = new Date(today);
-  tomorrow.setDate(today.getDate() + 1);
-
-  if (d.toDateString() === today.toDateString()) return 'วันนี้';
-  if (d.toDateString() === tomorrow.toDateString()) return 'พรุ่งนี้';
-  return d.toLocaleDateString('th-TH', { weekday: 'short', day: 'numeric', month: 'short' });
+/** Current calendar date (YYYY-MM-DD) in ICT (Asia/Bangkok, UTC+7) */
+export function getTodayICTDateString(now = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Bangkok',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
 }

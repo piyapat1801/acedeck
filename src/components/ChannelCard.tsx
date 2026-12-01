@@ -1,9 +1,10 @@
 /* ── ChannelCard — Broadcast Banner Header + Canonical Primary/Backup IDs ── */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import type { Channel, StreamID, TelemetryResult, Settings } from '../types';
 import { getChannelCuration } from '../utils/curator';
 import { getChannelBrand, type BannerPattern } from '../utils/channelBrand';
+import { buildSingleChannelM3U, downloadM3U, isHLSStream, isInfohashStream } from '../utils/m3u';
 import {
   IconPlay, IconProbe, IconPin, IconCopy, IconStar, IconStarFilled,
   IconChevron, IconVLC, IconPromote, IconX, IconCheck,
@@ -16,7 +17,10 @@ interface ChannelCardProps {
   engineOnline: boolean;
   testingCid: string | null;
   onToggleFavorite: (key: string) => void;
-  onTestId: (cid: string, opts?: { streamUrl?: string; protocol?: string }) => void;
+  onTestId: (
+    cid: string,
+    opts?: { streamUrl?: string; protocol?: string; streamKind?: 'content_id' | 'infohash'; channelKey?: string; cidIndex?: number }
+  ) => void;
   onPinPrimary: (channelKey: string, cidIndex: number) => void;
   onPromote: (channelKey: string, cidIndex: number) => void;
   onUpdateBanner?: (channelKey: string, bannerUrl: string | undefined) => void;
@@ -208,7 +212,15 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
           settings={settings}
           engineOnline={engineOnline}
           isTesting={testingCid === sidKey(primary)}
-          onTest={() => onTestId(sidKey(primary), { streamUrl: primary.streamUrl ?? undefined, protocol: primary.protocol })}
+          onTest={() =>
+            onTestId(sidKey(primary), {
+              streamUrl: primary.streamUrl ?? undefined,
+              protocol: primary.protocol,
+              streamKind: isInfohashStream(primary) ? 'infohash' : 'content_id',
+              channelKey,
+              cidIndex: channel.ids.indexOf(primary),
+            })
+          }
           onPin={() => onPinPrimary(channelKey, channel.ids.indexOf(primary))}
           isPrimary
         />
@@ -233,7 +245,15 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
                   settings={settings}
                   engineOnline={engineOnline}
                   isTesting={testingCid === sidKey(sid)}
-                  onTest={() => onTestId(sidKey(sid), { streamUrl: sid.streamUrl ?? undefined, protocol: sid.protocol })}
+                  onTest={() =>
+                    onTestId(sidKey(sid), {
+                      streamUrl: sid.streamUrl ?? undefined,
+                      protocol: sid.protocol,
+                      streamKind: isInfohashStream(sid) ? 'infohash' : 'content_id',
+                      channelKey,
+                      cidIndex: channel.ids.indexOf(sid),
+                    })
+                  }
                   onPin={() => onPinPrimary(channelKey, channel.ids.indexOf(sid))}
                   onPromote={() => onPromote(channelKey, channel.ids.indexOf(sid))}
                   isPrimary={false}
@@ -314,32 +334,45 @@ const StreamIDRow: React.FC<StreamIDRowProps> = ({
   const [copied, setCopied] = useState(false);
   const [playErr, setPlayErr] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout>>();
+  const errTimerRef = useRef<ReturnType<typeof setTimeout>>();
 
-  const isHLS = sid.protocol === 'hls' || (!sid.cid && !!sid.streamUrl);
+  useEffect(() => {
+    return () => {
+      clearTimeout(copyTimerRef.current);
+      clearTimeout(errTimerRef.current);
+    };
+  }, []);
+
+  const isHLS = isHLSStream(sid);
   const streamUrl = sid.streamUrl ?? '';
-
-  /* ── Ace Stream helpers ── */
-  const isInfohash =
-    sid.streamKind === 'infohash' ||
-    (!!sid.streamUrl && sid.streamUrl.includes('infohash=')) ||
-    sid.sources.some(s => s.includes('acestream-api'));
-
-  const aceUrl = (() => {
-    if (isHLS) return '';
-    if (sid.streamUrl && sid.streamUrl.includes('infohash=')) return sid.streamUrl;
-    const param = isInfohash ? 'infohash' : 'id';
-    return `http://${settings.engineHost}:${settings.enginePort}/ace/getstream?${param}=${sid.cid}`;
-  })();
-
+  const isInfohash = isInfohashStream(sid);
   const copyValue = isHLS ? streamUrl : sid.cid;
 
   const copyId = () => {
-    navigator.clipboard.writeText(copyValue);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    const finish = () => {
+      setCopied(true);
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(copyValue).then(finish).catch(() => {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = copyValue;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+          finish();
+        } catch {}
+      });
+    }
   };
 
-  /** Ace: preflight-verified launch in Ace Player HD via Engine API (never pops up "cannot get transport file") */
+  /** Ace: preflight-verified launch in Ace Player HD via Engine API */
   const playAcestream = async () => {
     setPlayErr(null);
     if (engineOnline) {
@@ -353,13 +386,13 @@ const StreamIDRow: React.FC<StreamIDRowProps> = ({
             streamKind: isInfohash ? 'infohash' : 'content_id',
           }),
         });
-        const data = await res.json();
+        const data = res.ok ? await res.json() : null;
         setLaunching(false);
         if (data?.ok) return;
         if (data?.dead) {
-          // Stream failed pre-flight — DO NOT launch Ace Stream popup
           setPlayErr('Offline');
-          setTimeout(() => setPlayErr(null), 3500);
+          clearTimeout(errTimerRef.current);
+          errTimerRef.current = setTimeout(() => setPlayErr(null), 3500);
           return;
         }
       } catch {
@@ -375,24 +408,14 @@ const StreamIDRow: React.FC<StreamIDRowProps> = ({
 
   /** Ace: download 1-click .m3u pointing at local engine */
   const openAceInPlayer = () => {
-    const m3u = `#EXTM3U\n#EXTINF:-1,${sid.originalName}\n${aceUrl}`;
-    const blob = new Blob([m3u], { type: 'audio/mpegurl' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `${sid.originalName.replace(/[^a-zA-Z0-9]/g, '_')}.m3u`;
-    a.click();
-    URL.revokeObjectURL(a.href);
+    const m3u = buildSingleChannelM3U(sid.originalName, sid, settings);
+    downloadM3U(m3u, `${sid.originalName.replace(/[^a-zA-Z0-9]/g, '_')}.m3u`);
   };
 
   /** HLS: download 1-click .m3u pointing directly at the HLS URL */
   const openHLSInPlayer = () => {
-    const m3u = `#EXTM3U\n#EXTINF:-1,${sid.originalName}\n${streamUrl}`;
-    const blob = new Blob([m3u], { type: 'audio/mpegurl' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `${sid.originalName.replace(/[^a-zA-Z0-9]/g, '_')}_hls.m3u`;
-    a.click();
-    URL.revokeObjectURL(a.href);
+    const m3u = buildSingleChannelM3U(sid.originalName, sid, settings);
+    downloadM3U(m3u, `${sid.originalName.replace(/[^a-zA-Z0-9]/g, '_')}_hls.m3u`);
   };
 
   const probe = sid.lastProbe;

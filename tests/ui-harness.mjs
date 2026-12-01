@@ -3,7 +3,7 @@
 // Leave running for browser-based verification.
 
 import { createServer } from 'node:http';
-import { readFileSync, writeFileSync, existsSync, copyFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, copyFileSync, mkdirSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
@@ -173,7 +173,7 @@ async function main() {
     console.log('\n[cleanup] Restoring store.json...');
     if (existsSync(backupPath)) {
       copyFileSync(backupPath, storePath);
-      try { require('fs').unlinkSync(backupPath); } catch {}
+      try { unlinkSync(backupPath); } catch {}
     }
     child.kill();
     process.exit(0);
