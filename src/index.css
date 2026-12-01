@@ -68,28 +68,3 @@ select option {
 .pulse-live {
   animation: pulse-live 1.5s ease-in-out infinite;
 }
-
-/* Temporary compatibility classes for components not yet migrated in Step 3.2-3.5 */
-@layer components {
-  .btn {
-    @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-40 disabled:cursor-not-allowed;
-  }
-  .btn-primary {
-    @apply btn bg-primary text-primary-foreground hover:bg-primary/90;
-  }
-  .btn-ghost {
-    @apply btn text-muted-foreground hover:text-foreground hover:bg-accent;
-  }
-  .btn-danger {
-    @apply btn bg-destructive/15 text-red-400 hover:bg-destructive/25;
-  }
-  .input {
-    @apply w-full bg-background border border-input rounded-md px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring;
-  }
-  .modal-overlay {
-    @apply fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4;
-  }
-  .modal-content {
-    @apply bg-card border border-border rounded-lg w-full max-w-3xl max-h-[85vh] overflow-hidden flex flex-col;
-  }
-}

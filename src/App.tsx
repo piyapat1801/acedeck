@@ -41,6 +41,7 @@ import { storeReducer, defaultState } from '@/state/storeReducer';
 import { ChannelCard } from '@/components/ChannelCard';
 import { SchedulePanel } from '@/components/SchedulePanel';
 import { SourcesModal } from '@/components/SourcesModal';
+import { SettingsDialog } from '@/components/SettingsDialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
@@ -1256,100 +1257,40 @@ const App: React.FC = () => {
         </SheetContent>
       </Sheet>
 
-      {/* ── Sources Modal (Step 3.4 will migrate internals to shadcn Dialog/Tabs) ── */}
-      {state.showSources && (
-        <SourcesModal
-          sources={store.sources}
-          store={store}
-          onClose={() => dispatch({ type: 'SHOW_SOURCES', show: false })}
-          onAddSource={src => dispatch({ type: 'ADD_SOURCE', source: src })}
-          onRemoveSource={id => dispatch({ type: 'REMOVE_SOURCE', id })}
-          onToggleSource={id => dispatch({ type: 'TOGGLE_SOURCE', id })}
-          onSyncAll={handleSyncAll}
-          onSyncOne={handleSyncOne}
-          onImportPaste={handleImportPaste}
-          onImportStore={data => dispatch({ type: 'SET_STORE', store: data })}
-          onExportM3U={exportM3U}
-          onRestorePresets={handleRestorePresets}
-          onPurgeJunk={handlePurgeJunk}
-        />
-      )}
+      {/* ── Sources Dialog (shadcn/ui Dialog + Tabs) ── */}
+      <SourcesModal
+        open={state.showSources}
+        sources={store.sources}
+        store={store}
+        syncing={syncing}
+        onClose={() => dispatch({ type: 'SHOW_SOURCES', show: false })}
+        onAddSource={src => dispatch({ type: 'ADD_SOURCE', source: src })}
+        onRemoveSource={id => dispatch({ type: 'REMOVE_SOURCE', id })}
+        onToggleSource={id => dispatch({ type: 'TOGGLE_SOURCE', id })}
+        onSyncAll={handleSyncAll}
+        onSyncOne={handleSyncOne}
+        onImportPaste={handleImportPaste}
+        onImportStore={data => dispatch({ type: 'SET_STORE', store: data })}
+        onExportM3U={exportM3U}
+        onRestorePresets={handleRestorePresets}
+        onPurgeJunk={handlePurgeJunk}
+      />
 
-      {/* ── Settings Modal (Step 3.5 will extract to SettingsDialog with shadcn Dialog/Switch) ── */}
-      {state.showSettings && (
-        <div className="modal-overlay" onClick={() => dispatch({ type: 'SHOW_SETTINGS', show: false })}>
-          <div className="modal-content max-w-sm" onClick={e => e.stopPropagation()}>
-            <div className="flex items-center justify-between border-b border-border px-4 py-3">
-              <h3 className="text-sm font-semibold">ตั้งค่าระบบ</h3>
-              <button
-                type="button"
-                onClick={() => dispatch({ type: 'SHOW_SETTINGS', show: false })}
-                className="p-1 text-muted-foreground hover:text-foreground"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="space-y-4 p-4">
-              <div>
-                <label className="mb-1 block text-xs text-muted-foreground">Ace Stream Engine Host</label>
-                <input
-                  className="input font-mono text-xs"
-                  value={store.settings.engineHost}
-                  onChange={e => dispatch({ type: 'UPDATE_SETTINGS', settings: { engineHost: e.target.value } })}
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs text-muted-foreground">Ace Stream Engine Port</label>
-                <input
-                  className="input font-mono text-xs"
-                  type="number"
-                  value={store.settings.enginePort}
-                  onChange={e =>
-                    dispatch({ type: 'UPDATE_SETTINGS', settings: { enginePort: parseInt(e.target.value, 10) || 6878 } })
-                  }
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs text-muted-foreground">
-                  ระยะเวลาทดสอบ: {store.settings.probeDurationSec} วินาที
-                </label>
-                <input
-                  type="range"
-                  min={6}
-                  max={15}
-                  value={store.settings.probeDurationSec}
-                  onChange={e =>
-                    dispatch({ type: 'UPDATE_SETTINGS', settings: { probeDurationSec: parseInt(e.target.value, 10) } })
-                  }
-                  className="w-full accent-blue-500"
-                />
-              </div>
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
-                <input
-                  type="checkbox"
-                  checked={store.settings.autoPromote}
-                  onChange={e => dispatch({ type: 'UPDATE_SETTINGS', settings: { autoPromote: e.target.checked } })}
-                  className="rounded"
-                />
-                เลื่อนลิงก์ที่ลื่นที่สุดเป็นหลักอัตโนมัติ
-              </label>
-              <div className="border-t border-border pt-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    dispatch({ type: 'LOAD_DEMO' });
-                    dispatch({ type: 'SHOW_SETTINGS', show: false });
-                  }}
-                  className="w-full"
-                >
-                  โหลดข้อมูลตัวอย่าง
-                </Button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* ── Settings Dialog (Draft-State Save/Cancel + Safe Demo Confirmation) ── */}
+      <SettingsDialog
+        open={state.showSettings}
+        onOpenChange={open => dispatch({ type: 'SHOW_SETTINGS', show: open })}
+        settings={store.settings}
+        engine={engine}
+        onSave={nextSettings => {
+          dispatch({ type: 'UPDATE_SETTINGS', settings: nextSettings });
+          notify('บันทึกการตั้งค่าแล้ว', 'info');
+        }}
+        onLoadDemo={() => {
+          dispatch({ type: 'LOAD_DEMO' });
+          notify('โหลดข้อมูลตัวอย่างเรียบร้อย', 'info');
+        }}
+      />
 
       {/* ── Global Toast Notification ── */}
       {toast && (

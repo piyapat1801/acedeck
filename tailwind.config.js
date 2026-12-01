@@ -44,9 +44,6 @@ export default {
         smooth: { fg: '#34D399', bg: 'rgba(16, 185, 129, 0.12)' },
         unstable: { fg: '#FBBF24', bg: 'rgba(245, 158, 11, 0.12)' },
         dead: { fg: '#F87171', bg: 'rgba(239, 68, 68, 0.12)' },
-        /* Legacy aliases kept during progressive page migration */
-        canvas: 'hsl(var(--background))',
-        panel: { DEFAULT: 'hsl(var(--card))', hover: 'hsl(var(--accent))' },
       },
       borderRadius: {
         lg: 'var(--radius)',
