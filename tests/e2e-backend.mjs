@@ -112,13 +112,14 @@ acestream://${ID_M3U_7}
         setTimeout(() => {
           try { res.writeHead(500); res.end('Server Error'); } catch {}
         }, 15000);
-      } else if (req.url === '/acestream-api-mock') {
-        // Mock Ace Stream API JSON response
+      } else if (req.url.startsWith('/acestream-api-mock')) {
+        // Mock Ace Stream API JSON response (also used by POST /api/discover)
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify([
-          { content_id: 'aabbccdd11223344556677889900aabbccdd1122', name: 'Mock API Channel 1', categories: ['Sports'] },
-          { content_id: 'bbccdd11223344556677889900aabbccdd112233', name: 'Mock API Channel 2', categories: ['Sports'] },
-          { content_id: ID_M3U_4, name: 'beIN SPORTS 1 HD (via API)', categories: ['Sports'] }, // duplicate
+          { content_id: 'aabbccdd11223344556677889900aabbccdd1122', name: 'UFC Fight Night Live', categories: ['Sports'], availability: 0.9 },
+          { content_id: 'bbccdd11223344556677889900aabbccdd112233', name: 'HBO Movies HD', categories: ['Movies'], availability: 0.8 },
+          { content_id: 'ccdd11223344556677889900aabbccdd11223344', name: 'Adult 18+ XXX', categories: ['Adult'], availability: 0.9 },
+          { content_id: ID_M3U_4, name: 'beIN SPORTS 1 HD (via API)', categories: ['Sports'], availability: 0.95 }, // duplicate
         ]));
       } else if (req.url === '/hls-playlist.m3u8') {
         // Mock HLS playlist for probe test
@@ -279,6 +280,7 @@ function startBackend() {
       ...process.env,
       ACEDECK_PORT: String(BACKEND_PORT),
       ACEDECK_DATA_DIR: tempDataDir,
+      ACEDECK_DISCOVER_API_URL: `${MOCK_SOURCE_URL}/acestream-api-mock`,
     };
 
     backendProcess = spawn('node', ['server/index.mjs'], {
@@ -558,9 +560,28 @@ async function testPresetsEndpoint() {
   const { status, data } = await fetchJSON(`${BACKEND_URL}/api/presets`);
   assert(status === 200, 'GET /api/presets returns 200');
   assert(Array.isArray(data), 'Presets endpoint returns array');
-  // The verified-presets.json has 10 entries from live verification
   console.log(`    Presets count: ${data.length}`);
-  assert(data.length >= 0, 'Presets endpoint responds without crashing', `count=${data.length}`);
+  assert(data.length >= 15, 'Expanded presets list loaded (>= 15 entries)', `count=${data.length}`);
+}
+
+async function testDiscoverEndpoint() {
+  console.log('\n── Test: POST /api/discover ──');
+
+  const bad = await fetchJSON(`${BACKEND_URL}/api/discover`, {
+    method: 'POST',
+    body: JSON.stringify({ query: 'a' }),
+  });
+  assert(bad.status === 400, 'POST /api/discover rejects 1-char query with HTTP 400', `status=${bad.status}`);
+
+  const { status, data } = await fetchJSON(`${BACKEND_URL}/api/discover`, {
+    method: 'POST',
+    body: JSON.stringify({ query: 'ufc' }),
+  });
+  assert(status === 200, 'POST /api/discover returns HTTP 200', `status=${status}`);
+  assert(Array.isArray(data.results) && data.results.length >= 2, 'Discover returns curated live results', `count=${data.results?.length}`);
+  assert(!data.results.some(r => /18\+|xxx/i.test(r.name)), 'Discover filters out hard-junk 18+ results');
+  const ufc = data.results.find(r => /ufc/i.test(r.name));
+  assert(Boolean(ufc && ufc.category === 'combat'), 'Discover categorizes UFC as combat', `cat=${ufc?.category}`);
 }
 
 async function testExactErrorMessages() {
@@ -670,6 +691,7 @@ async function main() {
     await testAceStreamApiSource();
     await testHLSProbe();
     await testPresetsEndpoint();
+    await testDiscoverEndpoint();
 
     // ── Report ──
     console.log('\n╔══════════════════════════════════════════════════╗');

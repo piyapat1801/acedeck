@@ -268,6 +268,48 @@ export function buildKeywordQueryUrl(baseUrl, kw) {
   return u.toString();
 }
 
+const DEFAULT_DISCOVER_API_URL = 'https://api.acestream.me/search?api_version=1.0&api_key=test_api_key';
+
+/**
+ * Live search against the public Ace Stream search API.
+ * Returns { ok: true, items } or { ok: false, items: [], error }.
+ */
+export async function searchAceStreamPublic(query) {
+  const q = String(query || '').trim();
+  if (!q) return { ok: false, items: [], error: 'Empty query' };
+
+  const baseUrl = process.env.ACEDECK_DISCOVER_API_URL || DEFAULT_DISCOVER_API_URL;
+  try {
+    const url = buildKeywordQueryUrl(baseUrl, q);
+    const res = await fetchWithTimeout(
+      url,
+      {
+        headers: {
+          'User-Agent': BROWSER_UA,
+          'Accept': 'application/json',
+        },
+      },
+      8000
+    );
+
+    if (!res.ok) {
+      const errText = detectCloudflare(res)
+        ? `HTTP ${res.status} Cloudflare`
+        : `HTTP ${res.status} ${res.statusText || ''}`.trim();
+      return { ok: false, items: [], error: errText };
+    }
+
+    const data = await res.json();
+    const items = extractAceStreamApiItems(data);
+    return { ok: true, items };
+  } catch (err) {
+    if (err?.name === 'AbortError' || err?.name === 'TimeoutError') {
+      return { ok: false, items: [], error: 'Request timed out' };
+    }
+    return { ok: false, items: [], error: String(err?.message || err) };
+  }
+}
+
 async function fetchAceStreamApiMultiKeyword(baseUrl, keywords, signal) {
   const seen = new Set();
   const allItems = [];

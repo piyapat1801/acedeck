@@ -8,7 +8,7 @@ export interface NormalizeResult {
 
 export function normalizeChannelName(raw: string): NormalizeResult;
 export function generateChannelKey(canonical: string, fallbackSeed?: string): string;
-export function categorizeChannel(name: string): CategoryKey;
+export function categorizeChannel(name: string, tags?: string[]): CategoryKey;
 export function curateChannel(channel: Channel): { tier: CurationTier; curationScore: number };
 export function curateChannelMap(
   channels: Record<string, Channel>,

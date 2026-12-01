@@ -47,17 +47,25 @@ export type CategoryKey =
   | 'favorites'
   | 'football'
   | 'bein'
+  | 'combat'
   | 'f1'
+  | 'sports'
   | 'thai'
+  | 'movies'
+  | 'docs_news'
   | 'international';
 
 export const CATEGORIES: { key: CategoryKey; label: string }[] = [
   { key: 'all', label: 'ทั้งหมด' },
   { key: 'favorites', label: 'รายการโปรด' },
-  { key: 'football', label: 'ฟุตบอล / EPL' },
+  { key: 'football', label: 'ฟุตบอล' },
   { key: 'bein', label: 'beIN SPORTS' },
+  { key: 'combat', label: 'มวย / Combat' },
   { key: 'f1', label: 'F1 & มอเตอร์สปอร์ต' },
+  { key: 'sports', label: 'กีฬาอื่นๆ' },
   { key: 'thai', label: 'ช่องไทย' },
+  { key: 'movies', label: 'หนัง & บันเทิง' },
+  { key: 'docs_news', label: 'สารคดี & ข่าว' },
   { key: 'international', label: 'ต่างประเทศ' },
 ];
 
@@ -75,7 +83,19 @@ export interface Source {
   keywords?: string[];              // multi-keyword batching for acestream-api
 }
 
-export type ScheduleLeague = 'EPL' | 'UCL' | 'LaLiga' | 'F1' | 'NFL' | 'NBA';
+export type ScheduleLeague =
+  | 'EPL'
+  | 'UCL'
+  | 'LaLiga'
+  | 'Bundesliga'
+  | 'SerieA'
+  | 'UEL'
+  | 'UFC'
+  | 'F1'
+  | 'NBA'
+  | 'NFL'
+  | 'Tennis'
+  | 'Golf';
 
 export interface ScheduleEvent {
   id: string;
@@ -129,6 +149,28 @@ export interface SyncAllResponse {
   channels: Record<string, Channel>;
   schedule?: ScheduleEvent[];
   sources?: Source[];
+}
+
+export interface DiscoverItem {
+  cid: string;
+  streamUrl?: string | null;
+  protocol: 'acestream' | 'hls';
+  streamKind?: 'content_id' | 'infohash';
+  name: string;
+  canonicalName: string;
+  category: CategoryKey;
+  tier: CurationTier;
+  curationScore: number;
+  availability?: number | null;
+  logoUrl?: string;
+  inLibrary: boolean;
+  channelKey?: string;
+}
+
+export interface DiscoverResponse {
+  query: string;
+  results: DiscoverItem[];
+  liveError?: string | null;
 }
 
 /* ── Demo Data Generator ── */
@@ -223,6 +265,18 @@ export function generateDemoData(): { channels: Record<string, Channel>; schedul
     ]),
     ch('eurosport', 'Eurosport', 'international', [
       { cid: 'ec'.repeat(20), oname: 'Eurosport 1 HD', tags: ['HD'], score: 52 },
+    ]),
+    ch('ufc-fight-night', 'UFC Fight Night', 'combat', [
+      { cid: 'fa'.repeat(20), oname: 'UFC Fight Night HD', tags: ['HD'], score: 86 },
+    ]),
+    ch('one-friday-fights', 'ONE Friday Fights', 'combat', [
+      { cid: 'fb'.repeat(20), oname: 'ONE Friday Fights FHD', tags: ['FHD'], score: 84 },
+    ]),
+    ch('hbo-hd', 'HBO HD', 'movies', [
+      { cid: 'fc'.repeat(20), oname: 'HBO HD', tags: ['HD'], score: 80 },
+    ]),
+    ch('discovery-channel', 'Discovery Channel', 'docs_news', [
+      { cid: 'fd'.repeat(20), oname: 'Discovery Channel HD', tags: ['HD'], score: 77 },
     ]),
   ]);
 

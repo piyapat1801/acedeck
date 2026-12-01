@@ -31,12 +31,18 @@ function escapeRegExp(str) {
 }
 
 const ESPN_FEEDS = [
-  { league: 'EPL',    label: 'Premier League',        path: 'soccer/eng.1' },
-  { league: 'UCL',    label: 'UEFA Champions League', path: 'soccer/uefa.champions' },
-  { league: 'LaLiga', label: 'La Liga',               path: 'soccer/esp.1' },
-  { league: 'F1',     label: 'Formula 1',             path: 'racing/f1' },
-  { league: 'NFL',    label: 'NFL',                   path: 'football/nfl' },
-  { league: 'NBA',    label: 'NBA',                   path: 'basketball/nba' },
+  { league: 'EPL',        label: 'Premier League',        path: 'soccer/eng.1' },
+  { league: 'UCL',        label: 'UEFA Champions League', path: 'soccer/uefa.champions' },
+  { league: 'LaLiga',     label: 'La Liga',               path: 'soccer/esp.1' },
+  { league: 'Bundesliga', label: 'Bundesliga',            path: 'soccer/ger.1' },
+  { league: 'SerieA',     label: 'Serie A',               path: 'soccer/ita.1' },
+  { league: 'UEL',        label: 'UEFA Europa League',    path: 'soccer/uefa.europa' },
+  { league: 'UFC',        label: 'UFC / MMA',             path: 'mma/ufc' },
+  { league: 'F1',         label: 'Formula 1',             path: 'racing/f1' },
+  { league: 'NBA',        label: 'NBA',                   path: 'basketball/nba' },
+  { league: 'NFL',        label: 'NFL',                   path: 'football/nfl' },
+  { league: 'Tennis',     label: 'ATP Tennis',            path: 'tennis/atp' },
+  { league: 'Golf',       label: 'PGA Golf',              path: 'golf/pga' },
 ];
 
 const LEAGUE_NETWORKS = {
@@ -50,6 +56,18 @@ const LEAGUE_NETWORKS = {
   LaLiga: [
     'Movistar LaLiga', 'DAZN LaLiga', 'beIN SPORTS', 'ESPN',
   ],
+  Bundesliga: [
+    'Sky Sports', 'ESPN', 'DAZN', 'beIN SPORTS', 'PPTV', 'Sat.1',
+  ],
+  SerieA: [
+    'TNT Sports', 'CBS Sports', 'beIN SPORTS', 'DAZN', 'Paramount',
+  ],
+  UEL: [
+    'TNT Sports', 'BT Sport', 'beIN SPORTS', 'CBS Sports', 'DAZN',
+  ],
+  UFC: [
+    'UFC', 'TNT Sports', 'BT Sport', 'ESPN', 'DAZN', 'Fox Sports', 'True Sports', 'beIN SPORTS',
+  ],
   F1: [
     'Sky Sports F1', 'Movistar F1', 'DAZN F1', 'beIN SPORTS', 'F1 TV', 'ServusTV', 'SRF', 'Eurosport',
   ],
@@ -58,6 +76,12 @@ const LEAGUE_NETWORKS = {
   ],
   NBA: [
     'ESPN', 'TNT Sports', 'NBA TV', 'Sky Sports', 'beIN SPORTS',
+  ],
+  Tennis: [
+    'Tennis Channel', 'Sky Sports', 'Eurosport', 'beIN SPORTS', 'ESPN',
+  ],
+  Golf: [
+    'Golf Channel', 'Sky Sports', 'CBS Sports', 'NBC', 'ESPN', 'True Sports',
   ],
 };
 
@@ -157,13 +181,23 @@ async function fetchESPNFeed(feed, range) {
     for (const ev of rawEvents) {
       if (feed.league === 'F1') {
         parsed.push(...parseF1Event(ev, feed));
+      } else if (feed.league === 'UFC') {
+        parsed.push(...parseUFCEvent(ev, feed));
+      } else if (feed.league === 'Tennis') {
+        parsed.push(...parseTennisEvent(ev, feed));
+      } else if (feed.league === 'Golf') {
+        parsed.push(...parseGolfEvent(ev, feed));
       } else {
         const item = parseTeamEvent(ev, feed);
         if (item) parsed.push(item);
       }
     }
 
-    return { status: 'ok', events: parsed };
+    const finalEvents = (feed.league === 'Tennis' || feed.league === 'Golf')
+      ? capAndPrioritizeEvents(parsed, 8)
+      : parsed;
+
+    return { status: 'ok', events: finalEvents };
   } catch (err) {
     return { status: 'error', events: [], error: String(err?.message || err) };
   }
@@ -289,6 +323,332 @@ function parseF1Event(ev) {
       origin: 'auto',
     });
   }
+  return items;
+}
+
+function getCompetitorName(c) {
+  if (!c) return '';
+  return String(
+    c?.athlete?.shortName ||
+    c?.athlete?.displayName ||
+    c?.athlete?.fullName ||
+    c?.roster?.shortDisplayName ||
+    c?.roster?.displayName ||
+    c?.team?.shortDisplayName ||
+    c?.team?.displayName ||
+    ''
+  ).trim();
+}
+
+function capAndPrioritizeEvents(events, limit = 8) {
+  const seen = new Set();
+  const deduped = [];
+  for (const ev of events) {
+    if (!ev || seen.has(ev.id)) continue;
+    seen.add(ev.id);
+    deduped.push(ev);
+  }
+
+  const rank = (s) => (s === 'live' ? 0 : s === 'upcoming' ? 1 : 2);
+  deduped.sort((a, b) => {
+    const rDiff = rank(a.status) - rank(b.status);
+    if (rDiff !== 0) return rDiff;
+    const tA = new Date(a.startTime).getTime() || 0;
+    const tB = new Date(b.startTime).getTime() || 0;
+    return a.status === 'finished' ? (tB - tA) : (tA - tB);
+  });
+
+  return deduped.slice(0, limit);
+}
+
+function parseUFCEvent(ev, feed) {
+  const eventName = ev?.shortName || ev?.name || 'UFC Event';
+  const cardPrefix = eventName.split(':')[0].trim() || 'UFC';
+  const comps = Array.isArray(ev?.competitions) ? ev.competitions.filter(Boolean) : [];
+  const eventHints = extractBroadcastHints(ev);
+
+  if (comps.length === 0) {
+    const startTime = ev?.date || new Date().toISOString();
+    const status = mapESPNStatus(ev?.status);
+    return [{
+      id: `auto-ufc-${ev?.id || 'event'}`,
+      title: eventName,
+      competition: feed.label,
+      league: 'UFC',
+      startTime,
+      endTime: safeEndTime(startTime, 4),
+      status,
+      clockText: status !== 'upcoming' ? (ev?.status?.type?.shortDetail || undefined) : undefined,
+      broadcastHints: eventHints,
+      linkedChannels: [],
+      source: 'epg',
+      origin: 'auto',
+    }];
+  }
+
+  const lowerEvent = eventName.toLowerCase();
+  const matchesMainTitle = (comp) => {
+    const names = (comp?.competitors || []).map(getCompetitorName).filter(Boolean);
+    return names.some(n => {
+      const lastToken = n.split(/\s+/).pop()?.toLowerCase() || '';
+      return lastToken.length >= 3 && lowerEvent.includes(lastToken);
+    });
+  };
+
+  // ESPN MMA usually lists prelims first and Main Event last; detect if reversed
+  const firstIsMain = matchesMainTitle(comps[0]) && !matchesMainTitle(comps[comps.length - 1]);
+  const ordered = firstIsMain ? comps : [...comps].reverse();
+
+  const selected = [];
+  const picked = new Set();
+  for (const c of ordered) {
+    if (selected.length >= 3) break;
+    if (mapESPNStatus(c?.status || ev?.status) === 'live') {
+      selected.push(c);
+      picked.add(c);
+    }
+  }
+  for (const c of ordered) {
+    if (selected.length >= 3) break;
+    if (!picked.has(c)) {
+      selected.push(c);
+      picked.add(c);
+    }
+  }
+
+  const fallbackHints = extractBroadcastHints(comps[0]);
+  const items = [];
+  const seenTitles = new Set();
+
+  for (let idx = 0; idx < selected.length; idx++) {
+    const comp = selected[idx];
+    const competitors = Array.isArray(comp?.competitors) ? comp.competitors : [];
+    const f1 = getCompetitorName(competitors[0]);
+    const f2 = getCompetitorName(competitors[1]);
+    const title = (f1 && f2) ? `${cardPrefix} — ${f1} vs ${f2}` : eventName;
+
+    if (seenTitles.has(title)) continue;
+    seenTitles.add(title);
+
+    const statusObj = comp?.status || ev?.status;
+    const status = mapESPNStatus(statusObj);
+    const startTime = comp?.date || ev?.date || new Date().toISOString();
+    const clockText = status === 'live'
+      ? (statusObj?.type?.shortDetail || statusObj?.displayClock || 'LIVE')
+      : status === 'finished'
+      ? (statusObj?.type?.shortDetail || 'Final')
+      : '';
+
+    const broadcastHints = Array.from(new Set([
+      ...extractBroadcastHints(comp),
+      ...fallbackHints,
+      ...eventHints,
+    ]));
+
+    items.push({
+      id: `auto-ufc-${ev?.id || 'event'}-${comp?.id || idx}`,
+      title,
+      competition: feed.label,
+      league: 'UFC',
+      startTime,
+      endTime: safeEndTime(startTime, 4),
+      status,
+      clockText: clockText || undefined,
+      broadcastHints,
+      linkedChannels: [],
+      source: 'epg',
+      origin: 'auto',
+    });
+  }
+
+  return items;
+}
+
+function parseTennisEvent(ev, feed) {
+  const tourneyName = ev?.shortName || ev?.name || 'ATP Tournament';
+  const eventHints = extractBroadcastHints(ev);
+  const comps = [];
+
+  if (Array.isArray(ev?.groupings)) {
+    for (const g of ev.groupings) {
+      if (Array.isArray(g?.competitions)) {
+        for (const c of g.competitions) {
+          if (c) comps.push(c);
+        }
+      }
+    }
+  }
+  if (Array.isArray(ev?.competitions)) {
+    for (const c of ev.competitions) {
+      if (c) comps.push(c);
+    }
+  }
+
+  const makeFallback = () => {
+    const startTime = ev?.date || new Date().toISOString();
+    const status = mapESPNStatus(ev?.status);
+    return [{
+      id: `auto-tennis-${ev?.id || 'tourney'}`,
+      title: tourneyName,
+      competition: feed.label,
+      league: 'Tennis',
+      startTime,
+      endTime: safeEndTime(startTime, 3),
+      status,
+      clockText: status !== 'upcoming' ? (ev?.status?.type?.shortDetail || undefined) : undefined,
+      broadcastHints: eventHints,
+      linkedChannels: [],
+      source: 'epg',
+      origin: 'auto',
+    }];
+  };
+
+  if (comps.length === 0) return makeFallback();
+
+  const items = [];
+  for (let idx = 0; idx < comps.length; idx++) {
+    const comp = comps[idx];
+    const competitors = Array.isArray(comp?.competitors) ? comp.competitors : [];
+    const p1 = getCompetitorName(competitors[0]);
+    const p2 = getCompetitorName(competitors[1]);
+
+    const isTbd = (!p1 || /^tbd$/i.test(p1)) && (!p2 || /^tbd$/i.test(p2));
+    if (isTbd) continue;
+
+    const roundLabel = comp?.round?.displayName || '';
+    const title = (p1 && p2)
+      ? `${p1} vs ${p2}`
+      : (roundLabel ? `${tourneyName} — ${roundLabel}` : tourneyName);
+
+    const statusObj = comp?.status || ev?.status;
+    const status = mapESPNStatus(statusObj);
+    const startTime = comp?.date || comp?.startDate || ev?.date || new Date().toISOString();
+    const clockText = status === 'live'
+      ? (statusObj?.type?.shortDetail || 'LIVE')
+      : status === 'finished'
+      ? (statusObj?.type?.shortDetail || 'FT')
+      : '';
+
+    const broadcastHints = Array.from(new Set([
+      ...extractBroadcastHints(comp),
+      ...eventHints,
+    ]));
+
+    items.push({
+      id: `auto-tennis-${ev?.id || 'tourney'}-${comp?.id || idx}`,
+      title,
+      competition: tourneyName ? `${feed.label} · ${tourneyName}` : feed.label,
+      league: 'Tennis',
+      startTime,
+      endTime: safeEndTime(startTime, 2.5),
+      status,
+      clockText: clockText || undefined,
+      broadcastHints,
+      linkedChannels: [],
+      source: 'epg',
+      origin: 'auto',
+    });
+  }
+
+  return items.length > 0 ? items : makeFallback();
+}
+
+function parseGolfEvent(ev, feed) {
+  const tourneyName = ev?.shortName || ev?.name || 'PGA Tour Event';
+  const eventHints = extractBroadcastHints(ev);
+  const comps = [];
+
+  if (Array.isArray(ev?.competitions)) {
+    for (const c of ev.competitions) {
+      if (c) comps.push(c);
+    }
+  }
+  if (comps.length === 0 && Array.isArray(ev?.groupings)) {
+    for (const g of ev.groupings) {
+      if (Array.isArray(g?.competitions)) {
+        for (const c of g.competitions) {
+          if (c) comps.push(c);
+        }
+      }
+    }
+  }
+
+  if (comps.length <= 1) {
+    const comp = comps[0];
+    const statusObj = comp?.status || ev?.status;
+    const status = mapESPNStatus(statusObj);
+    const startTime = comp?.date || ev?.date || new Date().toISOString();
+    const endTime = (ev?.endDate && !Number.isNaN(new Date(ev.endDate).getTime()))
+      ? new Date(ev.endDate).toISOString()
+      : safeEndTime(startTime, 6);
+
+    let scoreText = '';
+    if (status !== 'upcoming' && Array.isArray(comp?.competitors) && comp.competitors.length > 0) {
+      const leader = comp.competitors[0];
+      const leaderName = getCompetitorName(leader);
+      const leaderScore = leader?.score;
+      if (leaderName && leaderScore !== undefined && leaderScore !== null && leaderScore !== '') {
+        scoreText = `Leader: ${leaderName} (${leaderScore})`;
+      }
+    }
+
+    const clockText = statusObj?.type?.shortDetail || (status === 'live' ? 'LIVE' : '');
+    const broadcastHints = Array.from(new Set([
+      ...extractBroadcastHints(comp),
+      ...eventHints,
+    ]));
+
+    return [{
+      id: `auto-golf-${ev?.id || 'tourney'}`,
+      title: tourneyName,
+      competition: feed.label,
+      league: 'Golf',
+      startTime,
+      endTime,
+      status,
+      scoreText: scoreText || undefined,
+      clockText: clockText || undefined,
+      broadcastHints,
+      linkedChannels: [],
+      source: 'epg',
+      origin: 'auto',
+    }];
+  }
+
+  const items = [];
+  for (let idx = 0; idx < comps.length; idx++) {
+    const comp = comps[idx];
+    const competitors = Array.isArray(comp?.competitors) ? comp.competitors : [];
+    const p1 = competitors.length === 2 ? getCompetitorName(competitors[0]) : '';
+    const p2 = competitors.length === 2 ? getCompetitorName(competitors[1]) : '';
+    const sessLabel = comp?.type?.text || comp?.round?.displayName || `Round ${idx + 1}`;
+    const title = (p1 && p2) ? `${tourneyName} — ${p1} vs ${p2}` : `${tourneyName} — ${sessLabel}`;
+
+    const statusObj = comp?.status || ev?.status;
+    const status = mapESPNStatus(statusObj);
+    const startTime = comp?.date || ev?.date || new Date().toISOString();
+    const clockText = statusObj?.type?.shortDetail || (status === 'live' ? 'LIVE' : '');
+    const broadcastHints = Array.from(new Set([
+      ...extractBroadcastHints(comp),
+      ...eventHints,
+    ]));
+
+    items.push({
+      id: `auto-golf-${ev?.id || 'tourney'}-${comp?.id || idx}`,
+      title,
+      competition: feed.label,
+      league: 'Golf',
+      startTime,
+      endTime: safeEndTime(startTime, 5),
+      status,
+      clockText: clockText || undefined,
+      broadcastHints,
+      linkedChannels: [],
+      source: 'epg',
+      origin: 'auto',
+    });
+  }
+
   return items;
 }
 

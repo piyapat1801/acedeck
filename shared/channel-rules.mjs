@@ -16,17 +16,21 @@ const TIER_S_RE = [
   /\bastro\s*super\s*sport/i,
   /\bsuper\s*sport\s*(premier\s*league|football|grandstand|variety|la\s*liga|action)/i,
   /\bsetanta\s*sports?/i,
-  /\bdazn\s*([1-4]|laliga|la\s*liga|uk|es|de|f1|bar)?\b/i,
+  /\bdazn\s*([1-4]|laliga|la\s*liga|uk|es|de|f1|boxing|bar)?\b/i,
   /\b(movistar|m\+?\.?)\s*(la\s*liga|liga\s*de\s*campeones|champions|deportes|f1)\b/i,
   /\btrue\s*premier\s*football/i,
   /\bmonomax\b/i,
   // beIN SPORTS (All)
   /\bbein\s*sports?/i,
+  // Combat Sports (Marquee)
+  /\bufc\b/i,
+  /\bone\s*(championship|lumpinee|friday\s*fights|fc)\b/i,
+  /\bmuay\s*thai\b|มวยไทย|\bthai\s*fight\b|\brws\b/i,
   // Formula 1 & Motorsport
   /\bsky\s*sports?\s*f1\b/i,
   /\bf1\s*tv\b|\bformula\s*1\b/i,
   /\beurosport\s*[12]?\b/i,
-  /\bmotogp\b/i,
+  /\bmotogp\b|\bmoto\s*gp\b/i,
   /\bservus\s*tv\b/i,
   /\borf\s*(1|2|sport)\b/i,
   /\bsrf\s*(1|2|zwei|info)\b/i,
@@ -52,30 +56,76 @@ const TIER_S_RE = [
 ];
 
 const TIER_A_RE = [
+  // US & International Sports
   /\bespn\s*([1-4]|deportes|plus|\+|u|news)?\b/i,
   /\bfox\s*sports?\s*([12]|deportes|plus)?\b/i,
   /\bcbs\s*sports?/i,
   /\bnbc\s*sports?/i,
   /\btsn\s*[1-5]?\b/i,
-  /\bsport\s*tv\s*[1-6]\b/i,
-  /\bcanal\+?\s*sport/i,
+  /\bsport\s*tv\s*[1-6]?\b/i,
+  /\bcanal\+?\s*sports?/i,
   /\beleven\s*sports?/i,
   /\bviaplay\b/i,
   /\bmatch!?\s*(premier|arena|futbol|football|tv)\b/i,
   /\bokko\s*sport/i,
   /\bnfl\s*(network|redzone)\b/i,
   /\bnba\s*tv\b/i,
-  /\bufc\b/i,
+  /\btennis\s*channel\b/i,
+  /\bgolf\s*channel\b/i,
+  /\bmlb(\s*network)?\b|\bnhl(\s*network)?\b/i,
+  /\bsportsnet\b/i,
+  /\bwsbk\b|\bnascar\b|\bindycar\b/i,
+  /\bla\s*liga(\s*tv)?\b|\bmutv\b|\blfctv\b|\breal\s*madrid\s*tv\b/i,
+  /\bsky\s*sports?\b/i,
+  // Combat Sports
   /\bwwe\b/i,
+  /\baew\b/i,
+  /\bboxing\b|\btop\s*rank\b|\bmatchroom\b|\bpbc\b/i,
+  /\bbellator\b|\bpfl\b|\bglory\b/i,
+  /\bfight\s*(network|sports|club|pass|tv|night)\b/i,
+  /\bmma\b|\bkickboxing\b|มวย/i,
+  // Movies & Entertainment
   /\bhbo\b/i,
+  /\bcinemax\b/i,
+  /\bshowtime\b/i,
+  /\bstarz\b/i,
+  /\bparamount\b/i,
+  /\bwarner(\s*tv)?\b/i,
+  /\baxn\b/i,
+  /\bamc\b/i,
+  /\btcm\b/i,
+  /\bmgm\b/i,
+  /\brakuten\b/i,
+  /\b(fx|fxm|fxx)\b/i,
+  /\bsyfy\b/i,
+  /\bcomedy\s*central\b/i,
+  /\bsony\s*movies?\b/i,
+  /\btrue\s*film\b/i,
+  /\bpluto\s*movies?\b|\bplex\s*movies?\b/i,
+  // Documentaries & News
   /\bdiscovery\b/i,
   /\bnational\s*geographic\b|\bnat\s*geo\b/i,
-  /\bbbc\s*(one|two|news|world|earth|sport|1|2)\b/i,
+  /\bhistory(\s*channel)?\b/i,
+  /\banimal\s*planet\b/i,
+  /\bsmithsonian\b/i,
+  /\blove\s*nature\b/i,
+  /\bbbc\s*(one|two|three|four|news|world|earth|sport|america|brit|first|hd|fhd|uk|1|2|3|4)\b|^bbc$/i,
   /\bcnn\b/i,
-  /\bsky\s*sports?\b/i,
+  /\bal\s*jazeera\b/i,
+  /\bbloomberg\b/i,
+  /\bcnbc\b/i,
+  /\bsky\s*news\b/i,
+  /\bfrance\s*24\b/i,
+  /\bdw(\s*(tv|news|english|deutsch))?\b/i,
+  /\bnhk\s*world\b/i,
+  /\beuronews\b/i,
+  /\breuters\b/i,
+  /\bpbs\b/i,
 ];
 
-const TIER_B_SPORTS_RE = /\b(sport|sports|football|soccer|racing|motorsport|tennis|golf|fight|boxing|nba|nfl|nhl|mlb|cricket|rugby|volley|liga|league|cup|arena|stadium)\b|กีฬา/i;
+const TIER_B_CONTENT_RE = /\b(sport|sports|football|soccer|racing|motorsport|tennis|golf|fight|boxing|mma|combat|wrestling|kickboxing|nba|nfl|nhl|mlb|cricket|rugby|volley|liga|league|cup|arena|stadium|movie|movies|cinema|film|films|series|drama|action|comedy|thriller|sci-?fi|entertainment|documentary|docs?|nature|wildlife|history|science|earth|planet|news|world\s*news|tv\s*news|business|finance)\b|กีฬา|มวย|หนัง|ภาพยนตร์|สารคดี|ข่าว|บันเทิง/i;
+
+const TIER_B_TAG_RE = /(sport|combat|fight|boxing|mma|movie|film|cinema|series|entertainment|documentary|\bdocs?\b|news|science|nature)/i;
 
 const NON_TARGET_SCRIPT_RE = /[\u0400-\u04FF\u0600-\u06FF\u0590-\u05FF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0900-\u097F]/;
 
@@ -83,10 +133,19 @@ const SOFT_JUNK_RE = /\b(church|gospel|bible|jesus|allah|quran|islam|worship|pra
 
 const CATEGORY_RULES = [
   ['bein', /\bbein\b/i],
-  ['f1', /\b(f1|formula.?1|motogp|motorsport|sky.?sports.?f1|movistar.?f1|dazn.?f1|f1.?tv)\b/i],
-  ['thai', /\b(monomax|mono.?29|true.?(premier|sports|4u)|ais.?play|pptv|thairath|one.?31|workpoint|amarin|t-?sports|3\s*hd|ch\s*3\b|ch\s*7\b|7\s*hd|gmm|nation|thai\s*pbs|mcot|nbt)\b|[\u0E00-\u0E7F]/i],
-  ['football', /\b(premier|epl|sky.?sports.?(main|football|premier)|tnt.?sport|bt.?sport|usa.?network|optus|astro.?supersport|setanta|dazn|movistar.?la.?liga|m\+.?liga|supersport)\b/i],
-  ['international', /.*/],
+  ['combat', /\b(ufc|one\s*(championship|lumpinee|friday\s*fights|fc)|muay\s*thai|rws|thai\s*fight|dazn\s*boxing|boxing|top\s*rank|matchroom|pbc|wwe|aew|bellator|pfl|glory|fight\s*(network|sports|club|pass|tv|night)|combat|mma|kickboxing)\b|มวยไทย|มวย/i],
+  ['f1', /\b(f1|formula.?1|motogp|moto\s*gp|motorsport|sky.?sports?.?f1|movistar.?f1|dazn.?f1|f1.?tv|wsbk|nascar|indycar)\b/i],
+  ['thai', /\b(monomax|mono\s*29|true\s*(premier|sports?|4u|film)|ais\s*play|pptv|thairath|one\s*31|workpoint|amarin|t-?sports?|ch(?:annel)?\s*[37]|3\s*hd|7\s*hd|gmm(\s*25)?|nation(\s*tv|\s*22)?|thai\s*pbs|mcot|nbt)\b|[\u0E00-\u0E7F]/i],
+  ['football', /\b(premier(\s*league)?|epl|sky\s*sports?\s*(main(\s*event)?|football|premier(\s*league)?|pl)|tnt\s*sports?|bt\s*sports?|usa\s*network|optus(\s*sport)?|astro\s*super\s*sport|setanta(\s*sports?)?|dazn|movistar\s*(la\s*liga|liga\s*de\s*campeones)|m\+?\s*(la\s*liga|liga\s*de\s*campeones)|super\s*sport|la\s*liga(\s*tv)?|mutv|lfctv|real\s*madrid\s*tv)\b/i],
+  ['sports', /\b(espn|fox\s*sports?|cbs\s*sports?|nbc\s*sports?|tsn|sport\s*tv|canal\+?\s*sports?|eleven\s*sports?|viaplay|eurosport|nba(\s*tv)?|nfl(\s*(network|redzone))?|tennis\s*channel|golf\s*channel|mlb|nhl|sportsnet|sky\s*sports?)\b/i],
+  ['movies', /\b(hbo|cinemax|showtime|starz|paramount|amc|tcm|mgm|warner(\s*tv)?|axn|fx|fxm|fxx|syfy|comedy\s*central|rakuten|pluto\s*movies?|plex\s*movies?|sony\s*movies?|movies?|cinema|films?|series|entertainment)\b/i],
+  ['docs_news', /\b(discovery|national\s*geographic|nat\s*geo|history(\s*channel)?|animal\s*planet|smithsonian|love\s*nature|bbc|cnn|al\s*jazeera|bloomberg|cnbc|sky\s*news|france\s*24|dw(\s*(tv|news|english|deutsch))?|nhk\s*world|euronews|reuters|pbs)\b/i],
+];
+
+const TAG_CATEGORY_RULES = [
+  ['sports', /sport/i],
+  ['movies', /(movie|film|cinema|series|entertainment)/i],
+  ['docs_news', /(documentary|\bdocs?\b|news|science|nature)/i],
 ];
 
 /** Strip noise tags and normalize to canonical channel name */
@@ -117,11 +176,17 @@ export function generateChannelKey(canonical, fallbackSeed = '') {
   return `ch-${Math.abs(hash).toString(36)}`;
 }
 
-/** Deterministic regex categorization — first match wins */
-export function categorizeChannel(name) {
+/** Deterministic regex categorization — first match wins (name rules first, then M3U tags) */
+export function categorizeChannel(name, tags = []) {
   const text = String(name || '');
   for (const [cat, re] of CATEGORY_RULES) {
     if (re.test(text)) return cat;
+  }
+  const tagText = Array.isArray(tags) ? tags.filter(Boolean).join(' ') : String(tags || '');
+  if (tagText) {
+    for (const [cat, re] of TAG_CATEGORY_RULES) {
+      if (re.test(tagText)) return cat;
+    }
   }
   return 'international';
 }
@@ -149,10 +214,18 @@ export function curateChannel(channel) {
     tier = 'A';
   } else if (NON_TARGET_SCRIPT_RE.test(name) || SOFT_JUNK_RE.test(name)) {
     return { tier: 'junk', curationScore: 5 };
-  } else if (TIER_B_SPORTS_RE.test(name)) {
-    tier = 'B';
   } else {
-    return { tier: 'junk', curationScore: 10 };
+    const idTags = ids.flatMap(i => (Array.isArray(i.tags) ? i.tags : [])).join(' ');
+    const isTierBCategory =
+      channel?.category === 'combat' ||
+      channel?.category === 'movies' ||
+      channel?.category === 'docs_news' ||
+      channel?.category === 'sports';
+    if (TIER_B_CONTENT_RE.test(name) || isTierBCategory || (idTags && TIER_B_TAG_RE.test(idTags))) {
+      tier = 'B';
+    } else {
+      return { tier: 'junk', curationScore: 10 };
+    }
   }
 
   let score = tier === 'S' ? 60 : tier === 'A' ? 42 : 24;

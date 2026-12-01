@@ -183,6 +183,44 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
     assert.deepEqual(norm.tags, ['FHD', '50FPS']);
   });
 
+  // ── Expanded 11-Category Content & Curation Tests ──
+  test('Content Expansion: combat, sports, movies, docs_news categorize & curate as S/A (not junk)', () => {
+    assert.equal(categorizeChannel('UFC Fight Pass'), 'combat');
+    assert.equal(categorizeChannel('ONE Lumpinee มวยไทย'), 'combat');
+    assert.equal(categorizeChannel('DAZN Boxing HD'), 'combat');
+    assert.equal(categorizeChannel('NBA TV'), 'sports');
+    assert.equal(categorizeChannel('Tennis Channel'), 'sports');
+    assert.equal(categorizeChannel('HBO HD'), 'movies');
+    assert.equal(categorizeChannel('Indie Cinema', ['Movies']), 'movies');
+    assert.equal(categorizeChannel('Discovery Channel'), 'docs_news');
+    assert.equal(categorizeChannel('Al Jazeera English', ['News']), 'docs_news');
+
+    assert.equal(curateChannel({ canonicalName: 'UFC Fight Night', ids: [] }).tier, 'S');
+    assert.equal(curateChannel({ canonicalName: 'ONE Championship', ids: [] }).tier, 'S');
+    assert.equal(curateChannel({ canonicalName: 'HBO HD', ids: [] }).tier, 'A');
+    assert.equal(curateChannel({ canonicalName: 'Discovery Channel', ids: [] }).tier, 'A');
+    assert.equal(curateChannel({ canonicalName: 'Al Jazeera English', ids: [] }).tier, 'A');
+    assert.equal(curateChannel({ canonicalName: 'Adult 18+ Movie', ids: [] }).tier, 'junk');
+    assert.equal(curateChannel({ canonicalName: 'Gospel Church TV', ids: [] }).tier, 'junk');
+  });
+
+  test('Content Expansion: 12-league schedule linker links UFC, Tennis, Golf, Bundesliga events', () => {
+    const channels = {
+      'ufc-tv': { canonicalName: 'UFC Fight Pass', category: 'combat', tier: 'S', curationScore: 70, ids: [{ cid: '1'.repeat(40), isPrimary: true }] },
+      'tennis-ch': { canonicalName: 'Tennis Channel', category: 'sports', tier: 'A', curationScore: 60, ids: [{ cid: '2'.repeat(40), isPrimary: true }] },
+      'golf-ch': { canonicalName: 'Golf Channel', category: 'sports', tier: 'A', curationScore: 60, ids: [{ cid: '3'.repeat(40), isPrimary: true }] },
+    };
+    const events = [
+      { id: 'u1', title: 'UFC 310', league: 'UFC', origin: 'auto', broadcastHints: [], linkedChannels: [] },
+      { id: 't1', title: 'ATP Finals', league: 'Tennis', origin: 'auto', broadcastHints: [], linkedChannels: [] },
+      { id: 'g1', title: 'PGA Tour', league: 'Golf', origin: 'auto', broadcastHints: [], linkedChannels: [] },
+    ];
+    const linked = linkEventsToChannels(events, channels);
+    assert.ok(linked[0].linkedChannels.includes('ufc-tv'));
+    assert.ok(linked[1].linkedChannels.includes('tennis-ch'));
+    assert.ok(linked[2].linkedChannels.includes('golf-ch'));
+  });
+
   // ── Frontend Pure Logic Tests (loaded via esbuild) ──
   const parser = await loadTsModule('src/utils/parser.ts');
   const m3u = await loadTsModule('src/utils/m3u.ts');

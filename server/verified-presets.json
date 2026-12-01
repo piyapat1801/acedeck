@@ -10,20 +10,44 @@
     "extractedCount": 0
   },
   {
-    "id": "preset-acestream-api-sport",
-    "name": "Ace Stream API /search?query=sport",
+    "id": "preset-acestream-api-football",
+    "name": "Ace Stream API — Football & beIN",
     "type": "acestream-api",
-    "url": "https://api.acestream.me/search?query=sport&api_version=1.0&api_key=test_api_key",
+    "url": "https://api.acestream.me/search?api_version=1.0&api_key=test_api_key",
+    "keywords": ["premier", "sky sports", "tnt sports", "bein", "dazn", "la liga"],
     "enabled": true,
     "lastSyncStatus": null,
     "lastSyncAt": null,
     "extractedCount": 0
   },
   {
-    "id": "preset-acestream-api-bein",
-    "name": "Ace Stream API /search?query=bein",
+    "id": "preset-acestream-api-combat",
+    "name": "Ace Stream API — Combat (UFC / Boxing / WWE)",
     "type": "acestream-api",
-    "url": "https://api.acestream.me/search?query=bein&api_version=1.0&api_key=test_api_key",
+    "url": "https://api.acestream.me/search?api_version=1.0&api_key=test_api_key",
+    "keywords": ["ufc", "boxing", "fight", "wwe", "mma", "one"],
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-acestream-api-sports",
+    "name": "Ace Stream API — F1 & Multi-Sports",
+    "type": "acestream-api",
+    "url": "https://api.acestream.me/search?api_version=1.0&api_key=test_api_key",
+    "keywords": ["f1", "motogp", "nba", "nfl", "espn", "eurosport", "tennis"],
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-acestream-api-entertainment",
+    "name": "Ace Stream API — Movies, Docs & News",
+    "type": "acestream-api",
+    "url": "https://api.acestream.me/search?api_version=1.0&api_key=test_api_key",
+    "keywords": ["hbo", "movie", "cinema", "discovery", "nat geo", "bbc", "cnn"],
     "enabled": true,
     "lastSyncStatus": null,
     "lastSyncAt": null,
@@ -80,6 +104,16 @@
     "extractedCount": 0
   },
   {
+    "id": "preset-iptv-org-tha",
+    "name": "iptv-org Thai Language M3U",
+    "type": "m3u",
+    "url": "https://iptv-org.github.io/iptv/languages/tha.m3u",
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
     "id": "preset-iptv-org-sports",
     "name": "iptv-org Sports M3U",
     "type": "m3u",
@@ -90,10 +124,40 @@
     "extractedCount": 0
   },
   {
-    "id": "preset-iptv-org-tha",
-    "name": "iptv-org Thai Language M3U",
+    "id": "preset-iptv-org-movies",
+    "name": "iptv-org Movies M3U",
     "type": "m3u",
-    "url": "https://iptv-org.github.io/iptv/languages/tha.m3u",
+    "url": "https://iptv-org.github.io/iptv/categories/movies.m3u",
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-iptv-org-documentary",
+    "name": "iptv-org Documentary M3U",
+    "type": "m3u",
+    "url": "https://iptv-org.github.io/iptv/categories/documentary.m3u",
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-iptv-org-news",
+    "name": "iptv-org News M3U",
+    "type": "m3u",
+    "url": "https://iptv-org.github.io/iptv/categories/news.m3u",
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-iptv-org-entertainment",
+    "name": "iptv-org Entertainment M3U",
+    "type": "m3u",
+    "url": "https://iptv-org.github.io/iptv/categories/entertainment.m3u",
     "enabled": true,
     "lastSyncStatus": null,
     "lastSyncAt": null,
