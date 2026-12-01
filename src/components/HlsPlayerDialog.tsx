@@ -150,8 +150,15 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
           hls.on(Hls.Events.ERROR, (_event, data) => {
             if (!active || !data.fatal) return;
 
+            const isManifestError =
+              data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
+              data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT ||
+              data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR ||
+              data.details === Hls.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR;
+
             if (
               data.type === Hls.ErrorTypes.NETWORK_ERROR &&
+              !isManifestError &&
               !networkRecoveryAttemptedRef.current &&
               hls
             ) {

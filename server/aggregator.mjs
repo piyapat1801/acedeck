@@ -326,7 +326,6 @@ function abortableDelay(ms, signal) {
       signal?.removeEventListener?.('abort', onAbort);
       resolve();
     }, ms);
-    if (timer.unref) timer.unref();
     signal?.addEventListener?.('abort', onAbort, { once: true });
   });
 }

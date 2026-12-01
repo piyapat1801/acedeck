@@ -157,11 +157,9 @@ const App: React.FC = () => {
       const r = await fetch('/api/store');
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const data = await r.json();
+      isHydrated.current = true;
       skipNextSaveRef.current = true;
       dispatch({ type: 'SET_STORE', store: data });
-      requestAnimationFrame(() => {
-        isHydrated.current = true;
-      });
     } catch {
       setLoadError('ไม่สามารถโหลดข้อมูลจากเซิร์ฟเวอร์ได้ กรุณาตรวจสอบว่าเซิร์ฟเวอร์ทำงานอยู่');
       isHydrated.current = true;
