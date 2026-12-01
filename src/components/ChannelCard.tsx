@@ -1,14 +1,35 @@
-/* ── ChannelCard — Broadcast Banner Header + Canonical Primary/Backup IDs ── */
+/* ── ChannelCard — Flat shadcn/ui Control Room Card (Zero AI Slop) ── */
 
 import React, { useState, useEffect, useRef } from 'react';
-import type { Channel, StreamID, TelemetryResult, Settings } from '../types';
-import { getChannelCuration } from '../utils/curator';
-import { getChannelBrand, type BannerPattern } from '../utils/channelBrand';
-import { buildSingleChannelM3U, downloadM3U, isHLSStream, isInfohashStream } from '../utils/m3u';
 import {
-  IconPlay, IconProbe, IconPin, IconCopy, IconStar, IconStarFilled,
-  IconChevron, IconVLC, IconPromote, IconX, IconCheck,
-} from './Icons';
+  Play,
+  Activity,
+  Pin,
+  Copy,
+  Check,
+  Star,
+  ChevronDown,
+  Tv,
+  ArrowUp,
+  MoreHorizontal,
+  Image as ImageIcon,
+  Loader2,
+} from 'lucide-react';
+import type { Channel, StreamID, TelemetryResult, Settings } from '@/types';
+import { getChannelCuration } from '@/utils/curator';
+import { buildSingleChannelM3U, downloadM3U, isHLSStream, isInfohashStream } from '@/utils/m3u';
+import { Card } from '@/components/ui/card';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Input } from '@/components/ui/input';
+import {
+  DropdownMenu,
+  DropdownMenuTrigger,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+} from '@/components/ui/dropdown-menu';
+import { cn } from '@/lib/utils';
 
 interface ChannelCardProps {
   channelKey: string;
@@ -19,30 +40,61 @@ interface ChannelCardProps {
   onToggleFavorite: (key: string) => void;
   onTestId: (
     cid: string,
-    opts?: { streamUrl?: string; protocol?: string; streamKind?: 'content_id' | 'infohash'; channelKey?: string; cidIndex?: number }
+    opts?: {
+      streamUrl?: string;
+      protocol?: string;
+      streamKind?: 'content_id' | 'infohash';
+      channelKey?: string;
+      cidIndex?: number;
+    }
   ) => void;
   onPinPrimary: (channelKey: string, cidIndex: number) => void;
   onPromote: (channelKey: string, cidIndex: number) => void;
   onUpdateBanner?: (channelKey: string, bannerUrl: string | undefined) => void;
+  onNotify?: (message: string, tone?: 'info' | 'error') => void;
 }
+
+const CATEGORY_LABEL: Record<string, string> = {
+  football: 'ฟุตบอล',
+  bein: 'beIN',
+  f1: 'F1',
+  thai: 'ช่องไทย',
+  international: 'ต่างประเทศ',
+};
 
 /** Unique stable key for a stream entry — HLS uses streamUrl, Ace uses cid */
 function sidKey(sid: StreamID): string {
   return sid.protocol === 'hls' ? (sid.streamUrl ?? 'hls-unknown') : (sid.cid || 'ace-unknown');
 }
 
+function getInitials(name: string): string {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return 'CH';
+  if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
+  return (words[0][0] + words[1][0]).toUpperCase();
+}
+
 export const ChannelCard: React.FC<ChannelCardProps> = ({
-  channelKey, channel, settings, engineOnline, testingCid,
-  onToggleFavorite, onTestId, onPinPrimary, onPromote, onUpdateBanner,
+  channelKey,
+  channel,
+  settings,
+  engineOnline,
+  testingCid,
+  onToggleFavorite,
+  onTestId,
+  onPinPrimary,
+  onPromote,
+  onUpdateBanner,
+  onNotify,
 }) => {
   const [expanded, setExpanded] = useState(false);
   const [imgError, setImgError] = useState(false);
   const [editingBanner, setEditingBanner] = useState(false);
   const [bannerDraft, setBannerDraft] = useState(channel.bannerUrl || channel.logoUrl || '');
+  const [bannerError, setBannerError] = useState('');
 
   const activeLogoSrc = channel.bannerUrl || channel.logoUrl || '';
 
-  // Reset image error state if logo URL changes
   useEffect(() => {
     setImgError(false);
   }, [activeLogoSrc]);
@@ -51,163 +103,129 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
   const backups = channel.ids.filter(id => id !== primary);
   const sourceCount = new Set(channel.ids.flatMap(id => id.sources)).size;
   const { tier } = getChannelCuration(channel);
-  const brand = getChannelBrand(channel.canonicalName, channel.manualCategory || channel.category);
 
   if (!primary) return null;
 
-  const isPrimaryHLS = primary.protocol === 'hls' || (!primary.cid && !!primary.streamUrl);
+  const primaryIdx = channel.ids.indexOf(primary);
+  const effectiveCategory = channel.manualCategory || channel.category;
+
+  const openLogoEditor = () => {
+    setBannerDraft(channel.bannerUrl || channel.logoUrl || '');
+    setBannerError('');
+    setEditingBanner(true);
+  };
 
   const saveBanner = () => {
     const trimmed = bannerDraft.trim();
-    if (onUpdateBanner) {
-      onUpdateBanner(channelKey, trimmed && /^https?:\/\//i.test(trimmed) ? trimmed : undefined);
+    if (trimmed && !/^https?:\/\/\S+$/i.test(trimmed)) {
+      setBannerError('กรุณากรอก URL ที่ขึ้นต้นด้วย http:// หรือ https://');
+      return;
     }
+    onUpdateBanner?.(channelKey, trimmed || undefined);
+    setBannerError('');
     setEditingBanner(false);
   };
 
   const clearBanner = () => {
     setBannerDraft('');
-    if (onUpdateBanner) onUpdateBanner(channelKey, undefined);
+    setBannerError('');
+    onUpdateBanner?.(channelKey, undefined);
     setEditingBanner(false);
   };
 
   return (
-    <div className="bg-panel border border-slate-800 rounded-lg hover:border-slate-700 transition-colors overflow-hidden">
-      {/* ── Sleek Broadcast Banner Header (h-14) ── */}
-      <div
-        className="relative h-14 px-3 flex items-center gap-2.5 border-b border-white/5 overflow-hidden select-none"
-        style={{ background: brand.bgGradient }}
-      >
-        {/* Left Accent Strip */}
-        <div
-          className="absolute left-0 top-0 bottom-0 w-1"
-          style={{ backgroundColor: brand.accentHex }}
-        />
-
-        {/* Subtle Broadcast SVG Watermark */}
-        <BannerPatternSVG pattern={brand.patternType} accentHex={brand.accentHex} />
-
-        {/* Left: Logo Box or Broadcast Emblem */}
-        <div className="relative z-10 w-11 h-9 rounded-md bg-black/40 border border-white/10 p-1 flex items-center justify-center backdrop-blur-sm shrink-0">
+    <Card className="flex flex-col overflow-hidden transition-colors hover:border-zinc-700">
+      {/* ── Card Header (Flat Neutral Surface) ── */}
+      <div className="flex items-start gap-3 px-4 py-3.5">
+        {/* 36x36 Neutral Logo Tile */}
+        <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-md border border-border bg-secondary/50">
           {activeLogoSrc && !imgError ? (
             <img
               src={activeLogoSrc}
               alt={channel.canonicalName}
+              className="h-full w-full object-contain p-1"
               loading="lazy"
-              referrerPolicy="no-referrer"
-              className="max-w-full max-h-full object-contain"
               onError={() => setImgError(true)}
             />
           ) : (
-            <span
-              className="font-bold text-[11px] tracking-tighter leading-none text-white/95 truncate"
-              style={{ textShadow: '0 1px 2px rgba(0,0,0,0.6)' }}
-            >
-              {brand.label}
+            <span className="font-mono text-xs font-semibold leading-normal text-muted-foreground">
+              {getInitials(channel.canonicalName)}
             </span>
           )}
         </div>
 
-        {/* Middle: Canonical Name + Category Subtitle */}
-        <div className="relative z-10 flex-1 min-w-0">
-          <h3 className="font-semibold text-slate-100 text-sm leading-tight truncate drop-shadow-sm">
+        {/* Title & Metadata */}
+        <div className="min-w-0 flex-1">
+          <h3
+            className="truncate py-0.5 text-sm font-semibold leading-normal text-foreground"
+            title={channel.canonicalName}
+          >
             {channel.canonicalName}
           </h3>
-          <div className="flex items-center gap-1.5 mt-0.5 text-[10px] text-slate-300/75">
-            <span className="uppercase tracking-wider">{channel.manualCategory || channel.category}</span>
-            {sourceCount > 1 && (
+          <div className="flex items-center gap-1.5 text-xs leading-normal text-muted-foreground">
+            <span>{CATEGORY_LABEL[effectiveCategory] || effectiveCategory}</span>
+            <span aria-hidden="true">·</span>
+            <span>{sourceCount} แหล่ง</span>
+            {tier === 'S' && (
               <>
-                <span className="opacity-40">•</span>
-                <span className="text-sky-300">{sourceCount} sources</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono text-[11px] font-semibold text-amber-400">Tier S</span>
               </>
             )}
           </div>
         </div>
 
-        {/* Right: Tier Badge, Protocol Badge, Custom Logo Edit, Favorite Star */}
-        <div className="relative z-10 flex items-center gap-1 shrink-0">
-          {tier === 'S' && (
-            <span
-              className="px-1.5 py-px rounded text-[10px] font-bold bg-emerald-950/90 text-amber-300 border border-emerald-500/40"
-              title="Tier S — Core Target Network"
-            >
-              S
-            </span>
-          )}
-          {tier === 'A' && (
-            <span
-              className="px-1.5 py-px rounded text-[10px] font-bold bg-cyan-950/90 text-cyan-300 border border-cyan-500/40"
-              title="Tier A — Quality Secondary Network"
-            >
-              A
-            </span>
-          )}
-          {isPrimaryHLS ? (
-            <span className="px-1.5 py-px rounded text-[9px] font-semibold bg-blue-950/90 text-blue-300 border border-blue-600/40">
-              HLS
-            </span>
-          ) : (
-            <span className="px-1.5 py-px rounded text-[9px] font-semibold bg-black/45 text-slate-300 border border-white/10">
-              ACE
-            </span>
-          )}
-          {onUpdateBanner && (
-            <button
-              onClick={() => { setBannerDraft(channel.bannerUrl || ''); setEditingBanner(!editingBanner); }}
-              className="p-1 text-white/40 hover:text-white/90 transition-colors"
-              title="Custom logo / banner URL"
-            >
-              <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-                <circle cx="8.5" cy="8.5" r="1.5" />
-                <polyline points="21 15 16 10 5 21" />
-              </svg>
-            </button>
-          )}
-          <button
-            onClick={() => onToggleFavorite(channelKey)}
-            className="p-0.5 text-white/50 hover:text-yellow-300 transition-colors"
-            title="Favorite"
-          >
-            {channel.favorite
-              ? <IconStarFilled className="w-4 h-4 text-yellow-400 drop-shadow" />
-              : <IconStar className="w-4 h-4" />}
-          </button>
-        </div>
+        {/* Favorite Star */}
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          onClick={() => onToggleFavorite(channelKey)}
+          aria-label={channel.favorite ? 'นำออกจากรายการโปรด' : 'เพิ่มในรายการโปรด'}
+          title={channel.favorite ? 'นำออกจากรายการโปรด' : 'เพิ่มในรายการโปรด'}
+          className={cn('shrink-0', channel.favorite && 'text-amber-400 hover:text-amber-300')}
+        >
+          <Star className={cn('h-4 w-4', channel.favorite && 'fill-current')} />
+        </Button>
       </div>
 
-      {/* Optional Custom Banner/Logo URL Editor */}
+      {/* ── Optional Custom Logo Editor (triggered from ⋯ menu) ── */}
       {editingBanner && (
-        <div className="px-3 py-2 bg-canvas border-b border-slate-800 flex items-center gap-1.5">
-          <input
-            className="input py-1 px-2 text-[11px] font-mono flex-1"
-            placeholder="https://…/logo.png (custom logo URL)"
-            value={bannerDraft}
-            onChange={e => setBannerDraft(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Enter') saveBanner(); if (e.key === 'Escape') setEditingBanner(false); }}
-          />
-          <button onClick={saveBanner} className="p-1 text-emerald-400 hover:text-emerald-300" title="Save logo URL">
-            <IconCheck className="w-3.5 h-3.5" />
-          </button>
-          {(channel.bannerUrl || bannerDraft) && (
-            <button onClick={clearBanner} className="px-1.5 py-0.5 text-[10px] text-slate-400 hover:text-red-400" title="Revert to default">
-              Clear
-            </button>
-          )}
-          <button onClick={() => setEditingBanner(false)} className="p-1 text-slate-500 hover:text-slate-300" title="Cancel">
-            <IconX className="w-3.5 h-3.5" />
-          </button>
+        <div className="space-y-2 border-t border-border bg-background/60 px-4 py-3">
+          <div className="flex items-center gap-2">
+            <Input
+              className="h-8 text-xs"
+              placeholder="วาง URL โลโก้ (https://...)"
+              value={bannerDraft}
+              onChange={e => {
+                setBannerDraft(e.target.value);
+                if (bannerError) setBannerError('');
+              }}
+              onKeyDown={e => {
+                if (e.key === 'Enter') saveBanner();
+                if (e.key === 'Escape') setEditingBanner(false);
+              }}
+              autoFocus
+            />
+            <Button size="sm" onClick={saveBanner}>
+              บันทึก
+            </Button>
+            {channel.bannerUrl && (
+              <Button size="sm" variant="destructive" onClick={clearBanner}>
+                ลบ
+              </Button>
+            )}
+            <Button size="sm" variant="ghost" onClick={() => setEditingBanner(false)}>
+              ยกเลิก
+            </Button>
+          </div>
+          {bannerError && <p className="text-xs text-red-400">{bannerError}</p>}
         </div>
       )}
 
-      {/* Primary ID */}
-      <div className="px-3 py-2">
-        <div className="text-[10px] uppercase tracking-wider text-slate-500 mb-1 flex items-center gap-1.5">
-          <span className="w-1.5 h-1.5 rounded-full bg-blue-500 inline-block" />
-          Primary
-          {primary.isPinned && <span className="text-yellow-500">(Pinned)</span>}
-        </div>
-        <StreamIDRow
+      {/* ── Primary Stream Section ── */}
+      <div className="border-t border-border px-4 py-3">
+        <PrimaryStreamBlock
+          channelName={channel.canonicalName}
           sid={primary}
           settings={settings}
           engineOnline={engineOnline}
@@ -218,122 +236,74 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
               protocol: primary.protocol,
               streamKind: isInfohashStream(primary) ? 'infohash' : 'content_id',
               channelKey,
-              cidIndex: channel.ids.indexOf(primary),
+              cidIndex: primaryIdx,
             })
           }
-          onPin={() => onPinPrimary(channelKey, channel.ids.indexOf(primary))}
-          isPrimary
+          onPin={() => onPinPrimary(channelKey, primaryIdx)}
+          onEditLogo={onUpdateBanner ? openLogoEditor : undefined}
+          onNotify={onNotify}
         />
       </div>
 
-      {/* Backups */}
+      {/* ── Backups Accordion (Hairline Divided Rows — Zero Nested Cards) ── */}
       {backups.length > 0 && (
-        <div className="border-t border-slate-800/60">
+        <div className="border-t border-border">
           <button
+            type="button"
             onClick={() => setExpanded(!expanded)}
-            className="w-full flex items-center gap-1.5 px-3 py-1.5 text-[10px] uppercase tracking-wider text-slate-500 hover:text-slate-400 transition-colors"
+            className="flex w-full items-center justify-between px-4 py-2 text-xs font-medium leading-normal text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
           >
-            <IconChevron className={`w-3.5 h-3.5 transition-transform ${expanded ? 'rotate-180' : ''}`} />
-            Backup ({backups.length})
+            <span>ลิงก์สำรอง ({backups.length})</span>
+            <ChevronDown
+              className={cn('h-3.5 w-3.5 transition-transform duration-150', expanded && 'rotate-180')}
+            />
           </button>
           {expanded && (
-            <div className="px-3 pb-2 space-y-1.5">
-              {backups.map((sid) => (
-                <StreamIDRow
-                  key={sidKey(sid)}
-                  sid={sid}
-                  settings={settings}
-                  engineOnline={engineOnline}
-                  isTesting={testingCid === sidKey(sid)}
-                  onTest={() =>
-                    onTestId(sidKey(sid), {
-                      streamUrl: sid.streamUrl ?? undefined,
-                      protocol: sid.protocol,
-                      streamKind: isInfohashStream(sid) ? 'infohash' : 'content_id',
-                      channelKey,
-                      cidIndex: channel.ids.indexOf(sid),
-                    })
-                  }
-                  onPin={() => onPinPrimary(channelKey, channel.ids.indexOf(sid))}
-                  onPromote={() => onPromote(channelKey, channel.ids.indexOf(sid))}
-                  isPrimary={false}
-                />
-              ))}
+            <div className="divide-y divide-border border-t border-border bg-background/40">
+              {backups.map(sid => {
+                const idx = channel.ids.indexOf(sid);
+                return (
+                  <BackupStreamRow
+                    key={sidKey(sid)}
+                    channelName={channel.canonicalName}
+                    sid={sid}
+                    settings={settings}
+                    engineOnline={engineOnline}
+                    isTesting={testingCid === sidKey(sid)}
+                    onTest={() =>
+                      onTestId(sidKey(sid), {
+                        streamUrl: sid.streamUrl ?? undefined,
+                        protocol: sid.protocol,
+                        streamKind: isInfohashStream(sid) ? 'infohash' : 'content_id',
+                        channelKey,
+                        cidIndex: idx,
+                      })
+                    }
+                    onPromote={() => onPromote(channelKey, idx)}
+                    onNotify={onNotify}
+                  />
+                );
+              })}
             </div>
           )}
         </div>
       )}
-    </div>
+    </Card>
   );
 };
 
-/* ── Subtle Inline SVG Broadcast Pattern ── */
+/* ── Shared Playback & Clipboard Hook ── */
 
-const BannerPatternSVG: React.FC<{ pattern: BannerPattern; accentHex: string }> = ({ pattern, accentHex }) => {
-  if (pattern === 'racing') {
-    return (
-      <svg className="absolute inset-0 w-full h-full opacity-10 pointer-events-none" preserveAspectRatio="none" viewBox="0 0 200 56">
-        <path d="M130 0 L150 0 L132 56 L112 56 Z" fill={accentHex} />
-        <path d="M158 0 L170 0 L152 56 L140 56 Z" fill="#ffffff" />
-        <path d="M176 0 L182 0 L164 56 L158 56 Z" fill={accentHex} />
-      </svg>
-    );
-  }
-  if (pattern === 'bars') {
-    return (
-      <svg className="absolute inset-0 w-full h-full opacity-10 pointer-events-none" preserveAspectRatio="none" viewBox="0 0 200 56">
-        <rect x="135" y="0" width="8" height="56" fill={accentHex} />
-        <rect x="148" y="0" width="4" height="56" fill="#ffffff" />
-        <rect x="158" y="0" width="18" height="56" fill={accentHex} opacity="0.5" />
-      </svg>
-    );
-  }
-  if (pattern === 'diagonal') {
-    return (
-      <svg className="absolute inset-0 w-full h-full opacity-10 pointer-events-none" preserveAspectRatio="none" viewBox="0 0 200 56">
-        <line x1="120" y1="56" x2="165" y2="0" stroke={accentHex} strokeWidth="6" />
-        <line x1="142" y1="56" x2="187" y2="0" stroke="#ffffff" strokeWidth="2" />
-        <line x1="160" y1="56" x2="205" y2="0" stroke={accentHex} strokeWidth="4" />
-      </svg>
-    );
-  }
-  if (pattern === 'dots') {
-    return (
-      <svg className="absolute inset-0 w-full h-full opacity-10 pointer-events-none" viewBox="0 0 200 56" preserveAspectRatio="xMaxYMid slice">
-        {[140, 152, 164, 176, 188].map(cx =>
-          [12, 24, 36, 48].map(cy => (
-            <circle key={`${cx}-${cy}`} cx={cx} cy={cy} r="1.5" fill="#ffffff" />
-          ))
-        )}
-      </svg>
-    );
-  }
-  return (
-    <svg className="absolute inset-0 w-full h-full opacity-10 pointer-events-none" preserveAspectRatio="none" viewBox="0 0 200 56">
-      <path d="M0 28 H200 M120 0 V56 M160 0 V56" stroke="#ffffff" strokeWidth="0.75" />
-    </svg>
-  );
-};
-
-/* ── Single Stream ID Row ── */
-
-interface StreamIDRowProps {
-  sid: StreamID;
-  settings: Settings;
-  engineOnline: boolean;
-  isTesting: boolean;
-  onTest: () => void;
-  onPin: () => void;
-  onPromote?: () => void;
-  isPrimary: boolean;
-}
-
-const StreamIDRow: React.FC<StreamIDRowProps> = ({
-  sid, settings, engineOnline, isTesting, onTest, onPin, onPromote, isPrimary,
-}) => {
+function useStreamActions(
+  channelName: string,
+  sid: StreamID,
+  settings: Settings,
+  engineOnline: boolean,
+  onNotify?: (message: string, tone?: 'info' | 'error') => void
+) {
   const [copied, setCopied] = useState(false);
-  const [playErr, setPlayErr] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);
+  const [playErr, setPlayErr] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout>>();
   const errTimerRef = useRef<ReturnType<typeof setTimeout>>();
 
@@ -345,15 +315,15 @@ const StreamIDRow: React.FC<StreamIDRowProps> = ({
   }, []);
 
   const isHLS = isHLSStream(sid);
-  const streamUrl = sid.streamUrl ?? '';
   const isInfohash = isInfohashStream(sid);
-  const copyValue = isHLS ? streamUrl : sid.cid;
+  const copyValue = isHLS ? (sid.streamUrl ?? '') : sid.cid;
 
   const copyId = () => {
     const finish = () => {
       setCopied(true);
       clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
+      onNotify?.(isHLS ? 'คัดลอกลิงก์ HLS แล้ว' : 'คัดลอก Content ID แล้ว', 'info');
     };
     if (navigator.clipboard?.writeText) {
       navigator.clipboard.writeText(copyValue).then(finish).catch(() => {
@@ -372,8 +342,17 @@ const StreamIDRow: React.FC<StreamIDRowProps> = ({
     }
   };
 
-  /** Ace: preflight-verified launch in Ace Player HD via Engine API */
-  const playAcestream = async () => {
+  const downloadVlcPlaylist = () => {
+    const m3u = buildSingleChannelM3U(sid.originalName || channelName, sid, settings);
+    const safeName = (sid.originalName || channelName).replace(/[^a-zA-Z0-9]/g, '_');
+    downloadM3U(m3u, `${safeName}${isHLS ? '_hls' : ''}.m3u`);
+  };
+
+  const playStream = async () => {
+    if (isHLS) {
+      if (sid.streamUrl) window.open(sid.streamUrl, '_blank');
+      return;
+    }
     setPlayErr(null);
     if (engineOnline) {
       setLaunching(true);
@@ -390,7 +369,8 @@ const StreamIDRow: React.FC<StreamIDRowProps> = ({
         setLaunching(false);
         if (data?.ok) return;
         if (data?.dead) {
-          setPlayErr('Offline');
+          setPlayErr('ออฟไลน์');
+          onNotify?.(`ช่อง ${channelName} ออฟไลน์อยู่ในขณะนี้`, 'error');
           clearTimeout(errTimerRef.current);
           errTimerRef.current = setTimeout(() => setPlayErr(null), 3500);
           return;
@@ -400,180 +380,270 @@ const StreamIDRow: React.FC<StreamIDRowProps> = ({
       }
     }
     if (isInfohash) {
-      openAceInPlayer();
+      downloadVlcPlaylist();
     } else {
       window.open(`acestream://${sid.cid}`, '_blank');
     }
   };
 
-  /** Ace: download 1-click .m3u pointing at local engine */
-  const openAceInPlayer = () => {
-    const m3u = buildSingleChannelM3U(sid.originalName, sid, settings);
-    downloadM3U(m3u, `${sid.originalName.replace(/[^a-zA-Z0-9]/g, '_')}.m3u`);
-  };
+  return { isHLS, copied, launching, playErr, copyId, downloadVlcPlaylist, playStream };
+}
 
-  /** HLS: download 1-click .m3u pointing directly at the HLS URL */
-  const openHLSInPlayer = () => {
-    const m3u = buildSingleChannelM3U(sid.originalName, sid, settings);
-    downloadM3U(m3u, `${sid.originalName.replace(/[^a-zA-Z0-9]/g, '_')}_hls.m3u`);
-  };
+/* ── Primary Stream Block ── */
+
+const PrimaryStreamBlock: React.FC<{
+  channelName: string;
+  sid: StreamID;
+  settings: Settings;
+  engineOnline: boolean;
+  isTesting: boolean;
+  onTest: () => void;
+  onPin: () => void;
+  onEditLogo?: () => void;
+  onNotify?: (message: string, tone?: 'info' | 'error') => void;
+}> = ({ channelName, sid, settings, engineOnline, isTesting, onTest, onPin, onEditLogo, onNotify }) => {
+  const { isHLS, copied, launching, playErr, copyId, downloadVlcPlaylist, playStream } = useStreamActions(
+    channelName,
+    sid,
+    settings,
+    engineOnline,
+    onNotify
+  );
 
   const probe = sid.lastProbe;
-  const canTest = isHLS ? true : engineOnline;
-
-  const displayLabel = isHLS
-    ? (streamUrl.length > 44 ? '…' + streamUrl.slice(-36) : streamUrl)
-    : (sid.cid ? `${sid.cid.substring(0, 8)}…${sid.cid.substring(36)}` : '—');
+  const canTest = isHLS || engineOnline;
+  const qualityTags = (sid.qualityTags || []).slice(0, 2);
 
   return (
-    <div className="flex items-center gap-2 group">
-      {/* Health Indicator */}
-      <HealthPill probe={probe} />
-
-      {/* Protocol badge */}
-      {isHLS ? (
-        <span className="px-1 py-px rounded text-[9px] bg-blue-950 text-blue-400 font-semibold border border-blue-800/50 shrink-0">
-          HLS
-        </span>
-      ) : (
-        <span className="px-1 py-px rounded text-[9px] bg-slate-800 text-slate-500 font-semibold shrink-0">
-          ACE
-        </span>
-      )}
-
-      {/* ID / URL */}
-      <code
-        className="font-mono text-[11px] text-slate-400 truncate min-w-0 flex-shrink"
-        title={isHLS ? streamUrl : sid.cid}
-      >
-        {displayLabel}
-      </code>
-
-      {/* Quality Tags */}
-      {sid.qualityTags.map(tag => (
-        <span key={tag} className="px-1 py-px rounded text-[9px] bg-slate-800 text-slate-400 font-medium shrink-0">
-          {tag}
-        </span>
-      ))}
-
-      {/* Telemetry Metrics */}
-      {probe && probe.rating !== 'untested' && (
-        <span className="hidden sm:inline-flex items-center gap-1.5 text-[10px] text-slate-500 font-mono shrink-0">
-          {probe.peers >= 0 && <span>{probe.peers}p</span>}
-          {probe.avgSpeedKbps > 0 && <span>{probe.avgSpeedKbps}KB/s</span>}
-          {probe.startupMs !== null && <span>{(probe.startupMs / 1000).toFixed(1)}s</span>}
-          {probe.isMock && <span className="text-yellow-600 font-sans text-[9px]">MOCK</span>}
-        </span>
-      )}
-
-      {/* Spacer */}
-      <div className="flex-1" />
-
-      {/* Actions */}
-      <div className="flex items-center gap-0.5 opacity-60 group-hover:opacity-100 transition-opacity">
-        {isHLS ? (
-          <>
-            <button
-              onClick={openHLSInPlayer}
-              className="p-1 hover:text-blue-400 transition-colors"
-              title="Play in VLC/PotPlayer (1-click .m3u)"
-            >
-              <IconPlay className="w-3.5 h-3.5" />
-            </button>
-            <button
-              onClick={() => window.open(streamUrl, '_blank')}
-              className="p-1 hover:text-orange-400 transition-colors"
-              title="Open direct .m3u8 URL"
-            >
-              <IconVLC className="w-3.5 h-3.5" />
-            </button>
-          </>
-        ) : (
-          <>
-            {playErr && (
-              <span className="px-1.5 py-px rounded text-[9px] bg-red-950/90 text-red-300 border border-red-700/50 mr-0.5">
-                {playErr}
-              </span>
-            )}
-            <button
-              onClick={playAcestream}
-              disabled={launching}
-              className={`p-1 hover:text-blue-400 transition-colors ${launching ? 'opacity-40 animate-pulse' : ''}`}
-              title={launching ? 'Checking stream…' : 'Play in Ace Player HD'}
-            >
-              <IconPlay className="w-3.5 h-3.5" />
-            </button>
-            <button
-              onClick={openAceInPlayer}
-              className="p-1 hover:text-orange-400 transition-colors"
-              title="Open in VLC/Player (.m3u)"
-            >
-              <IconVLC className="w-3.5 h-3.5" />
-            </button>
-          </>
+    <div className="space-y-2.5">
+      {/* Status & Protocol Row (single protocol badge — no duplication) */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <HealthBadge probe={probe} />
+        <Badge variant="outline" className="font-mono text-[11px]">
+          {isHLS ? 'HLS' : 'ACE'}
+        </Badge>
+        {qualityTags.map(tag => (
+          <Badge key={tag} variant="secondary" className="font-mono text-[11px]">
+            {tag}
+          </Badge>
+        ))}
+        {sid.isPinned && (
+          <Badge variant="outline" className="border-amber-500/30 text-amber-400">
+            <Pin className="h-3 w-3" />
+            ปักหมุด
+          </Badge>
         )}
+        {playErr && <span className="text-xs font-medium text-red-400">{playErr}</span>}
+      </div>
 
-        <button
+      {/* Telemetry / Stream Identifier (visible on mobile & desktop) */}
+      <TelemetrySummary sid={sid} isHLS={isHLS} />
+
+      {/* Always-visible Action Bar */}
+      <div className="flex items-center gap-1.5 pt-0.5">
+        <Button
+          variant="contrast"
+          size="sm"
+          onClick={playStream}
+          disabled={launching}
+          className="h-9 flex-1 sm:h-8 sm:flex-none sm:px-3.5"
+        >
+          {launching ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5 fill-current" />}
+          <span>{launching ? 'กำลังเปิด...' : 'เล่น'}</span>
+        </Button>
+
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={downloadVlcPlaylist}
+          title="ดาวน์โหลดไฟล์ .m3u สำหรับ VLC / Ace Player"
+          className="h-9 sm:h-8"
+        >
+          <Tv className="h-3.5 w-3.5" />
+          <span>VLC</span>
+        </Button>
+
+        <Button
+          variant="outline"
+          size="icon-sm"
           onClick={onTest}
           disabled={!canTest || isTesting}
-          className="p-1 hover:text-cyan-400 transition-colors disabled:opacity-30"
+          aria-label="ทดสอบความลื่นไหล"
           title={
-            isTesting ? 'Testing…' :
-            isHLS ? 'Test HLS stream (no engine needed)' :
-            engineOnline ? 'Test Now' : 'Engine offline'
+            isTesting
+              ? 'กำลังทดสอบ...'
+              : isHLS
+                ? 'ทดสอบลิงก์ HLS'
+                : engineOnline
+                  ? 'ทดสอบสตรีมตอนนี้'
+                  : 'Engine ออฟไลน์ — ตั้งค่าเพื่อทดสอบ Ace Stream'
           }
+          className="h-9 w-9 sm:h-8 sm:w-8"
         >
-          <IconProbe className={`w-3.5 h-3.5 ${isTesting ? 'animate-spin' : ''}`} />
-        </button>
+          <Activity className={cn('h-3.5 w-3.5', isTesting && 'animate-spin text-primary')} />
+        </Button>
 
-        {isPrimary ? (
-          <button
-            onClick={onPin}
-            className="p-1 hover:text-yellow-400 transition-colors"
-            title={sid.isPinned ? 'Unpin' : 'Pin Primary'}
-          >
-            <IconPin className={`w-3.5 h-3.5 ${sid.isPinned ? 'text-yellow-400' : ''}`} />
-          </button>
-        ) : (
-          onPromote && (
-            <button onClick={onPromote} className="p-1 hover:text-green-400 transition-colors" title="Promote to Primary">
-              <IconPromote className="w-3.5 h-3.5" />
-            </button>
-          )
-        )}
-
-        <button
-          onClick={copyId}
-          className="p-1 hover:text-slate-200 transition-colors"
-          title={isHLS ? 'Copy stream URL' : 'Copy Content ID'}
-        >
-          {copied ? <IconCheck className="w-3.5 h-3.5 text-green-400" /> : <IconCopy className="w-3.5 h-3.5" />}
-        </button>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label="ตัวเลือกเพิ่มเติม"
+              className="ml-auto h-9 w-9 sm:h-8 sm:w-8"
+            >
+              <MoreHorizontal className="h-4 w-4" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem onClick={onPin}>
+              <Pin className="h-3.5 w-3.5" />
+              <span>{sid.isPinned ? 'ยกเลิกปักหมุดหลัก' : 'ปักหมุดเป็นลิงก์หลัก'}</span>
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={copyId}>
+              {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+              <span>{isHLS ? 'คัดลอก URL สตรีม' : 'คัดลอก Content ID'}</span>
+            </DropdownMenuItem>
+            {onEditLogo && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onClick={onEditLogo}>
+                  <ImageIcon className="h-3.5 w-3.5" />
+                  <span>แก้ไขโลโก้ช่อง</span>
+                </DropdownMenuItem>
+              </>
+            )}
+          </DropdownMenuContent>
+        </DropdownMenu>
       </div>
     </div>
   );
 };
 
-/* ── Health Status Pill ── */
+/* ── Compact Backup Row ── */
 
-const HealthPill: React.FC<{ probe: TelemetryResult | null }> = ({ probe }) => {
-  if (!probe || probe.rating === 'untested') {
-    return <span className="pill-muted text-[10px]">untested</span>;
-  }
+const BackupStreamRow: React.FC<{
+  channelName: string;
+  sid: StreamID;
+  settings: Settings;
+  engineOnline: boolean;
+  isTesting: boolean;
+  onTest: () => void;
+  onPromote: () => void;
+  onNotify?: (message: string, tone?: 'info' | 'error') => void;
+}> = ({ channelName, sid, settings, engineOnline, isTesting, onTest, onPromote, onNotify }) => {
+  const { isHLS, copied, launching, copyId, playStream } = useStreamActions(
+    channelName,
+    sid,
+    settings,
+    engineOnline,
+    onNotify
+  );
 
-  const cls =
-    probe.rating === 'smooth' ? 'pill-smooth' :
-    probe.rating === 'unstable' ? 'pill-unstable' :
-    'pill-dead';
+  const canTest = isHLS || engineOnline;
+  const shortId = isHLS
+    ? (sid.streamUrl && sid.streamUrl.length > 34 ? '…' + sid.streamUrl.slice(-30) : sid.streamUrl || '—')
+    : sid.cid
+      ? `${sid.cid.slice(0, 8)}…${sid.cid.slice(-4)}`
+      : '—';
 
   return (
-    <span className={`${cls} text-[10px]`}>
-      {probe.rating === 'smooth' && '●'}
-      {probe.rating === 'unstable' && '◐'}
-      {probe.rating === 'dead' && '✕'}
-      {' '}{probe.score}
-    </span>
+    <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
+      <div className="flex min-w-0 items-center gap-2">
+        <HealthBadge probe={sid.lastProbe} compact />
+        <span className="truncate font-mono text-xs text-muted-foreground" title={isHLS ? (sid.streamUrl ?? '') : sid.cid}>
+          {shortId}
+        </span>
+      </div>
+
+      <div className="flex items-center gap-1">
+        <Button variant="outline" size="icon-sm" onClick={playStream} disabled={launching} aria-label="เล่นลิงก์สำรอง" title="เล่น">
+          {launching ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          onClick={onTest}
+          disabled={!canTest || isTesting}
+          aria-label="ทดสอบลิงก์สำรอง"
+          title="ทดสอบ"
+        >
+          <Activity className={cn('h-3.5 w-3.5', isTesting && 'animate-spin text-primary')} />
+        </Button>
+        <Button variant="ghost" size="icon-sm" onClick={onPromote} aria-label="ตั้งเป็นลิงก์หลัก" title="ตั้งเป็นลิงก์หลัก">
+          <ArrowUp className="h-3.5 w-3.5" />
+        </Button>
+        <Button variant="ghost" size="icon-sm" onClick={copyId} aria-label="คัดลอก" title="คัดลอก">
+          {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+        </Button>
+      </div>
+    </div>
   );
 };
 
-export default ChannelCard;
+/* ── Telemetry Line ── */
+
+const TelemetrySummary: React.FC<{ sid: StreamID; isHLS: boolean }> = ({ sid, isHLS }) => {
+  const probe = sid.lastProbe;
+  if (probe && probe.rating !== 'untested') {
+    const parts: string[] = [];
+    if (!isHLS && probe.peers >= 0) parts.push(`${probe.peers} peers`);
+    if (!isHLS && probe.avgSpeedKbps > 0) parts.push(`${probe.avgSpeedKbps} KB/s`);
+    if (probe.startupMs !== null) {
+      parts.push(isHLS ? `TTFB ${probe.startupMs}ms` : `${(probe.startupMs / 1000).toFixed(1)}s`);
+    }
+    if (parts.length > 0) {
+      return (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-muted-foreground">
+          {parts.map((part, i) => (
+            <span key={i}>{part}</span>
+          ))}
+        </div>
+      );
+    }
+  }
+
+  const label = isHLS
+    ? (sid.streamUrl && sid.streamUrl.length > 46 ? '…' + sid.streamUrl.slice(-42) : sid.streamUrl || '—')
+    : sid.cid
+      ? `${sid.cid.slice(0, 10)}…${sid.cid.slice(-6)}`
+      : '—';
+
+  return (
+    <div className="truncate font-mono text-xs text-muted-foreground" title={isHLS ? (sid.streamUrl ?? '') : sid.cid}>
+      {label}
+    </div>
+  );
+};
+
+/* ── Health Status Badge ── */
+
+const HealthBadge: React.FC<{ probe: TelemetryResult | null; compact?: boolean }> = ({ probe, compact }) => {
+  if (!probe || probe.rating === 'untested') {
+    return (
+      <Badge variant="outline" className="text-xs">
+        ยังไม่ทดสอบ
+      </Badge>
+    );
+  }
+
+  const variant =
+    probe.rating === 'smooth' ? 'smooth' : probe.rating === 'unstable' ? 'unstable' : 'dead';
+
+  const label =
+    probe.rating === 'smooth' ? 'ลื่นไหล' : probe.rating === 'unstable' ? 'ไม่เสถียร' : 'ออฟไลน์';
+
+  return (
+    <Badge variant={variant} className="text-xs">
+      <span
+        className={cn(
+          'h-1.5 w-1.5 rounded-full',
+          probe.rating === 'smooth' && 'bg-emerald-400',
+          probe.rating === 'unstable' && 'bg-amber-400',
+          probe.rating === 'dead' && 'bg-red-400'
+        )}
+      />
+      <span className="font-mono">{probe.score}</span>
+      {!compact && <span>{label}</span>}
+    </Badge>
+  );
+};

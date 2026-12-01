@@ -51,14 +51,14 @@ export type CategoryKey =
   | 'thai'
   | 'international';
 
-export const CATEGORIES: { key: CategoryKey; label: string; emoji: string }[] = [
-  { key: 'all', label: 'All', emoji: '📡' },
-  { key: 'favorites', label: 'Favorites ★', emoji: '⭐' },
-  { key: 'football', label: 'Football / EPL', emoji: '⚽' },
-  { key: 'bein', label: 'beIN SPORTS', emoji: '📺' },
-  { key: 'f1', label: 'F1 & Motorsport', emoji: '🏎️' },
-  { key: 'thai', label: 'ช่องไทย / Thai TV', emoji: '🇹🇭' },
-  { key: 'international', label: 'International', emoji: '🌍' },
+export const CATEGORIES: { key: CategoryKey; label: string }[] = [
+  { key: 'all', label: 'ทั้งหมด' },
+  { key: 'favorites', label: 'รายการโปรด' },
+  { key: 'football', label: 'ฟุตบอล / EPL' },
+  { key: 'bein', label: 'beIN SPORTS' },
+  { key: 'f1', label: 'F1 & มอเตอร์สปอร์ต' },
+  { key: 'thai', label: 'ช่องไทย' },
+  { key: 'international', label: 'ต่างประเทศ' },
 ];
 
 export interface Source {
