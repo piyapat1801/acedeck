@@ -11,7 +11,9 @@
     "preview": "vite preview",
     "test:unit": "node tests/unit-logic.mjs",
     "test:e2e:api": "node tests/e2e-backend.mjs",
-    "test": "npm run typecheck && npm run test:unit && npm run test:e2e:api"
+    "test:e2e:ui": "node tests/e2e-ui.mjs",
+    "test:e2e:live": "node tests/e2e-live.mjs",
+    "test": "npm run typecheck && npm run test:unit && npm run test:e2e:api && npm run test:e2e:ui"
   },
   "dependencies": {
     "@radix-ui/react-dialog": "^1.1.2",
@@ -38,6 +40,7 @@
     "@vitejs/plugin-react": "^4.2.1",
     "autoprefixer": "^10.4.20",
     "concurrently": "^9.1.2",
+    "playwright-core": "^1.38.1",
     "postcss": "^8.4.49",
     "tailwindcss": "^3.4.17",
     "tailwindcss-animate": "^1.0.7",

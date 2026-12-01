@@ -3,7 +3,7 @@
 // Run: npm run test:e2e:api
 
 import { createServer } from 'node:http';
-import { writeFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { writeFileSync, existsSync, mkdirSync, rmSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -16,18 +16,24 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = join(__dirname, '..');
 
 // ── Test CIDs ──
-const ID_SMOOTH   = 'aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44';
-const ID_UNSTABLE = 'bb22cc33dd44ee55ff66aa11bb22cc33dd44ee55';
-const ID_DEAD     = 'cc33dd44ee55ff66aa11bb22cc33dd44ee55ff66';
-const ID_M3U_1    = 'dd44ee55ff66aa11bb22cc33dd44ee55ff66aa11'; // Monomax 1
-const ID_M3U_2    = 'ee55ff66aa11bb22cc33dd44ee55ff66aa11bb22'; // True Premier Football 1
-const ID_M3U_3    = 'ff66aa11bb22cc33dd44ee55ff66aa11bb22cc33'; // ช่อง 3
-const ID_M3U_4    = '1122334455667788990011223344556677889900'; // beIN SPORTS 1 HD
-const ID_M3U_5    = '2233445566778899001122334455667788990011'; // beIN SPORTS 1 Backup
-const ID_M3U_6    = '3344556677889900112233445566778899001122'; // Sky Sports F1 50fps
-const ID_M3U_7    = '4455667788990011223344556677889900112233'; // Sky Sports Premier League
-const ID_HTML_1   = '5566778899001122334455667788990011223344'; // HTML unique
-const ID_HTML_DUP = ID_M3U_4; // duplicate of beIN SPORTS 1 HD
+const ID_SMOOTH        = 'aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44';
+const ID_UNSTABLE      = 'bb22cc33dd44ee55ff66aa11bb22cc33dd44ee55';
+const ID_DEAD          = 'cc33dd44ee55ff66aa11bb22cc33dd44ee55ff66';
+const ID_M3U_1         = 'dd44ee55ff66aa11bb22cc33dd44ee55ff66aa11'; // Monomax 1
+const ID_M3U_2         = 'ee55ff66aa11bb22cc33dd44ee55ff66aa11bb22'; // True Premier Football 1
+const ID_M3U_3         = 'ff66aa11bb22cc33dd44ee55ff66aa11bb22cc33'; // ช่อง 3
+const ID_M3U_4         = '1122334455667788990011223344556677889900'; // beIN SPORTS 1 HD
+const ID_M3U_5         = '2233445566778899001122334455667788990011'; // beIN SPORTS 1 Backup
+const ID_M3U_6         = '3344556677889900112233445566778899001122'; // Sky Sports F1 50fps
+const ID_M3U_7         = '4455667788990011223344556677889900112233'; // Sky Sports Premier League
+const ID_HTML_1        = '5566778899001122334455667788990011223344'; // HTML unique
+const ID_HTML_DUP      = ID_M3U_4; // duplicate of beIN SPORTS 1 HD
+const ID_INFOHASH_ONLY = '6677889900112233445566778899001122334455'; // fails id=, resolves infohash=
+const ID_UNRESOLVABLE  = '7788990011223344556677889900112233445566'; // fails both id= and infohash=
+const ID_PLAYER_500    = '8899001122334455667788990011223344556677'; // preflight ok, open_in_player 500
+const ID_SLOW          = '9900112233445566778899001122334455667788'; // slow M3U channel
+const ID_KW_FAST1      = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'; // multi-kw fast1
+const ID_KW_FAST2      = 'b2c3d4e5f60718293a4b5c6d7e8f901234567890'; // multi-kw fast2
 
 // ── State ──
 let backendProcess = null;
@@ -38,14 +44,17 @@ let tempDataDir = null;
 const BACKEND_PORT = 13069;
 const MOCK_SOURCE_PORT = 13070;
 const MOCK_ENGINE_PORT = 13071;
+const MIGRATE_BACKEND_PORT = 13079;
 const BACKEND_URL = `http://127.0.0.1:${BACKEND_PORT}`;
 const MOCK_SOURCE_URL = `http://127.0.0.1:${MOCK_SOURCE_PORT}`;
 const MOCK_ENGINE_URL = `http://127.0.0.1:${MOCK_ENGINE_PORT}`;
+const MIGRATE_BACKEND_URL = `http://127.0.0.1:${MIGRATE_BACKEND_PORT}`;
 
 // ── Mock Engine State ──
 const engineState = {
-  stopCalls: [],     // tracks CIDs that received method=stop
-  sessions: {},      // active sessions
+  stopCalls: [],       // tracks CIDs that received method=stop
+  sessions: {},        // active sessions
+  openPlayerCalls: [], // tracks { cid, openParam, playerId, stoppedBeforeOpen }
 };
 
 // ── Test Results ──
@@ -78,7 +87,9 @@ async function fetchJSON(url, options = {}) {
 function createMockSourceServer() {
   return new Promise((resolve) => {
     const server = createServer((req, res) => {
-      if (req.url === '/playlist.m3u') {
+      const url = new URL(req.url, MOCK_SOURCE_URL);
+
+      if (url.pathname === '/playlist.m3u') {
         res.writeHead(200, { 'Content-Type': 'audio/mpegurl' });
         res.end(`#EXTM3U
 #EXTINF:-1 group-title="Thai Sports",Monomax 1
@@ -96,7 +107,19 @@ acestream://${ID_M3U_6}
 #EXTINF:-1 group-title="Football",Sky Sports Premier League
 acestream://${ID_M3U_7}
 `);
-      } else if (req.url === '/page.html') {
+      } else if (url.pathname === '/slow.m3u') {
+        const timer = setTimeout(() => {
+          try {
+            res.writeHead(200, { 'Content-Type': 'audio/mpegurl' });
+            res.end(`#EXTM3U
+#EXTINF:-1 group-title="Sports",Slow Channel
+acestream://${ID_SLOW}
+`);
+          } catch {}
+        }, 1200);
+        if (timer.unref) timer.unref();
+        req.on('close', () => clearTimeout(timer));
+      } else if (url.pathname === '/page.html') {
         res.writeHead(200, { 'Content-Type': 'text/html' });
         res.end(`<!DOCTYPE html>
 <html><body>
@@ -106,11 +129,38 @@ acestream://${ID_M3U_7}
 <tr><td>beIN SPORTS 1 HD (copy)</td><td>${ID_HTML_DUP}</td></tr>
 </table>
 </body></html>`);
-      } else if (req.url === '/broken') {
+      } else if (url.pathname === '/broken') {
         // Simulate hanging — never respond, let timeout kick in
-        setTimeout(() => {
+        const timer = setTimeout(() => {
           try { res.writeHead(500); res.end('Server Error'); } catch {}
         }, 15000);
+        if (timer.unref) timer.unref();
+        req.on('close', () => clearTimeout(timer));
+      } else if (url.pathname === '/multi-kw') {
+        const q = url.searchParams.get('query');
+        if (q === 'fast1') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify([
+            { content_id: ID_KW_FAST1, name: 'Fast Keyword Sports 1', categories: ['Sports'], availability: 0.9 },
+          ]));
+        } else if (q === 'fast2') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify([
+            { content_id: ID_KW_FAST2, name: 'Fast Keyword Sports 2', categories: ['Sports'], availability: 0.85 },
+          ]));
+        } else if (q === 'hang') {
+          const timer = setTimeout(() => {
+            try {
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify([]));
+            } catch {}
+          }, 12000);
+          if (timer.unref) timer.unref();
+          req.on('close', () => clearTimeout(timer));
+        } else {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify([]));
+        }
       } else if (req.url.startsWith('/acestream-api-mock')) {
         // Mock Ace Stream API JSON response (also used by POST /api/discover)
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -120,7 +170,7 @@ acestream://${ID_M3U_7}
           { content_id: 'ccdd11223344556677889900aabbccdd11223344', name: 'Adult 18+ XXX', categories: ['Adult'], availability: 0.9 },
           { content_id: ID_M3U_4, name: 'beIN SPORTS 1 HD (via API)', categories: ['Sports'], availability: 0.95 }, // duplicate
         ]));
-      } else if (req.url === '/hls-playlist.m3u8') {
+      } else if (url.pathname === '/hls-playlist.m3u8') {
         // Mock HLS playlist for probe test
         res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
         res.end('#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nhttps://example.com/seg1.ts\n');
@@ -141,6 +191,8 @@ acestream://${ID_M3U_7}
 //  MOCK ACE STREAM ENGINE SERVER
 // ══════════════════════════════════════════════════════════════
 
+let engineSessionSeq = 0;
+
 function createMockEngineServer() {
   return new Promise((resolve) => {
     const server = createServer((req, res) => {
@@ -155,13 +207,62 @@ function createMockEngineServer() {
         return;
       }
 
+      // ── Server API (players & open_in_player) ──
+      if (path === '/server/api') {
+        const method = params.get('method');
+        const cid = params.get('content_id') || params.get('infohash') || '';
+
+        if (method === 'get_available_players') {
+          const players = cid === ID_PLAYER_500
+            ? [{ id: 'p1', name: 'Ace Player HD' }]
+            : [{ id: 'p1', name: 'Ace Player HD' }, { id: 'p2', name: 'VLC' }];
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ result: { players } }));
+          return;
+        }
+
+        if (method === 'open_in_player') {
+          const openParam = params.has('infohash') ? 'infohash' : 'content_id';
+          const playerId = params.get('player_id') || '';
+          const matchingSessions = Object.values(engineState.sessions).filter(s => s.cid === cid);
+          const latestSession = matchingSessions[matchingSessions.length - 1];
+          const stoppedBeforeOpen = Boolean(latestSession && latestSession.stopped);
+
+          engineState.openPlayerCalls.push({ cid, openParam, playerId, stoppedBeforeOpen });
+
+          if (cid === ID_PLAYER_500) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Internal player launch error' }));
+            return;
+          }
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ result: 'ok' }));
+          return;
+        }
+      }
+
       // ── Start stream endpoint ──
       if (path === '/ace/getstream') {
-        const cid = params.get('id') || params.get('infohash');
+        const idParam = params.get('id');
+        const infohashParam = params.get('infohash');
+        const cid = idParam || infohashParam;
         const format = params.get('format');
 
+        if (cid === ID_UNRESOLVABLE) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'failed to load content' }));
+          return;
+        }
+
+        if (cid === ID_INFOHASH_ONLY && idParam && !infohashParam) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'content_id not found; use infohash' }));
+          return;
+        }
+
         if (format === 'json') {
-          const sessionId = `session-${cid}-${Date.now()}`;
+          const sessionId = `session-${cid}-${Date.now()}-${++engineSessionSeq}`;
           const statUrl = `${MOCK_ENGINE_URL}/stat/${sessionId}`;
           const commandUrl = `${MOCK_ENGINE_URL}/cmd/${sessionId}`;
 
@@ -169,6 +270,7 @@ function createMockEngineServer() {
             cid,
             pollCount: 0,
             started: Date.now(),
+            stopped: false,
           };
 
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -228,6 +330,7 @@ function createMockEngineServer() {
         if (method === 'stop') {
           const session = engineState.sessions[sessionId];
           if (session) {
+            session.stopped = true;
             engineState.stopCalls.push(session.cid);
           }
         }
@@ -671,6 +774,577 @@ async function testSecurityAndValidation() {
   assert(deadPage.status === 404, 'Removed /api/parse/page returns 404', `status=${deadPage.status}`);
 }
 
+async function testEnginePlay() {
+  console.log('\n── Test: Engine Play (Pre-flight, Fallback, Error Handling) ──');
+
+  engineState.stopCalls = [];
+  engineState.openPlayerCalls = [];
+
+  // 1. ID_SMOOTH resolves as content_id and sends method=stop BEFORE open_in_player
+  const smoothPlay = await fetchJSON(`${BACKEND_URL}/api/engine/play`, {
+    method: 'POST',
+    body: JSON.stringify({ cid: ID_SMOOTH, streamKind: 'content_id' }),
+  });
+  const smoothCall = engineState.openPlayerCalls.find(c => c.cid === ID_SMOOTH);
+  assert(
+    smoothPlay.status === 200 && smoothPlay.data.ok === true && smoothPlay.data.resolvedAs === 'content_id',
+    'POST /api/engine/play resolves ID_SMOOTH as content_id',
+    `ok=${smoothPlay.data.ok}, resolvedAs=${smoothPlay.data.resolvedAs}, player=${smoothPlay.data.player}`
+  );
+  assert(
+    Boolean(smoothCall && smoothCall.stoppedBeforeOpen === true && smoothCall.openParam === 'content_id'),
+    'Engine play sends method=stop BEFORE open_in_player',
+    `stoppedBeforeOpen=${smoothCall?.stoppedBeforeOpen}, openParam=${smoothCall?.openParam}, playerId=${smoothCall?.playerId}`
+  );
+
+  // 1b. preferredPlayer selects matching player
+  const vlcPlay = await fetchJSON(`${BACKEND_URL}/api/engine/play`, {
+    method: 'POST',
+    body: JSON.stringify({ cid: ID_SMOOTH, streamKind: 'content_id', preferredPlayer: 'VLC' }),
+  });
+  const vlcCall = engineState.openPlayerCalls[engineState.openPlayerCalls.length - 1];
+  assert(
+    vlcPlay.status === 200 && vlcPlay.data.ok === true && vlcPlay.data.player === 'VLC' && vlcCall?.playerId === 'p2',
+    'Engine play respects preferredPlayer=VLC',
+    `player=${vlcPlay.data.player}, playerId=${vlcCall?.playerId}`
+  );
+
+  // 2. ID_INFOHASH_ONLY sent with streamKind=content_id auto-falls back to infohash
+  const ihPlay = await fetchJSON(`${BACKEND_URL}/api/engine/play`, {
+    method: 'POST',
+    body: JSON.stringify({ cid: ID_INFOHASH_ONLY, streamKind: 'content_id' }),
+  });
+  const ihCall = engineState.openPlayerCalls.find(c => c.cid === ID_INFOHASH_ONLY);
+  assert(
+    ihPlay.status === 200 && ihPlay.data.ok === true && ihPlay.data.resolvedAs === 'infohash',
+    'ID_INFOHASH_ONLY auto-falls back from content_id to infohash',
+    `ok=${ihPlay.data.ok}, resolvedAs=${ihPlay.data.resolvedAs}`
+  );
+  assert(
+    Boolean(ihCall && ihCall.openParam === 'infohash' && ihCall.stoppedBeforeOpen === true),
+    'ID_INFOHASH_ONLY opens player with infohash after stopping preflight',
+    `openParam=${ihCall?.openParam}, stoppedBeforeOpen=${ihCall?.stoppedBeforeOpen}`
+  );
+
+  // 3. ID_UNRESOLVABLE returns { ok: false, dead: true } and NEVER calls open_in_player
+  const deadPlay = await fetchJSON(`${BACKEND_URL}/api/engine/play`, {
+    method: 'POST',
+    body: JSON.stringify({ cid: ID_UNRESOLVABLE, streamKind: 'content_id' }),
+  });
+  const unresolvableOpenCalled = engineState.openPlayerCalls.some(c => c.cid === ID_UNRESOLVABLE);
+  assert(
+    deadPlay.status === 200 && deadPlay.data.ok === false && deadPlay.data.dead === true,
+    'ID_UNRESOLVABLE returns { ok: false, dead: true }',
+    `ok=${deadPlay.data.ok}, dead=${deadPlay.data.dead}, error=${deadPlay.data.error}`
+  );
+  assert(
+    !unresolvableOpenCalled,
+    'ID_UNRESOLVABLE does NOT invoke open_in_player',
+    `openPlayerCalled=${unresolvableOpenCalled}`
+  );
+
+  // 4. ID_PLAYER_500 returns { ok: false } (never falsely reports ok: true)
+  const p500Play = await fetchJSON(`${BACKEND_URL}/api/engine/play`, {
+    method: 'POST',
+    body: JSON.stringify({ cid: ID_PLAYER_500, streamKind: 'content_id' }),
+  });
+  const p500Call = engineState.openPlayerCalls.find(c => c.cid === ID_PLAYER_500);
+  assert(
+    p500Play.status === 200 && p500Play.data.ok === false,
+    'ID_PLAYER_500 returns { ok: false } on HTTP 500 from open_in_player',
+    `ok=${p500Play.data.ok}, error=${p500Play.data.error}`
+  );
+  assert(
+    Boolean(p500Call && p500Call.stoppedBeforeOpen === true),
+    'ID_PLAYER_500 stopped preflight before open_in_player 500',
+    `stoppedBeforeOpen=${p500Call?.stoppedBeforeOpen}`
+  );
+
+  // 5. Invalid CID returns HTTP 400
+  const invalidPlay = await fetchJSON(`${BACKEND_URL}/api/engine/play`, {
+    method: 'POST',
+    body: JSON.stringify({ cid: 'not-a-valid-40-hex-cid' }),
+  });
+  assert(
+    invalidPlay.status === 400 && invalidPlay.data.ok === false,
+    'POST /api/engine/play rejects invalid CID with HTTP 400',
+    `status=${invalidPlay.status}, ok=${invalidPlay.data.ok}`
+  );
+}
+
+async function testSyncSingleAndCurate() {
+  console.log('\n── Test: Sync Single Source & Store Curate ──');
+
+  // Ensure src-m3u exists in store (testPersistence cleared sources earlier)
+  const store = (await fetchJSON(`${BACKEND_URL}/api/store`)).data;
+  if (!store.sources.some(s => s.id === 'src-m3u')) {
+    store.sources.push({
+      id: 'src-m3u',
+      name: 'Test M3U',
+      type: 'm3u',
+      url: `${MOCK_SOURCE_URL}/playlist.m3u`,
+      enabled: true,
+      lastSyncStatus: null,
+      lastSyncAt: null,
+      extractedCount: 0,
+    });
+    await fetchJSON(`${BACKEND_URL}/api/store`, { method: 'POST', body: JSON.stringify(store) });
+  }
+
+  // 1. Non-existent source returns HTTP 404
+  const missingRes = await fetchJSON(`${BACKEND_URL}/api/sources/sync/nonexistent`, { method: 'POST' });
+  assert(missingRes.status === 404, 'POST /api/sources/sync/nonexistent returns HTTP 404', `status=${missingRes.status}`);
+
+  // 2. Single source sync succeeds and returns result, channels, schedule, sources
+  const singleRes = await fetchJSON(`${BACKEND_URL}/api/sources/sync/src-m3u`, { method: 'POST' });
+  assert(
+    singleRes.status === 200 && singleRes.data.result?.status === 'ok',
+    'POST /api/sources/sync/src-m3u returns result.status === ok',
+    `status=${singleRes.status}, extracted=${singleRes.data.result?.extractedCount}`
+  );
+  assert(
+    Boolean(
+      singleRes.data.channels &&
+      typeof singleRes.data.channels === 'object' &&
+      Array.isArray(singleRes.data.schedule) &&
+      Array.isArray(singleRes.data.sources)
+    ),
+    'Single source sync returns channels, schedule, and sources',
+    `channels=${Object.keys(singleRes.data.channels || {}).length}, sources=${singleRes.data.sources?.length}`
+  );
+
+  // 3. Curate: purge 18+ junk, re-categorize UFC to combat, preserve manualCategory
+  const curateStore = (await fetchJSON(`${BACKEND_URL}/api/store`)).data;
+  curateStore.channels['adult-18-test'] = {
+    canonicalName: 'Adult 18+ Test',
+    category: 'international',
+    favorite: false,
+    manualCategory: null,
+    ids: [{
+      cid: '1111111111111111111111111111111111111111',
+      streamUrl: null,
+      protocol: 'acestream',
+      originalName: 'Adult 18+ Test',
+      qualityTags: [],
+      tags: [],
+      sources: ['src-m3u'],
+      isPrimary: true,
+      isPinned: false,
+      lastProbe: null,
+    }],
+  };
+  curateStore.channels['ufc-main-event'] = {
+    canonicalName: 'UFC Main Event',
+    category: 'international',
+    favorite: false,
+    manualCategory: null,
+    ids: [{
+      cid: '2222222222222222222222222222222222222222',
+      streamUrl: null,
+      protocol: 'acestream',
+      originalName: 'UFC Main Event',
+      qualityTags: [],
+      tags: [],
+      sources: ['src-m3u'],
+      isPrimary: true,
+      isPinned: false,
+      lastProbe: null,
+    }],
+  };
+  curateStore.channels['hbo-manual'] = {
+    canonicalName: 'HBO Manual',
+    category: 'movies',
+    favorite: false,
+    manualCategory: 'thai',
+    ids: [{
+      cid: '3333333333333333333333333333333333333333',
+      streamUrl: null,
+      protocol: 'acestream',
+      originalName: 'HBO Manual',
+      qualityTags: [],
+      tags: [],
+      sources: ['src-m3u'],
+      isPrimary: true,
+      isPinned: false,
+      lastProbe: null,
+    }],
+  };
+  await fetchJSON(`${BACKEND_URL}/api/store`, { method: 'POST', body: JSON.stringify(curateStore) });
+
+  const curateRes = await fetchJSON(`${BACKEND_URL}/api/store/curate`, {
+    method: 'POST',
+    body: JSON.stringify({ purgeJunk: true }),
+  });
+  assert(
+    curateRes.status === 200 && !Object.prototype.hasOwnProperty.call(curateRes.data.channels || {}, 'adult-18-test'),
+    'POST /api/store/curate purges Adult 18+ junk channel',
+    `purged=${curateRes.data.stats?.purged}`
+  );
+  assert(
+    curateRes.data.channels?.['ufc-main-event']?.category === 'combat',
+    'POST /api/store/curate re-categorizes UFC Main Event to combat',
+    `category=${curateRes.data.channels?.['ufc-main-event']?.category}`
+  );
+  assert(
+    curateRes.data.channels?.['hbo-manual']?.category === 'thai' &&
+    curateRes.data.channels?.['hbo-manual']?.manualCategory === 'thai',
+    'POST /api/store/curate preserves manualCategory=thai on HBO Manual',
+    `category=${curateRes.data.channels?.['hbo-manual']?.category}, manualCategory=${curateRes.data.channels?.['hbo-manual']?.manualCategory}`
+  );
+  assert(
+    typeof curateRes.data.stats?.purged === 'number' && curateRes.data.stats.purged >= 1,
+    'POST /api/store/curate reports stats.purged >= 1',
+    `stats=${JSON.stringify(curateRes.data.stats)}`
+  );
+}
+
+async function testConcurrencyAndMultiKeyword() {
+  console.log('\n── Test: Lost-Update Concurrency & Multi-Keyword Partial Return ──');
+
+  // 1. Lost-update concurrency race: sync-all vs concurrent POST /api/store
+  const store = (await fetchJSON(`${BACKEND_URL}/api/store`)).data;
+  store.sources = [
+    {
+      id: 'src-slow',
+      name: 'Slow M3U',
+      type: 'm3u',
+      url: `${MOCK_SOURCE_URL}/slow.m3u`,
+      enabled: true,
+      lastSyncStatus: null,
+      lastSyncAt: null,
+      extractedCount: 0,
+    },
+  ];
+  await fetchJSON(`${BACKEND_URL}/api/store`, { method: 'POST', body: JSON.stringify(store) });
+
+  // Kick off slow sync-all without awaiting immediately
+  const syncPromise = fetchJSON(`${BACKEND_URL}/api/sources/sync-all`, { method: 'POST' });
+
+  // Wait 300ms (while slow.m3u is still pending at 1200ms), then save a manual schedule event
+  await new Promise(r => setTimeout(r, 300));
+  const midStore = (await fetchJSON(`${BACKEND_URL}/api/store`)).data;
+  midStore.schedule.push({
+    id: 'ev-concurrent',
+    title: 'Concurrent Match',
+    competition: 'UCL',
+    startTime: new Date().toISOString(),
+    endTime: null,
+    linkedChannels: [],
+    source: 'manual',
+  });
+  const writePromise = fetchJSON(`${BACKEND_URL}/api/store`, {
+    method: 'POST',
+    body: JSON.stringify(midStore),
+  });
+
+  const [syncRes, writeRes] = await Promise.all([syncPromise, writePromise]);
+  assert(
+    syncRes.status === 200 && writeRes.status === 200 && writeRes.data.ok === true,
+    'Concurrent sync-all and POST /api/store both completed with HTTP 200',
+    `syncStatus=${syncRes.status}, writeStatus=${writeRes.status}`
+  );
+
+  const afterStore = (await fetchJSON(`${BACKEND_URL}/api/store`)).data;
+  const concurrentEventSurvived = Array.isArray(afterStore.schedule) &&
+    afterStore.schedule.some(ev => ev.id === 'ev-concurrent');
+  const slowChannelMerged = Object.values(afterStore.channels || {}).some(ch =>
+    Array.isArray(ch.ids) && ch.ids.some(id => id.cid === ID_SLOW)
+  );
+  assert(
+    concurrentEventSurvived,
+    'Lost-update race: ev-concurrent survived slow sync-all',
+    `scheduleIds=${(afterStore.schedule || []).map(e => e.id).join(',')}`
+  );
+  assert(
+    slowChannelMerged,
+    'Lost-update race: Slow Channel was merged into store',
+    `found=${slowChannelMerged}`
+  );
+
+  // 2. Multi-keyword partial return when one keyword hangs past per-attempt 8s timeout
+  afterStore.sources.push({
+    id: 'src-multikw',
+    name: 'Multi-Keyword API',
+    type: 'acestream-api',
+    url: `${MOCK_SOURCE_URL}/multi-kw`,
+    keywords: ['fast1', 'fast2', 'hang'],
+    enabled: true,
+    lastSyncStatus: null,
+    lastSyncAt: null,
+    extractedCount: 0,
+  });
+  await fetchJSON(`${BACKEND_URL}/api/store`, { method: 'POST', body: JSON.stringify(afterStore) });
+
+  const multiRes = await fetchJSON(`${BACKEND_URL}/api/sources/sync/src-multikw`, { method: 'POST' });
+  assert(
+    multiRes.status === 200 && multiRes.data.result?.status === 'ok',
+    'Multi-keyword sync returns status === ok despite hanging keyword',
+    `status=${multiRes.data.result?.status}, error=${multiRes.data.result?.error}`
+  );
+  assert(
+    multiRes.data.result?.extractedCount === 2,
+    'Multi-keyword sync preserved partial results (extractedCount === 2)',
+    `extractedCount=${multiRes.data.result?.extractedCount}`
+  );
+  const allCids = new Set(
+    Object.values(multiRes.data.channels || {}).flatMap(ch => (ch.ids || []).map(i => i.cid))
+  );
+  assert(
+    allCids.has(ID_KW_FAST1) && allCids.has(ID_KW_FAST2),
+    'Multi-keyword sync merged both fast1 and fast2 CIDs into channels',
+    `fast1=${allCids.has(ID_KW_FAST1)}, fast2=${allCids.has(ID_KW_FAST2)}`
+  );
+}
+
+async function testContentTypeCsrfAndStaticServing() {
+  console.log('\n── Test: Content-Type CSRF Guard & Static SPA Serving ──');
+
+  // 1. POST /api/store with trusted Origin + text/plain Content-Type -> HTTP 415
+  const ctRes = await nodeFetch(`${BACKEND_URL}/api/store`, {
+    method: 'POST',
+    headers: {
+      Origin: 'http://localhost:5173',
+      'Content-Type': 'text/plain',
+    },
+    body: '{}',
+  });
+  assert(
+    ctRes.status === 415,
+    'POST /api/store with Origin + Content-Type: text/plain returns HTTP 415',
+    `status=${ctRes.status}`
+  );
+
+  // 2. GET / returns HTTP 200 HTML containing AceDeck (from dist/index.html)
+  const rootRes = await nodeFetch(`${BACKEND_URL}/`);
+  const rootBody = await rootRes.text();
+  const rootCt = rootRes.headers.get('content-type') || '';
+  assert(
+    rootRes.status === 200 && rootCt.includes('text/html') && rootBody.includes('AceDeck'),
+    'GET / serves built dist/index.html containing AceDeck',
+    `status=${rootRes.status}, ct=${rootCt}`
+  );
+
+  // 3. GET /api/does-not-exist returns HTTP 404 (not index.html)
+  const api404Res = await nodeFetch(`${BACKEND_URL}/api/does-not-exist`);
+  const api404Body = await api404Res.text();
+  assert(
+    api404Res.status === 404 && !api404Body.includes('<div id="root">'),
+    'GET /api/does-not-exist returns HTTP 404 (not SPA index.html)',
+    `status=${api404Res.status}`
+  );
+}
+
+function spawnBackendProcess(port, dataDir) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn('node', ['server/index.mjs'], {
+      cwd: PROJECT_ROOT,
+      env: {
+        ...process.env,
+        ACEDECK_PORT: String(port),
+        ACEDECK_DATA_DIR: dataDir,
+        ACEDECK_DISCOVER_API_URL: `${MOCK_SOURCE_URL}/acestream-api-mock`,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let started = false;
+    const timeout = setTimeout(() => {
+      if (!started) reject(new Error(`Backend on port ${port} failed to start in 10s`));
+    }, 10000);
+
+    proc.stdout.on('data', (data) => {
+      if (data.toString().includes('AceDeck Server running') && !started) {
+        started = true;
+        clearTimeout(timeout);
+        resolve(proc);
+      }
+    });
+
+    proc.stderr.on('data', (data) => {
+      const text = data.toString().trim();
+      if (text) console.error(`  [migrate-backend stderr] ${text}`);
+    });
+
+    proc.on('error', (err) => {
+      if (!started) {
+        clearTimeout(timeout);
+        reject(err);
+      }
+    });
+  });
+}
+
+async function stopProcess(proc) {
+  if (!proc) return;
+  const exitPromise = new Promise((resolve) => {
+    if (proc.exitCode !== null || proc.killed) return resolve();
+    proc.once('exit', resolve);
+    const t = setTimeout(resolve, 2000);
+    if (t.unref) t.unref();
+  });
+  try { proc.kill('SIGTERM'); } catch {}
+  try { process.kill(proc.pid); } catch {}
+  await exitPromise;
+}
+
+async function testDiskMigrationAndCorruptRecovery() {
+  console.log('\n── Test: Disk v1->v2 Migration & Corrupt JSON Recovery ──');
+
+  const migrateTempDir = join(PROJECT_ROOT, 'data', '.e2e-migrate-temp');
+  const migrateStorePath = join(migrateTempDir, 'store.json');
+  let migrateProcess = null;
+
+  try {
+    if (existsSync(migrateTempDir)) rmSync(migrateTempDir, { recursive: true, force: true });
+    mkdirSync(migrateTempDir, { recursive: true });
+
+    // 1. Write legacy v1 store.json (no storeVersion, empty-key Cyrillic bucket, stale UFC, legacy preset + custom source)
+    const CYRILLIC_CID = 'aaaa1111bbbb2222cccc3333dddd4444eeee5555';
+    const UFC_LEGACY_CID = 'bbbb2222cccc3333dddd4444eeee5555ffff6666';
+    const legacyV1Store = {
+      settings: {
+        engineHost: '127.0.0.1',
+        enginePort: MOCK_ENGINE_PORT,
+        probeDurationSec: 10,
+        autoPromote: true,
+      },
+      sources: [
+        {
+          id: 'preset-acestream-api-sport',
+          name: 'Legacy Ace Stream Sport',
+          type: 'acestream-api',
+          url: 'https://api.acestream.me/search?api_version=1.0&api_key=test_api_key&query=sport',
+          enabled: true,
+          lastSyncStatus: null,
+          lastSyncAt: null,
+          extractedCount: 0,
+        },
+        {
+          id: 'my-custom',
+          name: 'My Custom M3U',
+          type: 'm3u',
+          url: `${MOCK_SOURCE_URL}/playlist.m3u`,
+          enabled: true,
+          lastSyncStatus: null,
+          lastSyncAt: null,
+          extractedCount: 0,
+        },
+      ],
+      channels: {
+        '': {
+          canonicalName: '',
+          category: 'international',
+          favorite: false,
+          manualCategory: null,
+          ids: [
+            {
+              cid: CYRILLIC_CID,
+              streamUrl: null,
+              protocol: 'acestream',
+              originalName: 'Матч! Футбол 1 HD',
+              qualityTags: [],
+              tags: ['Sports'],
+              sources: ['my-custom'],
+              isPrimary: true,
+              isPinned: false,
+              lastProbe: null,
+            },
+          ],
+        },
+        'ufc-legacy': {
+          canonicalName: 'UFC Fight Pass',
+          category: 'international',
+          favorite: false,
+          manualCategory: null,
+          ids: [
+            {
+              cid: UFC_LEGACY_CID,
+              streamUrl: null,
+              protocol: 'acestream',
+              originalName: 'UFC Fight Pass HD',
+              qualityTags: ['HD'],
+              tags: [],
+              sources: ['my-custom'],
+              isPrimary: true,
+              isPinned: false,
+              lastProbe: null,
+            },
+          ],
+        },
+      },
+      schedule: [],
+    };
+
+    writeFileSync(migrateStorePath, JSON.stringify(legacyV1Store, null, 2), 'utf-8');
+
+    migrateProcess = await spawnBackendProcess(MIGRATE_BACKEND_PORT, migrateTempDir);
+    await new Promise(r => setTimeout(r, 250));
+
+    const { status: migStatus, data: migrated } = await fetchJSON(`${MIGRATE_BACKEND_URL}/api/store`);
+    assert(migStatus === 200 && migrated.storeVersion === 2, 'Disk migration upgraded storeVersion to 2', `status=${migStatus}, v=${migrated.storeVersion}`);
+    assert(
+      !Object.prototype.hasOwnProperty.call(migrated.channels || {}, ''),
+      'Disk migration removed legacy empty "" channel key',
+      `keys=${Object.keys(migrated.channels || {}).join(', ')}`
+    );
+    const cyrillicEntry = Object.entries(migrated.channels || {}).find(
+      ([k, ch]) => k.length > 0 && Array.isArray(ch.ids) && ch.ids.some(id => id.cid === CYRILLIC_CID)
+    );
+    assert(
+      Boolean(cyrillicEntry),
+      'Disk migration split Cyrillic entry into non-empty Unicode key',
+      `newKey=${cyrillicEntry?.[0]}`
+    );
+    assert(
+      migrated.channels?.['ufc-legacy']?.category === 'combat',
+      'Disk migration moved stale UFC channel from international to combat',
+      `category=${migrated.channels?.['ufc-legacy']?.category}`
+    );
+    const presetSources = (migrated.sources || []).filter(s => typeof s.id === 'string' && s.id.startsWith('preset-'));
+    const hasObsoletePreset = (migrated.sources || []).some(s => s.id === 'preset-acestream-api-sport');
+    const hasCustomSource = (migrated.sources || []).some(s => s.id === 'my-custom');
+    assert(
+      presetSources.length === 16 && !hasObsoletePreset && hasCustomSource,
+      'Disk migration upgraded to 16 presets, removed legacy preset, and preserved my-custom',
+      `presets=${presetSources.length}, obsolete=${hasObsoletePreset}, myCustom=${hasCustomSource}`
+    );
+
+    const filesAfterMig = readdirSync(migrateTempDir);
+    const preMigBackup = filesAfterMig.find(f => f.startsWith('store.json.pre-migration.'));
+    assert(
+      Boolean(preMigBackup),
+      'Disk migration created store.json.pre-migration.* backup on disk',
+      `backup=${preMigBackup || 'none'}`
+    );
+
+    // 2. Corrupt JSON recovery
+    writeFileSync(migrateStorePath, '{corrupt-json', 'utf-8');
+    const { status: recStatus, data: recovered } = await fetchJSON(`${MIGRATE_BACKEND_URL}/api/store`);
+    assert(
+      recStatus === 200 &&
+      recovered.storeVersion === 2 &&
+      Object.keys(recovered.channels || {}).length === 0 &&
+      Array.isArray(recovered.sources) && recovered.sources.length === 0 &&
+      Array.isArray(recovered.schedule) && recovered.schedule.length === 0,
+      'Corrupt store.json returns HTTP 200 with clean default store',
+      `status=${recStatus}, v=${recovered.storeVersion}, channels=${Object.keys(recovered.channels || {}).length}`
+    );
+
+    const filesAfterCorrupt = readdirSync(migrateTempDir);
+    const corruptBackup = filesAfterCorrupt.find(f => f.startsWith('store.json.corrupt.'));
+    assert(
+      Boolean(corruptBackup),
+      'Corrupt store.json created store.json.corrupt.* backup on disk',
+      `backup=${corruptBackup || 'none'}`
+    );
+  } finally {
+    await stopProcess(migrateProcess);
+    if (existsSync(migrateTempDir)) {
+      try { rmSync(migrateTempDir, { recursive: true, force: true }); } catch {}
+    }
+  }
+}
+
 // ══════════════════════════════════════════════════════════════
 //  MAIN
 // ══════════════════════════════════════════════════════════════
@@ -706,6 +1380,11 @@ async function main() {
     await testHLSProbe();
     await testPresetsEndpoint();
     await testDiscoverEndpoint();
+    await testEnginePlay();
+    await testSyncSingleAndCurate();
+    await testConcurrencyAndMultiKeyword();
+    await testContentTypeCsrfAndStaticServing();
+    await testDiskMigrationAndCorruptRecovery();
 
     // ── Report ──
     console.log('\n╔══════════════════════════════════════════════════╗');
