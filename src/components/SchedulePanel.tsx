@@ -53,9 +53,15 @@ const LEAGUE_FILTERS: { key: 'ALL' | ScheduleLeague; label: string }[] = [
   { key: 'EPL', label: 'EPL' },
   { key: 'UCL', label: 'UCL' },
   { key: 'LaLiga', label: 'LaLiga' },
+  { key: 'Bundesliga', label: 'Bundesliga' },
+  { key: 'SerieA', label: 'SerieA' },
+  { key: 'UEL', label: 'UEL' },
+  { key: 'UFC', label: 'UFC' },
   { key: 'F1', label: 'F1' },
-  { key: 'NFL', label: 'NFL' },
   { key: 'NBA', label: 'NBA' },
+  { key: 'NFL', label: 'NFL' },
+  { key: 'Tennis', label: 'Tennis' },
+  { key: 'Golf', label: 'Golf' },
 ];
 
 /** Format HH:mm explicitly in ICT (Asia/Bangkok, GMT+7) */

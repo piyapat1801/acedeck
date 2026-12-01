@@ -1,0 +1,507 @@
+/* ── DiscoverDialog — Live Stream Discovery Across Public Network & Library (shadcn/ui) ── */
+
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  Loader2,
+  Play,
+  Plus,
+  Radio,
+  RotateCcw,
+  Search,
+} from 'lucide-react';
+import type { CategoryKey, DiscoverItem, DiscoverResponse } from '@/types';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Badge } from '@/components/ui/badge';
+import { Skeleton } from '@/components/ui/skeleton';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { cn } from '@/lib/utils';
+
+export interface DiscoverDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  initialQuery?: string;
+  engineOnline: boolean;
+  onAddItem: (item: DiscoverItem) => void;
+  onPlayItem: (item: DiscoverItem) => void;
+}
+
+const QUICK_PICKS = [
+  'UFC',
+  'ONE',
+  'มวยไทย',
+  'Premier League',
+  'F1',
+  'NBA',
+  'HBO',
+  'Discovery',
+  'CNN',
+] as const;
+
+const CATEGORY_LABELS: Record<CategoryKey, string> = {
+  all: 'ทั้งหมด',
+  favorites: 'รายการโปรด',
+  football: 'ฟุตบอล',
+  bein: 'beIN SPORTS',
+  combat: 'มวย / Combat',
+  f1: 'F1',
+  sports: 'กีฬาอื่นๆ',
+  thai: 'ช่องไทย',
+  movies: 'หนัง & บันเทิง',
+  docs_news: 'สารคดี & ข่าว',
+  international: 'ต่างประเทศ',
+};
+
+type SearchState = 'idle' | 'loading' | 'results' | 'empty' | 'error';
+
+function getItemKey(item: DiscoverItem): string {
+  if (item.protocol === 'hls') {
+    return `hls:${item.streamUrl || item.name}`;
+  }
+  return `ace:${(item.cid || item.name).toLowerCase()}`;
+}
+
+function formatAvailability(value: number): string {
+  const pct = value <= 1 ? Math.round(value * 100) : Math.round(value);
+  return `${Math.max(0, Math.min(100, pct))}%`;
+}
+
+function normalizeDiscoverItem(raw: Partial<DiscoverItem>): DiscoverItem {
+  const name = (raw.name || raw.canonicalName || raw.cid || raw.streamUrl || 'ไม่ระบุชื่อช่อง').trim();
+  const canonicalName = (raw.canonicalName || name).trim();
+  const protocol: 'acestream' | 'hls' = raw.protocol === 'hls' ? 'hls' : 'acestream';
+
+  return {
+    cid: typeof raw.cid === 'string' ? raw.cid : '',
+    streamUrl: raw.streamUrl ?? null,
+    protocol,
+    streamKind: raw.streamKind,
+    name,
+    canonicalName,
+    category: (raw.category || 'international') as CategoryKey,
+    tier: raw.tier || 'B',
+    curationScore: typeof raw.curationScore === 'number' ? raw.curationScore : 0,
+    availability: typeof raw.availability === 'number' ? raw.availability : null,
+    logoUrl: raw.logoUrl,
+    inLibrary: Boolean(raw.inLibrary),
+    channelKey: raw.channelKey || undefined,
+  };
+}
+
+export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
+  open,
+  onOpenChange,
+  initialQuery,
+  engineOnline,
+  onAddItem,
+  onPlayItem,
+}) => {
+  const [query, setQuery] = useState('');
+  const [activeQuery, setActiveQuery] = useState('');
+  const [searchState, setSearchState] = useState<SearchState>('idle');
+  const [results, setResults] = useState<DiscoverItem[]>([]);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const [requestError, setRequestError] = useState<string | null>(null);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [addedIds, setAddedIds] = useState<Set<string>>(() => new Set());
+  const abortRef = useRef<AbortController | null>(null);
+
+  const cancelInFlight = useCallback(() => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+  }, []);
+
+  const runSearch = useCallback(
+    async (rawTerm: string) => {
+      const trimmed = rawTerm.trim();
+      if (trimmed.length < 2) {
+        setValidationError('กรุณาพิมพ์คำค้นหาอย่างน้อย 2 ตัวอักษร');
+        return;
+      }
+
+      setValidationError(null);
+      cancelInFlight();
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      setActiveQuery(trimmed);
+      setSearchState('loading');
+      setLiveError(null);
+      setRequestError(null);
+
+      try {
+        const res = await fetch('/api/discover', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: trimmed }),
+          signal: controller.signal,
+        });
+
+        if (controller.signal.aborted) return;
+
+        if (!res.ok) {
+          const errPayload = await res.json().catch(() => null);
+          const msg =
+            (errPayload && typeof errPayload.error === 'string' && errPayload.error) ||
+            `HTTP ${res.status}`;
+          setResults([]);
+          setRequestError(`ไม่สามารถค้นหาช่องสดได้ชั่วคราว (${msg})`);
+          setSearchState('error');
+          return;
+        }
+
+        const data = (await res.json()) as Partial<DiscoverResponse>;
+        if (controller.signal.aborted) return;
+
+        const normalized = Array.isArray(data.results)
+          ? data.results.map(normalizeDiscoverItem)
+          : [];
+
+        setResults(normalized);
+        setLiveError(data.liveError ? String(data.liveError) : null);
+        setRequestError(null);
+        setSearchState(normalized.length > 0 ? 'results' : 'empty');
+      } catch (err) {
+        if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          return;
+        }
+        setResults([]);
+        setRequestError('ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ค้นหาได้ กรุณาลองใหม่อีกครั้ง');
+        setSearchState('error');
+      } finally {
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
+      }
+    },
+    [cancelInFlight]
+  );
+
+  // Sync dialog open/close lifecycle cleanly (prevents stuck loading & stale inLibrary state)
+  useEffect(() => {
+    if (!open) {
+      cancelInFlight();
+      setSearchState(prev => (prev === 'loading' ? 'idle' : prev));
+      return;
+    }
+
+    setAddedIds(new Set());
+    setValidationError(null);
+    setLiveError(null);
+    setRequestError(null);
+
+    const trimmedInitial = initialQuery?.trim() ?? '';
+    if (trimmedInitial.length >= 2) {
+      setQuery(trimmedInitial);
+      void runSearch(trimmedInitial);
+    } else {
+      setQuery('');
+      setActiveQuery('');
+      setResults([]);
+      setSearchState('idle');
+    }
+
+    return () => {
+      cancelInFlight();
+    };
+  }, [open, initialQuery, runSearch, cancelInFlight]);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void runSearch(query);
+  };
+
+  const handleQuickPick = (keyword: string) => {
+    setQuery(keyword);
+    void runSearch(keyword);
+  };
+
+  const handleAdd = (item: DiscoverItem) => {
+    const key = getItemKey(item);
+    onAddItem(item);
+    setAddedIds(prev => {
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>ค้นหาช่องสด</DialogTitle>
+          <DialogDescription>
+            ค้นหาช่องกีฬา มวย หนัง สารคดี และข่าวจากเครือข่ายสาธารณะและคลังช่องของคุณ
+          </DialogDescription>
+        </DialogHeader>
+
+        {/* Search Controls & Quick-Pick Chips */}
+        <div className="space-y-3 border-b border-border px-5 py-4">
+          <form onSubmit={handleSubmit} className="flex items-center gap-2">
+            <div className="relative min-w-0 flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                value={query}
+                onChange={e => {
+                  setQuery(e.target.value);
+                  if (validationError) setValidationError(null);
+                }}
+                placeholder="พิมพ์ชื่อช่อง ลีก หรือรายการ เช่น UFC, Premier League, HBO..."
+                aria-label="คำค้นหาช่องสด"
+                className="pl-9"
+                maxLength={80}
+              />
+            </div>
+
+            <Button type="submit" disabled={searchState === 'loading'}>
+              {searchState === 'loading' ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Search className="h-4 w-4" />
+              )}
+              <span>ค้นหา</span>
+            </Button>
+          </form>
+
+          {validationError && (
+            <p className="text-xs leading-normal text-amber-400">{validationError}</p>
+          )}
+
+          {/* Quick-Pick Keyword Chips */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {QUICK_PICKS.map(chip => {
+              const isSelected = activeQuery.toLowerCase() === chip.toLowerCase();
+              return (
+                <button
+                  key={chip}
+                  type="button"
+                  onClick={() => handleQuickPick(chip)}
+                  className={cn(
+                    'rounded-md border px-2.5 py-1 text-xs font-medium leading-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    isSelected
+                      ? 'border-zinc-500 bg-accent text-foreground'
+                      : 'border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground'
+                  )}
+                >
+                  {chip}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Results Viewport */}
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-4">
+          {liveError && (
+            <div className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-200">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              <span>
+                เครือข่ายค้นหาสาธารณะตอบสนองไม่สำเร็จ ({liveError}) — กำลังแสดงผลที่ตรงกันจากคลังช่องของคุณ
+              </span>
+            </div>
+          )}
+
+          {searchState === 'idle' && (
+            <div className="flex flex-col items-center justify-center rounded-md border border-border bg-background px-6 py-12 text-center">
+              <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-md border border-border bg-card text-muted-foreground">
+                <Radio className="h-5 w-5" />
+              </div>
+              <p className="text-sm font-medium leading-normal text-foreground">
+                ค้นหาช่องถ่ายทอดสดได้ทันที
+              </p>
+              <p className="mt-1 max-w-sm text-xs leading-relaxed text-muted-foreground">
+                พิมพ์ชื่อลีก ทีม กีฬา ช่องหนัง หรือเลือกคำค้นหายอดนิยมด้านบน เพื่อค้นหาทั้งจากเครือข่ายสาธารณะและคลังช่องในเครื่อง
+              </p>
+            </div>
+          )}
+
+          {searchState === 'loading' && (
+            <div className="divide-y divide-border rounded-md border border-border bg-background">
+              {Array.from({ length: 5 }).map((_, idx) => (
+                <div key={idx} className="flex items-center justify-between gap-3 px-3.5 py-3">
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <Skeleton className="h-4 w-2/5" />
+                    <div className="flex items-center gap-2">
+                      <Skeleton className="h-4 w-16" />
+                      <Skeleton className="h-4 w-10" />
+                      <Skeleton className="h-4 w-12" />
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Skeleton className="h-8 w-16" />
+                    <Skeleton className="h-8 w-24" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {searchState === 'error' && (
+            <div className="flex flex-col items-center justify-center rounded-md border border-red-500/30 bg-red-500/10 px-6 py-10 text-center">
+              <AlertTriangle className="mb-2.5 h-6 w-6 text-red-400" />
+              <p className="text-sm font-medium leading-normal text-foreground">
+                เกิดข้อผิดพลาดในการค้นหา
+              </p>
+              <p className="mt-1 max-w-sm text-xs leading-relaxed text-red-200">
+                {requestError || 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ค้นหาได้ กรุณาลองใหม่'}
+              </p>
+              {activeQuery && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void runSearch(activeQuery)}
+                  className="mt-4"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>ลองใหม่</span>
+                </Button>
+              )}
+            </div>
+          )}
+
+          {searchState === 'empty' && (
+            <div className="flex flex-col items-center justify-center rounded-md border border-border bg-background px-6 py-12 text-center">
+              <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-md border border-border bg-card text-muted-foreground">
+                <Search className="h-5 w-5" />
+              </div>
+              <p className="text-sm font-medium leading-normal text-foreground">
+                ไม่พบช่องที่ตรงกับคำค้นหา
+              </p>
+              <p className="mt-1 max-w-sm text-xs leading-relaxed text-muted-foreground">
+                ลองเปลี่ยนคำค้นหาให้สั้นลง ใช้ชื่อภาษาอังกฤษ หรือเลือกคำค้นหายอดนิยมด้านบน
+              </p>
+            </div>
+          )}
+
+          {searchState === 'results' && (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs leading-normal text-muted-foreground">
+                <span>
+                  พบ {results.length} ช่องสำหรับ “{activeQuery}”
+                </span>
+                {!engineOnline && (
+                  <span>Engine ออฟไลน์ — ช่อง ACE จะเปิดผ่านลิงก์ acestream://</span>
+                )}
+              </div>
+
+              <div className="divide-y divide-border rounded-md border border-border bg-background">
+                {results.map(item => {
+                  const key = getItemKey(item);
+                  const isAdded = item.inLibrary || addedIds.has(key);
+                  const categoryLabel = CATEGORY_LABELS[item.category] || item.category;
+                  const isHls = item.protocol === 'hls';
+
+                  return (
+                    <div
+                      key={key}
+                      className="flex flex-col gap-2.5 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div
+                          className="truncate py-0.5 text-sm font-medium leading-normal text-foreground"
+                          title={item.name}
+                        >
+                          {item.name}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs leading-normal">
+                          <span className="text-muted-foreground">{categoryLabel}</span>
+
+                          <Badge variant="outline" className="font-mono text-xs">
+                            {isHls ? 'HLS' : 'ACE'}
+                          </Badge>
+
+                          {item.tier === 'S' && (
+                            <Badge
+                              variant="outline"
+                              className="border-amber-500/30 bg-amber-500/10 font-mono text-xs text-amber-400"
+                            >
+                              S
+                            </Badge>
+                          )}
+
+                          {item.tier === 'A' && (
+                            <Badge
+                              variant="outline"
+                              className="border-emerald-500/25 bg-emerald-500/10 font-mono text-xs text-emerald-400"
+                            >
+                              A
+                            </Badge>
+                          )}
+
+                          {typeof item.availability === 'number' && (
+                            <span className="font-mono text-xs text-muted-foreground">
+                              {formatAvailability(item.availability)}
+                            </span>
+                          )}
+
+                          {isAdded && (
+                            <Badge variant="smooth" className="text-xs">
+                              อยู่ในคลัง
+                            </Badge>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <Button
+                          type="button"
+                          variant="contrast"
+                          size="sm"
+                          onClick={() => onPlayItem(item)}
+                          title={
+                            isHls
+                              ? 'เล่นสตรีม HLS'
+                              : engineOnline
+                                ? 'เล่นผ่าน Ace Stream Engine'
+                                : 'เปิดลิงก์ acestream://'
+                          }
+                        >
+                          <Play className="h-3.5 w-3.5 fill-current" />
+                          <span>เล่น</span>
+                        </Button>
+
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={isAdded}
+                          onClick={() => handleAdd(item)}
+                        >
+                          {isAdded ? (
+                            <>
+                              <Check className="h-3.5 w-3.5 text-emerald-400" />
+                              <span>อยู่ในคลัง</span>
+                            </>
+                          ) : (
+                            <>
+                              <Plus className="h-3.5 w-3.5" />
+                              <span>เพิ่มเข้าคลัง</span>
+                            </>
+                          )}
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+};

@@ -52,13 +52,19 @@ interface ChannelCardProps {
   onPromote: (channelKey: string, cidIndex: number) => void;
   onUpdateBanner?: (channelKey: string, bannerUrl: string | undefined) => void;
   onNotify?: (message: string, tone?: 'info' | 'error') => void;
+  onPlayHls?: (title: string, streamUrl: string) => void;
+  onPlayPrimary?: (channelKey: string) => Promise<void> | void;
 }
 
 const CATEGORY_LABEL: Record<string, string> = {
   football: 'ฟุตบอล',
   bein: 'beIN',
+  combat: 'มวย / Combat',
   f1: 'F1',
+  sports: 'กีฬาอื่นๆ',
   thai: 'ช่องไทย',
+  movies: 'หนัง & บันเทิง',
+  docs_news: 'สารคดี & ข่าว',
   international: 'ต่างประเทศ',
 };
 
@@ -86,6 +92,8 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
   onPromote,
   onUpdateBanner,
   onNotify,
+  onPlayHls,
+  onPlayPrimary,
 }) => {
   const [expanded, setExpanded] = useState(false);
   const [imgError, setImgError] = useState(false);
@@ -242,6 +250,8 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
           onPin={() => onPinPrimary(channelKey, primaryIdx)}
           onEditLogo={onUpdateBanner ? openLogoEditor : undefined}
           onNotify={onNotify}
+          onPlayHls={onPlayHls}
+          onPlayAceOverride={onPlayPrimary ? () => onPlayPrimary(channelKey) : undefined}
         />
       </div>
 
@@ -281,6 +291,7 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
                     }
                     onPromote={() => onPromote(channelKey, idx)}
                     onNotify={onNotify}
+                    onPlayHls={onPlayHls}
                   />
                 );
               })}
@@ -299,7 +310,9 @@ function useStreamActions(
   sid: StreamID,
   settings: Settings,
   engineOnline: boolean,
-  onNotify?: (message: string, tone?: 'info' | 'error') => void
+  onNotify?: (message: string, tone?: 'info' | 'error') => void,
+  onPlayHls?: (title: string, streamUrl: string) => void,
+  onPlayAceOverride?: () => Promise<void> | void
 ) {
   const [copied, setCopied] = useState(false);
   const [launching, setLaunching] = useState(false);
@@ -350,10 +363,25 @@ function useStreamActions(
 
   const playStream = async () => {
     if (isHLS) {
-      if (sid.streamUrl) window.open(sid.streamUrl, '_blank');
+      if (sid.streamUrl) {
+        if (onPlayHls) {
+          onPlayHls(channelName, sid.streamUrl);
+        } else {
+          window.open(sid.streamUrl, '_blank');
+        }
+      }
       return;
     }
     setPlayErr(null);
+    if (onPlayAceOverride) {
+      setLaunching(true);
+      try {
+        await onPlayAceOverride();
+      } finally {
+        setLaunching(false);
+      }
+      return;
+    }
     if (engineOnline) {
       setLaunching(true);
       try {
@@ -401,13 +429,29 @@ const PrimaryStreamBlock: React.FC<{
   onPin: () => void;
   onEditLogo?: () => void;
   onNotify?: (message: string, tone?: 'info' | 'error') => void;
-}> = ({ channelName, sid, settings, engineOnline, isTesting, onTest, onPin, onEditLogo, onNotify }) => {
+  onPlayHls?: (title: string, streamUrl: string) => void;
+  onPlayAceOverride?: () => Promise<void> | void;
+}> = ({
+  channelName,
+  sid,
+  settings,
+  engineOnline,
+  isTesting,
+  onTest,
+  onPin,
+  onEditLogo,
+  onNotify,
+  onPlayHls,
+  onPlayAceOverride,
+}) => {
   const { isHLS, copied, launching, playErr, copyId, downloadVlcPlaylist, playStream } = useStreamActions(
     channelName,
     sid,
     settings,
     engineOnline,
-    onNotify
+    onNotify,
+    onPlayHls,
+    onPlayAceOverride
   );
 
   const probe = sid.lastProbe;
@@ -530,13 +574,15 @@ const BackupStreamRow: React.FC<{
   onTest: () => void;
   onPromote: () => void;
   onNotify?: (message: string, tone?: 'info' | 'error') => void;
-}> = ({ channelName, sid, settings, engineOnline, isTesting, onTest, onPromote, onNotify }) => {
+  onPlayHls?: (title: string, streamUrl: string) => void;
+}> = ({ channelName, sid, settings, engineOnline, isTesting, onTest, onPromote, onNotify, onPlayHls }) => {
   const { isHLS, copied, launching, copyId, playStream } = useStreamActions(
     channelName,
     sid,
     settings,
     engineOnline,
-    onNotify
+    onNotify,
+    onPlayHls
   );
 
   const canTest = isHLS || engineOnline;
