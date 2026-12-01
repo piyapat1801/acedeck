@@ -10,6 +10,7 @@ import {
   Radio,
   RotateCcw,
   Search,
+  X,
 } from 'lucide-react';
 import type { CategoryKey, DiscoverItem, DiscoverResponse } from '@/types';
 import { Button } from '@/components/ui/button';
@@ -31,13 +32,13 @@ export interface DiscoverDialogProps {
   initialQuery?: string;
   engineOnline: boolean;
   onAddItem: (item: DiscoverItem) => void;
-  onPlayItem: (item: DiscoverItem) => void;
+  onPlayItem: (item: DiscoverItem) => Promise<void> | void;
 }
 
 const QUICK_PICKS = [
   'UFC',
   'ONE',
-  'มวยไทย',
+  'Boxing',
   'Premier League',
   'F1',
   'NBA',
@@ -52,7 +53,7 @@ const CATEGORY_LABELS: Record<CategoryKey, string> = {
   football: 'ฟุตบอล',
   bein: 'beIN SPORTS',
   combat: 'มวย / Combat',
-  f1: 'F1',
+  f1: 'F1 & มอเตอร์สปอร์ต',
   sports: 'กีฬาอื่นๆ',
   thai: 'ช่องไทย',
   movies: 'หนัง & บันเทิง',
@@ -86,6 +87,9 @@ function normalizeDiscoverItem(raw: Partial<DiscoverItem>): DiscoverItem {
     streamKind: raw.streamKind,
     name,
     canonicalName,
+    originalName: typeof raw.originalName === 'string' && raw.originalName.trim() ? raw.originalName.trim() : undefined,
+    qualityTags: Array.isArray(raw.qualityTags) ? raw.qualityTags.filter((t): t is string => typeof t === 'string') : undefined,
+    origin: raw.origin === 'live' || raw.origin === 'library' ? raw.origin : undefined,
     category: (raw.category || 'international') as CategoryKey,
     tier: raw.tier || 'B',
     curationScore: typeof raw.curationScore === 'number' ? raw.curationScore : 0,
@@ -112,6 +116,7 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
   const [requestError, setRequestError] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [addedIds, setAddedIds] = useState<Set<string>>(() => new Set());
+  const [playingKey, setPlayingKey] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   const cancelInFlight = useCallback(() => {
@@ -192,11 +197,13 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
   useEffect(() => {
     if (!open) {
       cancelInFlight();
+      setPlayingKey(null);
       setSearchState(prev => (prev === 'loading' ? 'idle' : prev));
       return;
     }
 
     setAddedIds(new Set());
+    setPlayingKey(null);
     setValidationError(null);
     setLiveError(null);
     setRequestError(null);
@@ -237,6 +244,16 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
     });
   };
 
+  const handlePlay = async (item: DiscoverItem) => {
+    const key = getItemKey(item);
+    setPlayingKey(key);
+    try {
+      await onPlayItem(item);
+    } finally {
+      setPlayingKey(prev => (prev === key ? null : prev));
+    }
+  };
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-2xl">
@@ -260,9 +277,23 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
                 }}
                 placeholder="พิมพ์ชื่อช่อง ลีก หรือรายการ เช่น UFC, Premier League, HBO..."
                 aria-label="คำค้นหาช่องสด"
-                className="pl-9"
+                className="pl-9 pr-9"
                 maxLength={80}
               />
+              {query.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuery('');
+                    if (validationError) setValidationError(null);
+                  }}
+                  aria-label="ล้างคำค้นหา"
+                  title="ล้างคำค้นหา"
+                  className="absolute right-1.5 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
 
             <Button type="submit" disabled={searchState === 'loading'}>
@@ -328,7 +359,11 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
           )}
 
           {searchState === 'loading' && (
-            <div className="divide-y divide-border rounded-md border border-border bg-background">
+            <div
+              role="status"
+              aria-busy="true"
+              className="divide-y divide-border rounded-md border border-border bg-background"
+            >
               {Array.from({ length: 5 }).map((_, idx) => (
                 <div key={idx} className="flex items-center justify-between gap-3 px-3.5 py-3">
                   <div className="min-w-0 flex-1 space-y-2">
@@ -401,6 +436,7 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
                 {results.map(item => {
                   const key = getItemKey(item);
                   const isAdded = item.inLibrary || addedIds.has(key);
+                  const isPlaying = playingKey === key;
                   const categoryLabel = CATEGORY_LABELS[item.category] || item.category;
                   const isHls = item.protocol === 'hls';
 
@@ -420,7 +456,7 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
                         <div className="flex flex-wrap items-center gap-1.5 text-xs leading-normal">
                           <span className="text-muted-foreground">{categoryLabel}</span>
 
-                          <Badge variant="outline" className="font-mono text-xs">
+                          <Badge variant="outline" className="font-mono text-[11px]">
                             {isHls ? 'HLS' : 'ACE'}
                           </Badge>
 
@@ -447,12 +483,6 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
                               {formatAvailability(item.availability)}
                             </span>
                           )}
-
-                          {isAdded && (
-                            <Badge variant="smooth" className="text-xs">
-                              อยู่ในคลัง
-                            </Badge>
-                          )}
                         </div>
                       </div>
 
@@ -461,7 +491,9 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
                           type="button"
                           variant="contrast"
                           size="sm"
-                          onClick={() => onPlayItem(item)}
+                          disabled={isPlaying}
+                          onClick={() => void handlePlay(item)}
+                          className="h-9 flex-1 sm:h-8 sm:flex-none"
                           title={
                             isHls
                               ? 'เล่นสตรีม HLS'
@@ -470,8 +502,12 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
                                 : 'เปิดลิงก์ acestream://'
                           }
                         >
-                          <Play className="h-3.5 w-3.5 fill-current" />
-                          <span>เล่น</span>
+                          {isPlaying ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Play className="h-3.5 w-3.5 fill-current" />
+                          )}
+                          <span>{isPlaying ? 'กำลังเปิด...' : 'เล่น'}</span>
                         </Button>
 
                         <Button
@@ -480,6 +516,7 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
                           size="sm"
                           disabled={isAdded}
                           onClick={() => handleAdd(item)}
+                          className="h-9 flex-1 sm:h-8 sm:flex-none"
                         >
                           {isAdded ? (
                             <>

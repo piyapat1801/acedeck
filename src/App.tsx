@@ -1,6 +1,6 @@
 /* ── AceDeck — Broadcast Control Room (shadcn/ui blocks: sidebar-07 + dashboard-01) ── */
 
-import React, { useReducer, useEffect, useCallback, useRef, useState, useMemo } from 'react';
+import React, { Suspense, useReducer, useEffect, useCallback, useRef, useState, useMemo } from 'react';
 import {
   Radio,
   Search,
@@ -10,11 +10,16 @@ import {
   Calendar,
   Settings as SettingsIcon,
   Database,
+  Compass,
   LayoutGrid,
   Star,
   Trophy,
   Tv,
+  Swords,
   Flag,
+  Dumbbell,
+  Film,
+  Newspaper,
   Globe,
   PanelLeftClose,
   PanelLeftOpen,
@@ -28,9 +33,13 @@ import type {
   CategoryKey,
   Channel,
   CurationFilterMode,
-  Source,
-  SyncAllResponse,
+  DiscoverItem,
+  EngineStatus,
   ProbeResult,
+  Settings,
+  Source,
+  StreamID,
+  SyncAllResponse,
 } from '@/types';
 import { CATEGORIES } from '@/types';
 import { categorizeChannel, generateChannelKey, normalizeChannelName } from '@/utils/categorizer';
@@ -41,14 +50,23 @@ import { storeReducer, defaultState } from '@/state/storeReducer';
 import { ChannelCard } from '@/components/ChannelCard';
 import { SchedulePanel } from '@/components/SchedulePanel';
 import { SourcesModal } from '@/components/SourcesModal';
+import { SettingsDialog } from '@/components/SettingsDialog';
+import { DiscoverDialog } from '@/components/DiscoverDialog';
+import type { HlsPlayerTarget } from '@/components/HlsPlayerDialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Card } from '@/components/ui/card';
-import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
+import { Sheet, SheetClose, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { cn } from '@/lib/utils';
+
+const HlsPlayerDialog = React.lazy(() =>
+  import('@/components/HlsPlayerDialog').then(m => ({ default: m.HlsPlayerDialog }))
+);
+
+const HTTP_URL_RE = /^https?:\/\//i;
 
 interface QueueItem {
   channelKey: string;
@@ -70,8 +88,12 @@ const CATEGORY_ICONS: Record<CategoryKey, React.FC<{ className?: string }>> = {
   favorites: Star,
   football: Trophy,
   bein: Tv,
+  combat: Swords,
   f1: Flag,
+  sports: Dumbbell,
   thai: Radio,
+  movies: Film,
+  docs_news: Newspaper,
   international: Globe,
 };
 
@@ -86,9 +108,13 @@ const App: React.FC = () => {
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout>>();
 
-  // Navigation shell states
+  // Navigation & Dialog shell states
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [showDiscover, setShowDiscover] = useState(false);
+  const [discoverSeedQuery, setDiscoverSeedQuery] = useState('');
+  const [hlsTarget, setHlsTarget] = useState<HlsPlayerTarget | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Test queue & sync states
   const [testQueue, setTestQueue] = useState<QueueItem[]>([]);
@@ -102,12 +128,20 @@ const App: React.FC = () => {
   const skipNextSaveRef = useRef(false);
   const storeRef = useRef<AppStore>(store);
   storeRef.current = store;
+  const engineRef = useRef<EngineStatus>(engine);
+  engineRef.current = engine;
   const [visibleCount, setVisibleCount] = useState(60);
 
   const notify = useCallback((message: string, tone: 'info' | 'error' = 'info') => {
     setToast({ id: Date.now(), message, tone });
     clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToast(null), 4000);
+  }, []);
+
+  // Periodic clock tick for liveMatchesCount parity with SchedulePanel
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 60000);
+    return () => clearInterval(id);
   }, []);
 
   // Reset pagination when filters/tab/search change
@@ -149,11 +183,14 @@ const App: React.FC = () => {
       clearTimeout(saveTimer.current);
       saveTimer.current = undefined;
       try {
-        await fetch('/api/store', {
+        const res = await fetch('/api/store', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(storeRef.current),
         });
+        if (!res.ok) {
+          notify('บันทึกข้อมูลไม่สำเร็จ (ข้อมูลไม่ถูกต้อง)', 'error');
+        }
       } catch {
         notify('บันทึกข้อมูลลงเซิร์ฟเวอร์ไม่สำเร็จ', 'error');
       }
@@ -173,7 +210,13 @@ const App: React.FC = () => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(storeRef.current),
-      }).catch(() => notify('บันทึกข้อมูลอัตโนมัติไม่สำเร็จ', 'error'));
+      })
+        .then(res => {
+          if (!res.ok) {
+            notify('บันทึกข้อมูลไม่สำเร็จ (ข้อมูลไม่ถูกต้อง)', 'error');
+          }
+        })
+        .catch(() => notify('บันทึกข้อมูลอัตโนมัติไม่สำเร็จ', 'error'));
     }, 1000);
   }, [store, notify]);
 
@@ -185,59 +228,114 @@ const App: React.FC = () => {
     };
   }, []);
 
-  /* ── Engine status polling ── */
-  useEffect(() => {
-    const poll = () =>
-      fetch('/api/engine/status')
-        .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
-        .then(data => dispatch({ type: 'SET_ENGINE', engine: data }))
-        .catch(() =>
-          dispatch({
-            type: 'SET_ENGINE',
-            engine: { online: false, version: null, host: store.settings.engineHost, port: store.settings.enginePort },
-          })
-        );
+  /* ── Engine status polling (only dispatches on actual change to avoid 15s full re-renders) ── */
+  const pollEngineStatus = useCallback(async (hostOverride?: string, portOverride?: number) => {
+    const applyEngine = (next: EngineStatus) => {
+      const prev = engineRef.current;
+      if (
+        prev.online === next.online &&
+        prev.version === next.version &&
+        prev.host === next.host &&
+        prev.port === next.port
+      ) {
+        return;
+      }
+      engineRef.current = next;
+      dispatch({ type: 'SET_ENGINE', engine: next });
+    };
 
-    poll();
-    const id = setInterval(poll, 15000);
+    try {
+      const r = await fetch('/api/engine/status');
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const data: EngineStatus = await r.json();
+      applyEngine(data);
+    } catch {
+      applyEngine({
+        online: false,
+        version: null,
+        host: hostOverride ?? storeRef.current.settings.engineHost,
+        port: portOverride ?? storeRef.current.settings.enginePort,
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    void pollEngineStatus();
+    const id = setInterval(() => {
+      void pollEngineStatus();
+    }, 15000);
     return () => clearInterval(id);
-  }, [store.settings.engineHost, store.settings.enginePort]);
+  }, [pollEngineStatus]);
 
-  /* ── Keyboard shortcuts ── */
+  /* ── Settings Save -> Immediate Store Persist & Engine Re-Poll ── */
+  const handleSaveSettings = useCallback(
+    async (nextSettings: Settings) => {
+      if (saveTimer.current) {
+        clearTimeout(saveTimer.current);
+        saveTimer.current = undefined;
+      }
+      const nextStore: AppStore = {
+        ...storeRef.current,
+        settings: { ...storeRef.current.settings, ...nextSettings },
+      };
+      storeRef.current = nextStore;
+      skipNextSaveRef.current = true;
+      dispatch({ type: 'UPDATE_SETTINGS', settings: nextSettings });
+
+      try {
+        const res = await fetch('/api/store', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(nextStore),
+        });
+        if (!res.ok) {
+          notify('บันทึกข้อมูลไม่สำเร็จ (ข้อมูลไม่ถูกต้อง)', 'error');
+          return;
+        }
+        notify('บันทึกการตั้งค่าแล้ว', 'info');
+      } catch {
+        notify('บันทึกข้อมูลลงเซิร์ฟเวอร์ไม่สำเร็จ', 'error');
+        return;
+      }
+
+      await pollEngineStatus(nextSettings.engineHost, nextSettings.enginePort);
+    },
+    [notify, pollEngineStatus]
+  );
+
+  /* ── Keyboard shortcuts (guarded against open modals/sheets & form controls) ── */
   useEffect(() => {
+    const anyOverlayOpen =
+      state.showSources ||
+      state.showSettings ||
+      state.showSchedule ||
+      showDiscover ||
+      Boolean(hlsTarget) ||
+      mobileNavOpen;
+
     const handler = (e: KeyboardEvent) => {
+      const tag = document.activeElement?.tagName;
       if (
         e.key === '/' &&
         !e.ctrlKey &&
         !e.metaKey &&
-        document.activeElement?.tagName !== 'INPUT' &&
-        document.activeElement?.tagName !== 'TEXTAREA'
+        !e.altKey &&
+        !anyOverlayOpen &&
+        tag !== 'INPUT' &&
+        tag !== 'TEXTAREA' &&
+        tag !== 'SELECT'
       ) {
         e.preventDefault();
         searchRef.current?.focus();
       }
-      if (e.key === 'Escape') {
-        if (state.showSettings) {
-          dispatch({ type: 'SHOW_SETTINGS', show: false });
-          return;
-        }
-        if (state.showSources) {
-          dispatch({ type: 'SHOW_SOURCES', show: false });
-          return;
-        }
-        if (state.showSchedule) {
-          dispatch({ type: 'SHOW_SCHEDULE', show: false });
-          return;
-        }
-        if (document.activeElement === searchRef.current) {
-          searchRef.current?.blur();
-          dispatch({ type: 'SET_SEARCH', query: '' });
-        }
+      if (e.key === 'Escape' && !anyOverlayOpen && document.activeElement === searchRef.current) {
+        searchRef.current?.blur();
+        dispatch({ type: 'SET_SEARCH', query: '' });
       }
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [state.showSettings, state.showSources, state.showSchedule]);
+  }, [state.showSettings, state.showSources, state.showSchedule, showDiscover, hlsTarget, mobileNavOpen]);
 
   /* ── Sync All ── */
   const handleSyncAll = useCallback(async () => {
@@ -485,7 +583,7 @@ const App: React.FC = () => {
         const { canonical, tags } = normalizeChannelName(item.label);
         const key = generateChannelKey(canonical, item.cid);
         const category = categorizeChannel(canonical);
-        const existingCh = channels[key];
+        const existingCh = Object.prototype.hasOwnProperty.call(channels, key) ? channels[key] : undefined;
         const nextIds = existingCh ? [...existingCh.ids] : [];
         if (!nextIds.some(id => id.cid === item.cid)) {
           nextIds.push({
@@ -529,16 +627,39 @@ const App: React.FC = () => {
     notify('ส่งออกไฟล์เพลย์ลิสต์ (.m3u) แล้ว', 'info');
   }, [store.channels, store.settings, notify]);
 
+  /* ── Download single HLS M3U (from HlsPlayerDialog) ── */
+  const handleDownloadHlsM3U = useCallback(
+    (title: string, streamUrl: string) => {
+      if (!HTTP_URL_RE.test(streamUrl)) {
+        notify('ลิงก์สตรีม HLS ไม่ถูกต้อง', 'error');
+        return;
+      }
+      const safeTitle = title.replace(/[\r\n]+/g, ' ').trim() || 'AceDeck Stream';
+      const m3u = `#EXTM3U\n#EXTINF:-1,${safeTitle}\n${streamUrl}\n`;
+      downloadM3U(m3u, `${safeTitle.replace(/[^a-zA-Z0-9]/g, '_') || 'stream'}.m3u`);
+      notify(`ดาวน์โหลดไฟล์ .m3u สำหรับ ${safeTitle} แล้ว`, 'info');
+    },
+    [notify]
+  );
+
   /* ── Restore Verified Presets ── */
   const handleRestorePresets = useCallback(async () => {
     try {
       const res = await fetch('/api/presets');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const presets: Source[] = await res.json();
+      const existingIds = new Set(storeRef.current.sources.map(s => s.id));
+      const existingUrls = new Set(storeRef.current.sources.map(s => s.url));
       let added = 0;
       for (const preset of presets) {
-        if (!storeRef.current.sources.find(s => s.url === preset.url)) {
+        const hasKeywords = Boolean(preset.keywords?.length);
+        const isDuplicate = hasKeywords
+          ? existingIds.has(preset.id)
+          : existingIds.has(preset.id) || existingUrls.has(preset.url);
+        if (!isDuplicate) {
           dispatch({ type: 'ADD_SOURCE', source: preset });
+          existingIds.add(preset.id);
+          if (!hasKeywords) existingUrls.add(preset.url);
           added++;
         }
       }
@@ -551,45 +672,243 @@ const App: React.FC = () => {
     }
   }, [notify]);
 
-  /* ── Play channel ── */
+  /* ── Play channel (Built-in HLS Player + Smart Auto-Failover up to 3 attempts) ── */
   const playChannel = useCallback(
     async (channelKey: string) => {
-      const ch = store.channels[channelKey];
-      if (!ch) return;
-      const primary = ch.ids.find(id => id.isPrimary) || ch.ids[0];
+      const currentStore = storeRef.current;
+      if (!Object.prototype.hasOwnProperty.call(currentStore.channels, channelKey)) return;
+      const ch = currentStore.channels[channelKey];
+      if (!ch || !ch.ids.length) return;
+      const primaryIdxRaw = ch.ids.findIndex(id => id.isPrimary);
+      const primaryIdx = primaryIdxRaw !== -1 ? primaryIdxRaw : 0;
+      const primary = ch.ids[primaryIdx];
       if (!primary) return;
+
       if (isHLSStream(primary)) {
-        if (primary.streamUrl) window.open(primary.streamUrl, '_blank');
+        if (primary.streamUrl && HTTP_URL_RE.test(primary.streamUrl)) {
+          setHlsTarget({ title: ch.canonicalName, streamUrl: primary.streamUrl });
+        } else {
+          notify(`ไม่พบลิงก์สตรีม HLS ที่ถูกต้องสำหรับช่อง ${ch.canonicalName}`, 'error');
+        }
         return;
       }
-      const isInfohash = isInfohashStream(primary);
 
-      if (engine.online) {
+      if (engineRef.current.online) {
+        const backups = ch.ids
+          .map((sid, idx) => ({ sid, idx }))
+          .filter(({ sid, idx }) => idx !== primaryIdx && !isHLSStream(sid) && sid.lastProbe?.rating !== 'dead')
+          .sort((a, b) => (b.sid.lastProbe?.score ?? -1) - (a.sid.lastProbe?.score ?? -1));
+
+        const candidates = [{ sid: primary, idx: primaryIdx }, ...backups].slice(0, 3);
+        let sawDead = false;
+
+        for (let attemptIdx = 0; attemptIdx < candidates.length; attemptIdx++) {
+          const candidate = candidates[attemptIdx];
+          try {
+            const res = await fetch('/api/engine/play', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                cid: candidate.sid.cid,
+                streamKind: isInfohashStream(candidate.sid) ? 'infohash' : 'content_id',
+              }),
+            });
+            const data = res.ok ? await res.json() : null;
+            if (data?.ok) {
+              if (attemptIdx > 0) {
+                dispatch({ type: 'PROMOTE', channelKey, cidIndex: candidate.idx });
+                notify(`เปิดช่อง ${ch.canonicalName} ด้วยลิงก์สำรองสำเร็จ`, 'info');
+              }
+              return;
+            }
+            if (data?.dead) {
+              sawDead = true;
+              if (attemptIdx + 1 < candidates.length) {
+                notify(
+                  `ลิงก์หลักออฟไลน์ — กำลังลองลิงก์สำรอง (${attemptIdx + 2}/${candidates.length})...`,
+                  'info'
+                );
+                continue;
+              }
+              notify(`ช่อง ${ch.canonicalName} ออฟไลน์ทุกลิงก์ในขณะนี้`, 'error');
+              return;
+            }
+          } catch {
+            notify('เชื่อมต่อ Ace Stream Engine ไม่สำเร็จ', 'error');
+            break;
+          }
+        }
+
+        if (sawDead) {
+          notify(`ช่อง ${ch.canonicalName} ออฟไลน์ทุกลิงก์ในขณะนี้`, 'error');
+          return;
+        }
+      }
+
+      if (isInfohashStream(primary)) {
+        const m3u = buildSingleChannelM3U(ch.canonicalName, primary, currentStore.settings);
+        downloadM3U(m3u, `${ch.canonicalName.replace(/[^a-zA-Z0-9]/g, '_') || 'stream'}.m3u`);
+      } else {
+        window.open(`acestream://${primary.cid}`, '_blank', 'noopener,noreferrer');
+      }
+    },
+    [notify]
+  );
+
+  /* ── Discover: Add Item to Library (Immutable + Prototype-Safe + Curated) ── */
+  const handleAddDiscoverItem = useCallback(
+    (item: DiscoverItem) => {
+      const channels: Record<string, Channel> = { ...storeRef.current.channels };
+      const rawLabel = item.originalName || item.name || item.canonicalName;
+      const normalized = normalizeChannelName(rawLabel);
+      const canonical = (item.canonicalName || normalized.canonical).trim() || rawLabel;
+      const tags = item.qualityTags?.length ? item.qualityTags : normalized.tags;
+      const isHls = item.protocol === 'hls' || (!item.cid && Boolean(item.streamUrl));
+      const key =
+        item.channelKey ||
+        generateChannelKey(canonical, isHls ? item.streamUrl || canonical : item.cid);
+      const existingCh = Object.prototype.hasOwnProperty.call(channels, key) ? channels[key] : undefined;
+      const nextIds = existingCh ? [...existingCh.ids] : [];
+      const alreadyExists = isHls
+        ? nextIds.some(id => Boolean(id.streamUrl) && id.streamUrl === item.streamUrl)
+        : nextIds.some(id => Boolean(id.cid) && id.cid === item.cid);
+
+      if (!alreadyExists) {
+        nextIds.push({
+          cid: isHls ? '' : item.cid,
+          streamUrl: isHls ? (item.streamUrl ?? null) : null,
+          protocol: isHls ? 'hls' : 'acestream',
+          streamKind: isHls ? undefined : item.streamKind || 'content_id',
+          availability: typeof item.availability === 'number' ? item.availability : undefined,
+          originalName: rawLabel,
+          qualityTags: tags,
+          sources: ['discover'],
+          isPrimary: nextIds.length === 0,
+          isPinned: false,
+          lastProbe: null,
+        });
+      }
+
+      const category =
+        item.category && item.category !== 'all' && item.category !== 'favorites'
+          ? item.category
+          : categorizeChannel(canonical);
+
+      const nextCh: Channel = existingCh
+        ? { ...existingCh, logoUrl: existingCh.logoUrl || item.logoUrl, ids: nextIds }
+        : {
+          canonicalName: canonical,
+          category,
+          favorite: false,
+          manualCategory: null,
+          logoUrl: item.logoUrl,
+          ids: nextIds,
+        };
+      const { tier, curationScore } = curateChannel(nextCh);
+      nextCh.tier = tier;
+      nextCh.curationScore = curationScore;
+      channels[key] = nextCh;
+
+      dispatch({ type: 'SET_CHANNELS', channels });
+      notify(`เพิ่มช่อง "${item.canonicalName || canonical}" เข้าคลังแล้ว`, 'info');
+    },
+    [notify]
+  );
+
+  /* ── Discover: Play Item directly (returns Promise<void> for per-item loading spinner) ── */
+  const handlePlayDiscoverItem = useCallback(
+    async (item: DiscoverItem): Promise<void> => {
+      const displayName = item.canonicalName || item.name || 'AceDeck Stream';
+      const isHls = item.protocol === 'hls' || (!item.cid && Boolean(item.streamUrl));
+
+      if (isHls) {
+        if (item.streamUrl && HTTP_URL_RE.test(item.streamUrl)) {
+          setHlsTarget({ title: displayName, streamUrl: item.streamUrl });
+        } else {
+          notify('ไม่พบลิงก์สตรีม HLS ที่ถูกต้อง', 'error');
+        }
+        return;
+      }
+
+      if (!item.cid) return;
+      const streamKind = item.streamKind || 'content_id';
+      const isInfohash = streamKind === 'infohash';
+
+      if (engineRef.current.online) {
         try {
           const res = await fetch('/api/engine/play', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ cid: primary.cid, streamKind: isInfohash ? 'infohash' : 'content_id' }),
+            body: JSON.stringify({ cid: item.cid, streamKind }),
           });
           const data = res.ok ? await res.json() : null;
           if (data?.ok) return;
           if (data?.dead) {
-            notify(`ช่อง ${ch.canonicalName} ออฟไลน์อยู่ในขณะนี้`, 'error');
+            notify(`ช่อง ${displayName} ออฟไลน์อยู่ในขณะนี้`, 'error');
             return;
           }
+          notify(`ไม่สามารถเปิดช่อง ${displayName} ผ่าน Engine ได้`, 'error');
+          return;
         } catch {
           notify('เชื่อมต่อ Ace Stream Engine ไม่สำเร็จ', 'error');
+          return;
         }
       }
+
       if (isInfohash) {
-        const m3u = buildSingleChannelM3U(ch.canonicalName, primary, store.settings);
-        downloadM3U(m3u, `${ch.canonicalName.replace(/[^a-zA-Z0-9]/g, '_')}.m3u`);
+        const tempSid: StreamID = {
+          cid: item.cid,
+          streamUrl: null,
+          protocol: 'acestream',
+          streamKind: 'infohash',
+          originalName: displayName,
+          qualityTags: item.qualityTags || [],
+          sources: ['discover'],
+          isPrimary: true,
+          isPinned: false,
+          lastProbe: null,
+        };
+        const m3u = buildSingleChannelM3U(displayName, tempSid, storeRef.current.settings);
+        downloadM3U(m3u, `${displayName.replace(/[^a-zA-Z0-9]/g, '_') || 'stream'}.m3u`);
       } else {
-        window.open(`acestream://${primary.cid}`, '_blank');
+        window.open(`acestream://${item.cid}`, '_blank', 'noopener,noreferrer');
       }
     },
-    [store.channels, store.settings, engine.online, notify]
+    [notify]
   );
+
+  /* ── Memoized ChannelCard & Settings Callbacks ── */
+  const handleToggleFavorite = useCallback((channelKey: string) => {
+    dispatch({ type: 'TOGGLE_FAVORITE', channelKey });
+  }, []);
+
+  const handlePinPrimary = useCallback((channelKey: string, cidIndex: number) => {
+    dispatch({ type: 'PIN_PRIMARY', channelKey, cidIndex });
+  }, []);
+
+  const handlePromote = useCallback((channelKey: string, cidIndex: number) => {
+    dispatch({ type: 'PROMOTE', channelKey, cidIndex });
+  }, []);
+
+  const handleUpdateBanner = useCallback((channelKey: string, bannerUrl: string | undefined) => {
+    dispatch({ type: 'UPDATE_CHANNEL_BANNER', channelKey, bannerUrl });
+  }, []);
+
+  const handlePlayHls = useCallback(
+    (title: string, streamUrl: string) => {
+      if (HTTP_URL_RE.test(streamUrl)) {
+        setHlsTarget({ title, streamUrl });
+      } else {
+        notify('ลิงก์สตรีม HLS ไม่ถูกต้อง', 'error');
+      }
+    },
+    [notify]
+  );
+
+  const handleLoadDemo = useCallback(() => {
+    dispatch({ type: 'LOAD_DEMO' });
+    notify('โหลดข้อมูลตัวอย่างแล้ว', 'info');
+  }, [notify]);
 
   /* ── Filter & Sort Channels ── */
   const matchesCurationMode = useCallback(
@@ -635,19 +954,32 @@ const App: React.FC = () => {
 
   const sortedKeys = useMemo(() => {
     const keys = Object.keys(filteredChannels);
+    const primaryByKey = new Map<string, StreamID | undefined>();
+    const curationByKey = new Map<string, ReturnType<typeof getChannelCuration>>();
+    const healthByKey = new Map<string, number>();
+
+    for (const key of keys) {
+      const ch = filteredChannels[key];
+      primaryByKey.set(key, ch.ids.find(id => id.isPrimary) || ch.ids[0]);
+      if (sortBy === 'score') {
+        curationByKey.set(key, getChannelCuration(ch));
+        healthByKey.set(key, getHealthPriority(ch));
+      }
+    }
+
     return keys.sort((a, b) => {
       const chA = filteredChannels[a];
       const chB = filteredChannels[b];
-      const primaryA = chA.ids.find(id => id.isPrimary) || chA.ids[0];
-      const primaryB = chB.ids.find(id => id.isPrimary) || chB.ids[0];
+      const primaryA = primaryByKey.get(a);
+      const primaryB = primaryByKey.get(b);
 
       switch (sortBy) {
         case 'score': {
-          const curA = getChannelCuration(chA);
-          const curB = getChannelCuration(chB);
+          const curA = curationByKey.get(a)!;
+          const curB = curationByKey.get(b)!;
           const tierDiff = TIER_ORDER[curB.tier] - TIER_ORDER[curA.tier];
           if (tierDiff !== 0) return tierDiff;
-          const healthDiff = getHealthPriority(chB) - getHealthPriority(chA);
+          const healthDiff = (healthByKey.get(b) ?? 0) - (healthByKey.get(a) ?? 0);
           if (healthDiff !== 0) return healthDiff;
           if (curB.curationScore !== curA.curationScore) return curB.curationScore - curA.curationScore;
           const sA = primaryA?.lastProbe?.score ?? -1;
@@ -724,8 +1056,8 @@ const App: React.FC = () => {
   }, [store.channels]);
 
   const liveMatchesCount = useMemo(
-    () => store.schedule.filter(ev => isEventLive(ev)).length,
-    [store.schedule]
+    () => store.schedule.filter(ev => isEventLive(ev, nowMs)).length,
+    [store.schedule, nowMs]
   );
 
   const isTesting = testingIdx >= 0 && testingIdx < testQueue.length;
@@ -776,8 +1108,10 @@ const App: React.FC = () => {
                 onSelectClose?.();
               }}
               title={cat.label}
+              aria-label={cat.label}
+              aria-current={active ? 'page' : undefined}
               className={cn(
-                'flex h-9 w-full items-center gap-2.5 rounded-md px-2.5 text-xs font-medium leading-normal transition-colors',
+                'flex h-9 w-full items-center gap-2.5 rounded-md px-2.5 text-xs font-medium leading-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                 collapsed && 'justify-center px-0',
                 active
                   ? 'bg-accent text-foreground'
@@ -805,12 +1139,31 @@ const App: React.FC = () => {
         <button
           type="button"
           onClick={() => {
+            setDiscoverSeedQuery('');
+            setShowDiscover(true);
+            onSelectClose?.();
+          }}
+          title="ค้นหาช่องสด"
+          aria-label="ค้นหาช่องสด"
+          className={cn(
+            'flex h-9 w-full items-center gap-2.5 rounded-md px-2.5 text-xs font-medium leading-normal text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            collapsed && 'justify-center px-0'
+          )}
+        >
+          <Compass className="h-4 w-4 shrink-0" />
+          {!collapsed && <span className="flex-1 truncate py-0.5 text-left">ค้นหาช่องสด</span>}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
             dispatch({ type: 'SHOW_SOURCES', show: true });
             onSelectClose?.();
           }}
           title="แหล่งข้อมูล"
+          aria-label="แหล่งข้อมูล"
           className={cn(
-            'flex h-9 w-full items-center gap-2.5 rounded-md px-2.5 text-xs font-medium leading-normal text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground',
+            'flex h-9 w-full items-center gap-2.5 rounded-md px-2.5 text-xs font-medium leading-normal text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
             collapsed && 'justify-center px-0'
           )}
         >
@@ -830,8 +1183,9 @@ const App: React.FC = () => {
             onSelectClose?.();
           }}
           title="ตั้งค่า"
+          aria-label="ตั้งค่า"
           className={cn(
-            'flex h-9 w-full items-center gap-2.5 rounded-md px-2.5 text-xs font-medium leading-normal text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground',
+            'flex h-9 w-full items-center gap-2.5 rounded-md px-2.5 text-xs font-medium leading-normal text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
             collapsed && 'justify-center px-0'
           )}
         >
@@ -849,8 +1203,9 @@ const App: React.FC = () => {
             onSelectClose?.();
           }}
           title={engine.online ? `Ace Stream Engine v${engine.version || ''}` : 'Engine ออฟไลน์ — คลิกเพื่อตั้งค่า'}
+          aria-label={engine.online ? 'สถานะ Ace Stream Engine ออนไลน์ — เปิดตั้งค่า' : 'สถานะ Ace Stream Engine ออฟไลน์ — เปิดตั้งค่า'}
           className={cn(
-            'flex w-full items-center gap-2 rounded-md px-2 py-2 text-xs transition-colors hover:bg-accent/60',
+            'flex w-full items-center gap-2 rounded-md px-2 py-2 text-xs transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
             collapsed && 'justify-center px-0'
           )}
         >
@@ -915,11 +1270,11 @@ const App: React.FC = () => {
           </Button>
 
           {/* Search Input */}
-          <div className="relative flex-1 max-w-md">
+          <div className="relative min-w-0 flex-1 max-w-md">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
             <Input
               ref={searchRef}
-              className="pl-9 pr-8 text-xs sm:text-sm"
+              className="pl-9 pr-9 text-xs sm:text-sm"
               placeholder="ค้นหาช่อง หรือ Content ID... (กด /)"
               value={searchQuery}
               onChange={e => dispatch({ type: 'SET_SEARCH', query: e.target.value })}
@@ -929,7 +1284,7 @@ const App: React.FC = () => {
                 type="button"
                 aria-label="ล้างคำค้นหา"
                 onClick={() => dispatch({ type: 'SET_SEARCH', query: '' })}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                className="absolute right-1.5 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -939,7 +1294,13 @@ const App: React.FC = () => {
           <div className="ml-auto flex items-center gap-2">
             {/* Test Visible / Cancel */}
             {isTesting ? (
-              <Button variant="destructive" size="sm" onClick={cancelBatch} className="h-9">
+              <Button
+                variant="destructive"
+                size="sm"
+                onClick={cancelBatch}
+                aria-label="ยกเลิกทดสอบ"
+                className="h-9"
+              >
                 <Square className="h-3.5 w-3.5 fill-current" />
                 <span className="hidden sm:inline">ยกเลิกทดสอบ</span>
               </Button>
@@ -949,6 +1310,7 @@ const App: React.FC = () => {
                 size="sm"
                 onClick={testVisible}
                 disabled={(!engine.online && !hasVisibleHLS) || sortedKeys.length === 0}
+                aria-label="ทดสอบช่อง"
                 title={
                   !engine.online && !hasVisibleHLS
                     ? 'Engine ออฟไลน์ — เปิด Ace Stream Engine เพื่อทดสอบ'
@@ -966,6 +1328,7 @@ const App: React.FC = () => {
               variant="outline"
               size="sm"
               onClick={() => dispatch({ type: 'SHOW_SCHEDULE', show: !state.showSchedule })}
+              aria-label="ตารางแข่ง"
               className="h-9 xl:hidden"
             >
               <Calendar className="h-4 w-4" />
@@ -979,9 +1342,21 @@ const App: React.FC = () => {
 
             {/* Single Primary CTA */}
             {totalChannels > 0 && (
-              <Button size="sm" onClick={handleSyncAll} disabled={syncing} className="h-9">
+              <Button
+                size="sm"
+                onClick={handleSyncAll}
+                disabled={syncing}
+                aria-label={syncing ? 'กำลังซิงค์...' : 'ซิงค์ทั้งหมด'}
+                className="h-9"
+              >
                 <RefreshCw className={cn('h-4 w-4', syncing && 'animate-spin')} />
-                <span>{syncing ? 'กำลังซิงค์...' : 'ซิงค์ทั้งหมด'}</span>
+                {syncing ? (
+                  <span>กำลังซิงค์...</span>
+                ) : (
+                  <span>
+                    ซิงค์<span className="hidden sm:inline">ทั้งหมด</span>
+                  </span>
+                )}
               </Button>
             )}
           </div>
@@ -1069,7 +1444,7 @@ const App: React.FC = () => {
                 className="h-8 rounded-md border border-input bg-card px-2.5 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring"
               >
                 <option value="curated">คัดช่องดี (S+A)</option>
-                <option value="sports">กีฬาทั้งหมด (S+A+B)</option>
+                <option value="sports">คอนเทนต์ทั้งหมด (S+A+B)</option>
                 <option value="all">ทั้งหมด (รวมช่องทั่วไป)</option>
               </select>
 
@@ -1152,15 +1527,31 @@ const App: React.FC = () => {
                     ยังไม่มีช่องในระบบ
                   </h2>
                   <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-muted-foreground">
-                    เพิ่มแหล่งข้อมูล M3U / Ace Stream แล้วซิงค์ หรือวาง Content ID เพื่อเริ่มใช้งาน
+                    {store.sources.length > 0
+                      ? `มีแหล่งข้อมูลพร้อมใช้งาน ${store.sources.length} รายการ กดซิงค์ทั้งหมดเพื่อดึงรายชื่อช่อง`
+                      : 'เพิ่มแหล่งข้อมูล M3U / Ace Stream แล้วซิงค์ หรือวาง Content ID เพื่อเริ่มใช้งาน'}
                   </p>
                   <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
-                    <Button onClick={() => dispatch({ type: 'SHOW_SOURCES', show: true })}>
-                      เพิ่มแหล่งข้อมูล
-                    </Button>
-                    <Button variant="outline" onClick={() => dispatch({ type: 'LOAD_DEMO' })}>
-                      โหลดข้อมูลตัวอย่าง
-                    </Button>
+                    {store.sources.length > 0 ? (
+                      <>
+                        <Button onClick={handleSyncAll} disabled={syncing}>
+                          <RefreshCw className={cn('h-4 w-4', syncing && 'animate-spin')} />
+                          <span>{syncing ? 'กำลังซิงค์...' : 'ซิงค์ทั้งหมด'}</span>
+                        </Button>
+                        <Button variant="outline" onClick={() => dispatch({ type: 'SHOW_SOURCES', show: true })}>
+                          จัดการแหล่งข้อมูล
+                        </Button>
+                      </>
+                    ) : (
+                      <>
+                        <Button onClick={() => dispatch({ type: 'SHOW_SOURCES', show: true })}>
+                          เพิ่มแหล่งข้อมูล
+                        </Button>
+                        <Button variant="outline" onClick={handleLoadDemo}>
+                          โหลดข้อมูลตัวอย่าง
+                        </Button>
+                      </>
+                    )}
                   </div>
                 </div>
               ) : sortedKeys.length === 0 ? (
@@ -1172,14 +1563,28 @@ const App: React.FC = () => {
                   <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
                     ลองเปลี่ยนคำค้นหา หมวดหมู่ หรือปรับระดับการคัดกรอง
                   </p>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="mt-4"
-                    onClick={() => dispatch({ type: 'RESET_FILTERS' })}
-                  >
-                    ล้างตัวกรองทั้งหมด
-                  </Button>
+                  <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => dispatch({ type: 'RESET_FILTERS' })}
+                    >
+                      ล้างตัวกรองทั้งหมด
+                    </Button>
+                    {searchQuery.trim().length >= 2 && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          setDiscoverSeedQuery(searchQuery.trim());
+                          setShowDiscover(true);
+                        }}
+                      >
+                        <Compass className="h-3.5 w-3.5" />
+                        <span>ค้นหาช่องสด &ldquo;{searchQuery.trim()}&rdquo;</span>
+                      </Button>
+                    )}
+                  </div>
                 </div>
               ) : (
                 /* Channel Cards Grid */
@@ -1193,14 +1598,14 @@ const App: React.FC = () => {
                         settings={store.settings}
                         engineOnline={engine.online}
                         testingCid={testingCid}
-                        onToggleFavorite={k => dispatch({ type: 'TOGGLE_FAVORITE', channelKey: k })}
+                        onToggleFavorite={handleToggleFavorite}
                         onTestId={testSingleId}
-                        onPinPrimary={(k, i) => dispatch({ type: 'PIN_PRIMARY', channelKey: k, cidIndex: i })}
-                        onPromote={(k, i) => dispatch({ type: 'PROMOTE', channelKey: k, cidIndex: i })}
-                        onUpdateBanner={(k, url) =>
-                          dispatch({ type: 'UPDATE_CHANNEL_BANNER', channelKey: k, bannerUrl: url })
-                        }
+                        onPinPrimary={handlePinPrimary}
+                        onPromote={handlePromote}
+                        onUpdateBanner={handleUpdateBanner}
                         onNotify={notify}
+                        onPlayHls={handlePlayHls}
+                        onPlayPrimary={playChannel}
                       />
                     ))}
                   </div>
@@ -1233,128 +1638,94 @@ const App: React.FC = () => {
         </div>
       </div>
 
-      {/* ── Mobile / Tablet Schedule Sheet (< xl) — Proper Flex Layout, Zero Overflow ── */}
+      {/* ── Mobile / Tablet Schedule Sheet (< xl) — Proper Flex Layout, Zero Dead Gap ── */}
       <Sheet open={state.showSchedule} onOpenChange={open => dispatch({ type: 'SHOW_SCHEDULE', show: open })}>
-        <SheetContent side="right" className="p-0">
+        <SheetContent side="right" hideClose className="p-0">
           <SheetHeader className="sr-only">
             <SheetTitle>ตารางแข่ง</SheetTitle>
             <SheetDescription>รายการแข่งขันสดและกำลังจะมาถึง</SheetDescription>
           </SheetHeader>
-          <div className="flex h-full flex-col pt-10">
-            <SchedulePanel
-              schedule={store.schedule}
-              channels={store.channels}
-              engineOnline={engine.online}
-              syncingSchedule={syncingSchedule}
-              onSyncSchedule={handleSyncSchedule}
-              onAddEvent={ev => dispatch({ type: 'ADD_EVENT', event: ev })}
-              onRemoveEvent={id => dispatch({ type: 'REMOVE_EVENT', id })}
-              onBulkAddEvents={events => dispatch({ type: 'BULK_EVENTS', events })}
-              onPlayChannel={playChannel}
-            />
+          <div className="flex h-full flex-col">
+            <div className="flex h-10 shrink-0 items-center justify-between border-b border-border px-4">
+              <span className="text-xs font-semibold text-foreground">ตารางแข่ง (ICT +7)</span>
+              <SheetClose
+                aria-label="ปิด"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <X className="h-4 w-4" />
+              </SheetClose>
+            </div>
+            <div className="flex min-h-0 flex-1 flex-col">
+              <SchedulePanel
+                schedule={store.schedule}
+                channels={store.channels}
+                engineOnline={engine.online}
+                syncingSchedule={syncingSchedule}
+                onSyncSchedule={handleSyncSchedule}
+                onAddEvent={ev => dispatch({ type: 'ADD_EVENT', event: ev })}
+                onRemoveEvent={id => dispatch({ type: 'REMOVE_EVENT', id })}
+                onBulkAddEvents={events => dispatch({ type: 'BULK_EVENTS', events })}
+                onPlayChannel={playChannel}
+              />
+            </div>
           </div>
         </SheetContent>
       </Sheet>
 
-      {/* ── Sources Modal (Step 3.4 will migrate internals to shadcn Dialog/Tabs) ── */}
-      {state.showSources && (
-        <SourcesModal
-          sources={store.sources}
-          store={store}
-          onClose={() => dispatch({ type: 'SHOW_SOURCES', show: false })}
-          onAddSource={src => dispatch({ type: 'ADD_SOURCE', source: src })}
-          onRemoveSource={id => dispatch({ type: 'REMOVE_SOURCE', id })}
-          onToggleSource={id => dispatch({ type: 'TOGGLE_SOURCE', id })}
-          onSyncAll={handleSyncAll}
-          onSyncOne={handleSyncOne}
-          onImportPaste={handleImportPaste}
-          onImportStore={data => dispatch({ type: 'SET_STORE', store: data })}
-          onExportM3U={exportM3U}
-          onRestorePresets={handleRestorePresets}
-          onPurgeJunk={handlePurgeJunk}
-        />
-      )}
+      {/* ── Sources Modal ── */}
+      <SourcesModal
+        open={state.showSources}
+        sources={store.sources}
+        store={store}
+        syncing={syncing}
+        onClose={() => dispatch({ type: 'SHOW_SOURCES', show: false })}
+        onAddSource={src => dispatch({ type: 'ADD_SOURCE', source: src })}
+        onRemoveSource={id => dispatch({ type: 'REMOVE_SOURCE', id })}
+        onToggleSource={id => dispatch({ type: 'TOGGLE_SOURCE', id })}
+        onSyncAll={handleSyncAll}
+        onSyncOne={handleSyncOne}
+        onImportPaste={handleImportPaste}
+        onImportStore={data => dispatch({ type: 'SET_STORE', store: data })}
+        onExportM3U={exportM3U}
+        onRestorePresets={handleRestorePresets}
+        onPurgeJunk={handlePurgeJunk}
+      />
 
-      {/* ── Settings Modal (Step 3.5 will extract to SettingsDialog with shadcn Dialog/Switch) ── */}
-      {state.showSettings && (
-        <div className="modal-overlay" onClick={() => dispatch({ type: 'SHOW_SETTINGS', show: false })}>
-          <div className="modal-content max-w-sm" onClick={e => e.stopPropagation()}>
-            <div className="flex items-center justify-between border-b border-border px-4 py-3">
-              <h3 className="text-sm font-semibold">ตั้งค่าระบบ</h3>
-              <button
-                type="button"
-                onClick={() => dispatch({ type: 'SHOW_SETTINGS', show: false })}
-                className="p-1 text-muted-foreground hover:text-foreground"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="space-y-4 p-4">
-              <div>
-                <label className="mb-1 block text-xs text-muted-foreground">Ace Stream Engine Host</label>
-                <input
-                  className="input font-mono text-xs"
-                  value={store.settings.engineHost}
-                  onChange={e => dispatch({ type: 'UPDATE_SETTINGS', settings: { engineHost: e.target.value } })}
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs text-muted-foreground">Ace Stream Engine Port</label>
-                <input
-                  className="input font-mono text-xs"
-                  type="number"
-                  value={store.settings.enginePort}
-                  onChange={e =>
-                    dispatch({ type: 'UPDATE_SETTINGS', settings: { enginePort: parseInt(e.target.value, 10) || 6878 } })
-                  }
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs text-muted-foreground">
-                  ระยะเวลาทดสอบ: {store.settings.probeDurationSec} วินาที
-                </label>
-                <input
-                  type="range"
-                  min={6}
-                  max={15}
-                  value={store.settings.probeDurationSec}
-                  onChange={e =>
-                    dispatch({ type: 'UPDATE_SETTINGS', settings: { probeDurationSec: parseInt(e.target.value, 10) } })
-                  }
-                  className="w-full accent-blue-500"
-                />
-              </div>
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
-                <input
-                  type="checkbox"
-                  checked={store.settings.autoPromote}
-                  onChange={e => dispatch({ type: 'UPDATE_SETTINGS', settings: { autoPromote: e.target.checked } })}
-                  className="rounded"
-                />
-                เลื่อนลิงก์ที่ลื่นที่สุดเป็นหลักอัตโนมัติ
-              </label>
-              <div className="border-t border-border pt-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    dispatch({ type: 'LOAD_DEMO' });
-                    dispatch({ type: 'SHOW_SETTINGS', show: false });
-                  }}
-                  className="w-full"
-                >
-                  โหลดข้อมูลตัวอย่าง
-                </Button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* ── Settings Dialog ── */}
+      <SettingsDialog
+        open={state.showSettings}
+        onOpenChange={open => dispatch({ type: 'SHOW_SETTINGS', show: open })}
+        settings={store.settings}
+        engine={engine}
+        onSave={handleSaveSettings}
+        onLoadDemo={handleLoadDemo}
+      />
+
+      {/* ── Discover Live Channels Dialog ── */}
+      <DiscoverDialog
+        open={showDiscover}
+        onOpenChange={setShowDiscover}
+        initialQuery={discoverSeedQuery}
+        engineOnline={engine.online}
+        onAddItem={handleAddDiscoverItem}
+        onPlayItem={handlePlayDiscoverItem}
+      />
+
+      {/* ── Lazy-Loaded Built-in HLS Player Dialog ── */}
+      <Suspense fallback={null}>
+        {hlsTarget && (
+          <HlsPlayerDialog
+            target={hlsTarget}
+            onClose={() => setHlsTarget(null)}
+            onDownloadM3U={handleDownloadHlsM3U}
+          />
+        )}
+      </Suspense>
 
       {/* ── Global Toast Notification ── */}
       {toast && (
         <div
-          role="status"
+          role={toast.tone === 'error' ? 'alert' : 'status'}
           className={cn(
             'fixed bottom-4 right-4 z-[60] flex max-w-sm items-center gap-2 rounded-md border px-3.5 py-2.5 text-xs leading-normal',
             toast.tone === 'error'
@@ -1367,7 +1738,7 @@ const App: React.FC = () => {
             type="button"
             aria-label="ปิดการแจ้งเตือน"
             onClick={() => setToast(null)}
-            className="text-muted-foreground hover:text-foreground"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <X className="h-3.5 w-3.5" />
           </button>

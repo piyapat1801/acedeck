@@ -58,9 +58,9 @@ interface ChannelCardProps {
 
 const CATEGORY_LABEL: Record<string, string> = {
   football: 'ฟุตบอล',
-  bein: 'beIN',
+  bein: 'beIN SPORTS',
   combat: 'มวย / Combat',
-  f1: 'F1',
+  f1: 'F1 & มอเตอร์สปอร์ต',
   sports: 'กีฬาอื่นๆ',
   thai: 'ช่องไทย',
   movies: 'หนัง & บันเทิง',
@@ -70,7 +70,7 @@ const CATEGORY_LABEL: Record<string, string> = {
 
 /** Unique stable key for a stream entry — HLS uses streamUrl, Ace uses cid */
 function sidKey(sid: StreamID): string {
-  return sid.protocol === 'hls' ? (sid.streamUrl ?? 'hls-unknown') : (sid.cid || 'ace-unknown');
+  return isHLSStream(sid) ? (sid.streamUrl ?? 'hls-unknown') : (sid.cid || 'ace-unknown');
 }
 
 function getInitials(name: string): string {
@@ -80,7 +80,7 @@ function getInitials(name: string): string {
   return (words[0][0] + words[1][0]).toUpperCase();
 }
 
-export const ChannelCard: React.FC<ChannelCardProps> = ({
+export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.memo(function ChannelCard({
   channelKey,
   channel,
   settings,
@@ -94,7 +94,7 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
   onNotify,
   onPlayHls,
   onPlayPrimary,
-}) => {
+}: ChannelCardProps) {
   const [expanded, setExpanded] = useState(false);
   const [imgError, setImgError] = useState(false);
   const [editingBanner, setEditingBanner] = useState(false);
@@ -190,7 +190,10 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
           onClick={() => onToggleFavorite(channelKey)}
           aria-label={channel.favorite ? 'นำออกจากรายการโปรด' : 'เพิ่มในรายการโปรด'}
           title={channel.favorite ? 'นำออกจากรายการโปรด' : 'เพิ่มในรายการโปรด'}
-          className={cn('shrink-0', channel.favorite && 'text-amber-400 hover:text-amber-300')}
+          className={cn(
+            'h-9 w-9 shrink-0 sm:h-8 sm:w-8',
+            channel.favorite && 'text-amber-400 hover:text-amber-300'
+          )}
         >
           <Star className={cn('h-4 w-4', channel.favorite && 'fill-current')} />
         </Button>
@@ -199,9 +202,9 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
       {/* ── Optional Custom Logo Editor (triggered from ⋯ menu) ── */}
       {editingBanner && (
         <div className="space-y-2 border-t border-border bg-background/60 px-4 py-3">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Input
-              className="h-8 text-xs"
+              className="h-8 min-w-[160px] flex-1 text-xs"
               placeholder="วาง URL โลโก้ (https://...)"
               value={bannerDraft}
               onChange={e => {
@@ -260,8 +263,9 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
         <div className="border-t border-border">
           <button
             type="button"
+            aria-expanded={expanded}
             onClick={() => setExpanded(!expanded)}
-            className="flex w-full items-center justify-between px-4 py-2 text-xs font-medium leading-normal text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
+            className="flex w-full items-center justify-between px-4 py-2 text-xs font-medium leading-normal text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <span>ลิงก์สำรอง ({backups.length})</span>
             <ChevronDown
@@ -301,7 +305,7 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
       )}
     </Card>
   );
-};
+});
 
 /* ── Shared Playback & Clipboard Hook ── */
 
@@ -338,20 +342,23 @@ function useStreamActions(
       copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
       onNotify?.(isHLS ? 'คัดลอกลิงก์ HLS แล้ว' : 'คัดลอก Content ID แล้ว', 'info');
     };
+    const fallbackCopy = () => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = copyValue;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        finish();
+      } catch {}
+    };
     if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(copyValue).then(finish).catch(() => {
-        try {
-          const ta = document.createElement('textarea');
-          ta.value = copyValue;
-          ta.style.position = 'fixed';
-          ta.style.opacity = '0';
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand('copy');
-          document.body.removeChild(ta);
-          finish();
-        } catch {}
-      });
+      navigator.clipboard.writeText(copyValue).then(finish).catch(fallbackCopy);
+    } else {
+      fallbackCopy();
     }
   };
 
@@ -366,8 +373,8 @@ function useStreamActions(
       if (sid.streamUrl) {
         if (onPlayHls) {
           onPlayHls(channelName, sid.streamUrl);
-        } else {
-          window.open(sid.streamUrl, '_blank');
+        } else if (/^https?:\/\//i.test(sid.streamUrl)) {
+          window.open(sid.streamUrl, '_blank', 'noopener,noreferrer');
         }
       }
       return;
@@ -410,7 +417,7 @@ function useStreamActions(
     if (isInfohash) {
       downloadVlcPlaylist();
     } else {
-      window.open(`acestream://${sid.cid}`, '_blank');
+      window.open(`acestream://${sid.cid}`, '_blank', 'noopener,noreferrer');
     }
   };
 
@@ -602,7 +609,15 @@ const BackupStreamRow: React.FC<{
       </div>
 
       <div className="flex items-center gap-1">
-        <Button variant="outline" size="icon-sm" onClick={playStream} disabled={launching} aria-label="เล่นลิงก์สำรอง" title="เล่น">
+        <Button
+          variant="outline"
+          size="icon-sm"
+          onClick={playStream}
+          disabled={launching}
+          aria-label="เล่นลิงก์สำรอง"
+          title="เล่น"
+          className="h-9 w-9 sm:h-8 sm:w-8"
+        >
           {launching ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
         </Button>
         <Button
@@ -612,13 +627,28 @@ const BackupStreamRow: React.FC<{
           disabled={!canTest || isTesting}
           aria-label="ทดสอบลิงก์สำรอง"
           title="ทดสอบ"
+          className="h-9 w-9 sm:h-8 sm:w-8"
         >
           <Activity className={cn('h-3.5 w-3.5', isTesting && 'animate-spin text-primary')} />
         </Button>
-        <Button variant="ghost" size="icon-sm" onClick={onPromote} aria-label="ตั้งเป็นลิงก์หลัก" title="ตั้งเป็นลิงก์หลัก">
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          onClick={onPromote}
+          aria-label="ตั้งเป็นลิงก์หลัก"
+          title="ตั้งเป็นลิงก์หลัก"
+          className="h-9 w-9 sm:h-8 sm:w-8"
+        >
           <ArrowUp className="h-3.5 w-3.5" />
         </Button>
-        <Button variant="ghost" size="icon-sm" onClick={copyId} aria-label="คัดลอก" title="คัดลอก">
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          onClick={copyId}
+          aria-label="คัดลอก"
+          title="คัดลอก"
+          className="h-9 w-9 sm:h-8 sm:w-8"
+        >
           {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
         </Button>
       </div>

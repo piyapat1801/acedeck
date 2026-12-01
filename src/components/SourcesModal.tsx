@@ -89,7 +89,7 @@ export const SourcesModal: React.FC<SourcesModalProps> = ({
           onValueChange={v => setTab(v as TabKey)}
           className="flex min-h-0 flex-1 flex-col overflow-hidden px-5 py-4"
         >
-          <TabsList className="w-full justify-start overflow-x-auto">
+          <TabsList className="h-auto min-h-9 w-full justify-start overflow-x-auto">
             <TabsTrigger value="sources">แหล่งข้อมูล ({sources.length})</TabsTrigger>
             <TabsTrigger value="add">เพิ่มใหม่</TabsTrigger>
             <TabsTrigger value="paste">วาง ID</TabsTrigger>
@@ -113,6 +113,7 @@ export const SourcesModal: React.FC<SourcesModalProps> = ({
 
             <TabsContent value="add" className="mt-3">
               <AddSourceTab
+                existingUrls={sources.map(s => s.url)}
                 onAdd={src => {
                   onAddSource(src);
                   setTab('sources');
@@ -249,7 +250,7 @@ const SourcesListTab: React.FC<{
           </Button>
 
           {confirmPurge ? (
-            <div className="flex items-center gap-1 rounded-md border border-red-500/30 bg-red-500/10 px-2 py-1">
+            <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-red-500/30 bg-red-500/10 px-2 py-1">
               <span className="text-xs text-red-300">ยืนยันล้างช่องขยะ?</span>
               <Button variant="destructive" size="sm" onClick={handlePurge} disabled={purging} className="h-7 px-2">
                 {purging ? 'กำลังล้าง...' : 'ยืนยัน'}
@@ -426,11 +427,20 @@ const TYPE_PLACEHOLDERS: Record<SourceType, string> = {
   'acestream-api': 'https://api.acestream.me/all?api_version=1.0&api_key=test_api_key',
 };
 
-const AddSourceTab: React.FC<{ onAdd: (src: Source) => void }> = ({ onAdd }) => {
+const AddSourceTab: React.FC<{
+  existingUrls: string[];
+  onAdd: (src: Source) => void;
+}> = ({ existingUrls, onAdd }) => {
   const [name, setName] = useState('');
   const [type, setType] = useState<SourceType>('m3u');
   const [url, setUrl] = useState('');
   const [error, setError] = useState('');
+
+  const isDuplicateUrl = useMemo(() => {
+    const normalized = url.trim().toLowerCase();
+    if (!normalized) return false;
+    return existingUrls.some(u => u.trim().toLowerCase() === normalized);
+  }, [url, existingUrls]);
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -442,6 +452,10 @@ const AddSourceTab: React.FC<{ onAdd: (src: Source) => void }> = ({ onAdd }) => 
     }
     if (!/^https?:\/\/\S+$/i.test(trimmedUrl)) {
       setError('URL ต้องขึ้นต้นด้วย http:// หรือ https://');
+      return;
+    }
+    if (existingUrls.some(u => u.trim().toLowerCase() === trimmedUrl.toLowerCase())) {
+      setError('URL นี้มีอยู่ในแหล่งข้อมูลแล้ว');
       return;
     }
     onAdd({
@@ -508,12 +522,15 @@ const AddSourceTab: React.FC<{ onAdd: (src: Source) => void }> = ({ onAdd }) => 
             if (error) setError('');
           }}
         />
+        {isDuplicateUrl && !error && (
+          <p className="text-xs text-amber-400">URL นี้มีอยู่ในแหล่งข้อมูลแล้ว</p>
+        )}
       </div>
 
       {error && <p className="text-xs text-red-400">{error}</p>}
 
       <div className="flex justify-end pt-1">
-        <Button type="submit" disabled={!name.trim() || !url.trim()}>
+        <Button type="submit" disabled={!name.trim() || !url.trim() || isDuplicateUrl}>
           <Plus className="h-4 w-4" />
           <span>บันทึกแหล่งข้อมูล</span>
         </Button>
@@ -587,6 +604,7 @@ const BackupExportTab: React.FC<{
 }> = ({ store, onImportStore, onExportM3U }) => {
   const [importError, setImportError] = useState('');
   const [importSuccess, setImportSuccess] = useState('');
+  const [pendingImport, setPendingImport] = useState<AppStore | null>(null);
 
   const exportJSON = () => {
     const blob = new Blob([JSON.stringify(store, null, 2)], { type: 'application/json' });
@@ -617,17 +635,33 @@ const BackupExportTab: React.FC<{
           typeof data.channels === 'object' &&
           !Array.isArray(data.channels)
         ) {
-          onImportStore({
+          const host = data.settings.engineHost;
+          const port = data.settings.enginePort;
+          const validHost = typeof host === 'string' && /^[a-zA-Z0-9.-]+$/.test(host);
+          const validPort =
+            typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535;
+          if (!validHost || !validPort) {
+            setPendingImport(null);
+            setImportSuccess('');
+            setImportError(
+              'ค่าการตั้งค่า Engine ไม่ถูกต้อง — engineHost ต้องเป็นชื่อโฮสต์หรือ IP และ enginePort ต้องเป็นจำนวนเต็ม 1–65535'
+            );
+            return;
+          }
+
+          setPendingImport({
             ...data,
             schedule: Array.isArray(data.schedule) ? data.schedule : [],
           });
           setImportError('');
-          setImportSuccess('นำเข้าข้อมูลสำรองเรียบร้อยแล้ว');
+          setImportSuccess('');
         } else {
+          setPendingImport(null);
           setImportSuccess('');
           setImportError('รูปแบบไฟล์ไม่ถูกต้อง — ต้องมี settings, sources และ channels');
         }
       } catch {
+        setPendingImport(null);
         setImportSuccess('');
         setImportError('ไม่สามารถอ่านไฟล์ JSON ได้ กรุณาตรวจสอบไฟล์');
       }
@@ -635,11 +669,23 @@ const BackupExportTab: React.FC<{
     input.click();
   };
 
+  const confirmImport = () => {
+    if (!pendingImport) return;
+    onImportStore(pendingImport);
+    setPendingImport(null);
+    setImportError('');
+    setImportSuccess('นำเข้าข้อมูลสำรองเรียบร้อยแล้ว');
+  };
+
   const totalChannels = Object.keys(store.channels).length;
-  const smoothCount = Object.values(store.channels).filter(ch => {
-    const primary = ch.ids.find(id => id.isPrimary) || ch.ids[0];
-    return primary?.lastProbe?.rating === 'smooth';
-  }).length;
+  const smoothCount = useMemo(
+    () =>
+      Object.values(store.channels).filter(ch => {
+        const primary = ch.ids.find(id => id.isPrimary) || ch.ids[0];
+        return primary?.lastProbe?.rating === 'smooth';
+      }).length,
+    [store.channels]
+  );
 
   return (
     <div className="divide-y divide-border rounded-md border border-border bg-background">
@@ -657,6 +703,11 @@ const BackupExportTab: React.FC<{
           <Download className="h-4 w-4" />
           <span>ส่งออก {smoothCount} ช่องลื่นไหล (.m3u)</span>
         </Button>
+        {smoothCount === 0 && (
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            กดทดสอบช่องก่อนเพื่อหาช่องระดับลื่นไหลสำหรับส่งออก
+          </p>
+        )}
       </div>
 
       {/* Section 2: Full JSON Backup & Restore — Outline Secondary Actions */}
@@ -679,6 +730,30 @@ const BackupExportTab: React.FC<{
             <span>นำเข้าจากไฟล์สำรอง</span>
           </Button>
         </div>
+
+        {pendingImport && (
+          <div className="space-y-2.5 rounded-md border border-amber-500/30 bg-amber-500/10 p-3">
+            <p className="text-xs leading-relaxed text-amber-200">
+              พบ {Object.keys(pendingImport.channels).length} ช่อง, {pendingImport.sources.length}{' '}
+              แหล่งข้อมูล, {pendingImport.schedule.length} รายการแข่ง — การนำเข้าจะแทนที่ข้อมูลปัจจุบัน
+              ยืนยันหรือไม่?
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button type="button" size="sm" onClick={confirmImport}>
+                ยืนยันนำเข้าข้อมูล
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setPendingImport(null)}
+              >
+                ยกเลิก
+              </Button>
+            </div>
+          </div>
+        )}
+
         {importError && <p className="text-xs text-red-400">{importError}</p>}
         {importSuccess && <p className="text-xs text-emerald-400">{importSuccess}</p>}
       </div>

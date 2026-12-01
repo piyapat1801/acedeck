@@ -149,6 +149,16 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
     [schedule, nowMs]
   );
 
+  const leagueCounts = useMemo(() => {
+    const counts: Record<string, number> = { ALL: schedule.length };
+    for (const ev of schedule) {
+      if (ev.league) {
+        counts[ev.league] = (counts[ev.league] || 0) + 1;
+      }
+    }
+    return counts;
+  }, [schedule]);
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       {/* ── Header ── */}
@@ -201,19 +211,21 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
       <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border px-3 py-2">
         {LEAGUE_FILTERS.map(f => {
           const active = leagueFilter === f.key;
+          const count = leagueCounts[f.key] || 0;
           return (
             <button
               key={f.key}
               type="button"
+              aria-pressed={active}
               onClick={() => setLeagueFilter(f.key)}
               className={cn(
-                'whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium leading-normal transition-colors',
+                'whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium leading-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                 active
                   ? 'bg-secondary text-foreground'
                   : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground'
               )}
             >
-              {f.label}
+              {count > 0 ? `${f.label} (${count})` : f.label}
             </button>
           );
         })}
@@ -394,7 +406,7 @@ const EventRow: React.FC<{
               onClick={onRemove}
               aria-label="ยืนยันลบรายการ"
               title="ยืนยันลบ"
-              className="h-7 w-7"
+              className="h-8 w-8"
             >
               <Check className="h-3.5 w-3.5" />
             </Button>
@@ -404,7 +416,7 @@ const EventRow: React.FC<{
               onClick={() => setConfirmDelete(false)}
               aria-label="ยกเลิกการลบ"
               title="ยกเลิก"
-              className="h-7 w-7"
+              className="h-8 w-8"
             >
               <X className="h-3.5 w-3.5" />
             </Button>
@@ -416,7 +428,7 @@ const EventRow: React.FC<{
             onClick={() => setConfirmDelete(true)}
             aria-label="ลบรายการแข่ง"
             title="ลบรายการ"
-            className="h-7 w-7 shrink-0 text-muted-foreground hover:text-red-400"
+            className="h-8 w-8 shrink-0 text-muted-foreground hover:text-red-400"
           >
             <Trash2 className="h-3.5 w-3.5" />
           </Button>
@@ -424,7 +436,7 @@ const EventRow: React.FC<{
       </div>
 
       {/* Match Title (2-line clamp with safe Thai line-height) */}
-      <div className="mt-1.5 line-clamp-2 text-xs font-medium leading-normal text-foreground">
+      <div className="mt-1.5 line-clamp-2 py-0.5 text-xs font-medium leading-normal text-foreground">
         {event.title}
       </div>
 
@@ -455,7 +467,7 @@ const EventRow: React.FC<{
                     ? `เล่นช่อง ${ch.canonicalName}`
                     : `เปิดช่อง ${ch.canonicalName}`
                 }
-                className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-xs leading-normal text-foreground transition-colors hover:border-zinc-600 hover:bg-accent"
+                className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-xs leading-normal text-foreground transition-colors hover:border-zinc-600 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <Play className="h-3 w-3 shrink-0 fill-current text-primary" />
                 <span className="max-w-[140px] truncate py-0.5">{ch.canonicalName}</span>
@@ -483,6 +495,21 @@ const EventRow: React.FC<{
 
 /* ── Add Event Dialog (shadcn Dialog + Explicit Labels) ── */
 
+const SCHEDULE_LEAGUES: ScheduleLeague[] = [
+  'EPL',
+  'UCL',
+  'LaLiga',
+  'Bundesliga',
+  'SerieA',
+  'UEL',
+  'UFC',
+  'F1',
+  'NBA',
+  'NFL',
+  'Tennis',
+  'Golf',
+];
+
 const AddEventDialog: React.FC<{
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -491,6 +518,7 @@ const AddEventDialog: React.FC<{
 }> = ({ open, onOpenChange, channels, onAdd }) => {
   const [title, setTitle] = useState('');
   const [competition, setCompetition] = useState('');
+  const [league, setLeague] = useState<'' | ScheduleLeague>('');
   const [date, setDate] = useState(() => getTodayICTDateString());
   const [time, setTime] = useState('21:00');
   const [duration, setDuration] = useState('2');
@@ -503,6 +531,7 @@ const AddEventDialog: React.FC<{
     if (open) {
       setTitle('');
       setCompetition('');
+      setLeague('');
       setDate(getTodayICTDateString());
       setTime('21:00');
       setDuration('2');
@@ -514,6 +543,7 @@ const AddEventDialog: React.FC<{
 
   // Sort channels by Tier & curationScore so top channels surface first
   const sortedChannelKeys = useMemo(() => {
+    if (!open) return [];
     return Object.keys(channels).sort((a, b) => {
       const ca = getChannelCuration(channels[a]);
       const cb = getChannelCuration(channels[b]);
@@ -522,7 +552,7 @@ const AddEventDialog: React.FC<{
       if (cb.curationScore !== ca.curationScore) return cb.curationScore - ca.curationScore;
       return channels[a].canonicalName.localeCompare(channels[b].canonicalName);
     });
-  }, [channels]);
+  }, [open, channels]);
 
   const filteredKeys = useMemo(() => {
     if (!chSearch.trim()) return sortedChannelKeys;
@@ -554,6 +584,7 @@ const AddEventDialog: React.FC<{
       id: `ev-${Date.now()}`,
       title: title.trim(),
       competition: competition.trim(),
+      ...(league ? { league } : {}),
       startTime: startObj.toISOString(),
       endTime,
       linkedChannels: linked,
@@ -585,14 +616,33 @@ const AddEventDialog: React.FC<{
               />
             </div>
 
-            <div className="space-y-1.5">
-              <Label htmlFor="ev-comp">ลีก / การแข่งขัน</Label>
-              <Input
-                id="ev-comp"
-                placeholder="เช่น Premier League, Formula 1"
-                value={competition}
-                onChange={e => setCompetition(e.target.value)}
-              />
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor="ev-comp">ลีก / การแข่งขัน</Label>
+                <Input
+                  id="ev-comp"
+                  placeholder="เช่น Premier League, Formula 1"
+                  value={competition}
+                  onChange={e => setCompetition(e.target.value)}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="ev-league">ลีก (ตัวกรอง)</Label>
+                <select
+                  id="ev-league"
+                  value={league}
+                  onChange={e => setLeague(e.target.value as '' | ScheduleLeague)}
+                  className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm leading-normal text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <option value="">ไม่ระบุ</option>
+                  {SCHEDULE_LEAGUES.map(lg => (
+                    <option key={lg} value={lg}>
+                      {lg}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -741,7 +791,12 @@ const PasteMatchlistDialog: React.FC<{
                     </span>
                     <span className="min-w-0 flex-1 truncate py-0.5 text-foreground">{ev.title}</span>
                     {ev.competition && (
-                      <span className="shrink-0 text-muted-foreground">{ev.competition}</span>
+                      <span
+                        className="max-w-[120px] shrink-0 truncate py-0.5 text-muted-foreground"
+                        title={ev.competition}
+                      >
+                        {ev.competition}
+                      </span>
                     )}
                   </div>
                 ))}
