@@ -1,9 +1,40 @@
-/* ── SchedulePanel — Live Sports Schedule Board (ICT GMT+7) ── */
+/* ── SchedulePanel — Live Sports Schedule Board (ICT GMT+7, shadcn/ui) ── */
 
 import React, { useState, useMemo, useEffect } from 'react';
-import type { ScheduleEvent, ScheduleLeague, Channel } from '../types';
-import { isEventLive, formatRelativeTime, parseMatchlistText, getTodayICTDateString } from '../utils/parser';
-import { IconCalendar, IconPlus, IconPaste, IconPlay, IconTrash, IconSync, IconX } from './Icons';
+import {
+  Calendar,
+  RefreshCw,
+  Plus,
+  ClipboardPaste,
+  Play,
+  Trash2,
+  Clock,
+  Check,
+  X,
+} from 'lucide-react';
+import type { ScheduleEvent, ScheduleLeague, Channel } from '@/types';
+import { isEventLive, formatRelativeTime, parseMatchlistText, getTodayICTDateString } from '@/utils/parser';
+import { getChannelCuration, TIER_ORDER } from '@/utils/curator';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Skeleton } from '@/components/ui/skeleton';
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+  DialogFooter,
+} from '@/components/ui/dialog';
+import {
+  DropdownMenu,
+  DropdownMenuTrigger,
+  DropdownMenuContent,
+  DropdownMenuItem,
+} from '@/components/ui/dropdown-menu';
+import { cn } from '@/lib/utils';
 
 interface SchedulePanelProps {
   schedule: ScheduleEvent[];
@@ -18,7 +49,7 @@ interface SchedulePanelProps {
 }
 
 const LEAGUE_FILTERS: { key: 'ALL' | ScheduleLeague; label: string }[] = [
-  { key: 'ALL', label: 'All' },
+  { key: 'ALL', label: 'ทั้งหมด' },
   { key: 'EPL', label: 'EPL' },
   { key: 'UCL', label: 'UCL' },
   { key: 'LaLiga', label: 'LaLiga' },
@@ -30,7 +61,7 @@ const LEAGUE_FILTERS: { key: 'ALL' | ScheduleLeague; label: string }[] = [
 /** Format HH:mm explicitly in ICT (Asia/Bangkok, GMT+7) */
 function formatTimeICT(iso: string): string {
   const d = new Date(iso);
-  if (isNaN(d.getTime())) return '--:--';
+  if (Number.isNaN(d.getTime())) return '--:--';
   return new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Asia/Bangkok',
     hour: '2-digit',
@@ -40,17 +71,17 @@ function formatTimeICT(iso: string): string {
 }
 
 /** Format date group header in ICT (Asia/Bangkok, GMT+7) */
-function formatDateGroupICT(iso: string): string {
+function formatDateGroupICT(iso: string, nowMs: number): string {
   const d = new Date(iso);
-  if (isNaN(d.getTime())) return 'Unknown';
+  if (Number.isNaN(d.getTime())) return 'ไม่ระบุวัน';
   const fmt = (date: Date) =>
     new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok' }).format(date);
 
   const targetDay = fmt(d);
-  const now = new Date();
+  const now = new Date(nowMs);
   const todayDay = fmt(now);
-  const tomorrowDay = fmt(new Date(now.getTime() + 86400000));
-  const yesterdayDay = fmt(new Date(now.getTime() - 86400000));
+  const tomorrowDay = fmt(new Date(nowMs + 86400000));
+  const yesterdayDay = fmt(new Date(nowMs - 86400000));
 
   if (targetDay === todayDay) return 'วันนี้ (ICT +7)';
   if (targetDay === tomorrowDay) return 'พรุ่งนี้ (ICT +7)';
@@ -65,9 +96,15 @@ function formatDateGroupICT(iso: string): string {
 }
 
 export const SchedulePanel: React.FC<SchedulePanelProps> = ({
-  schedule, channels, engineOnline,
-  syncingSchedule, onSyncSchedule,
-  onAddEvent, onRemoveEvent, onBulkAddEvents, onPlayChannel,
+  schedule,
+  channels,
+  engineOnline,
+  syncingSchedule,
+  onSyncSchedule,
+  onAddEvent,
+  onRemoveEvent,
+  onBulkAddEvents,
+  onPlayChannel,
 }) => {
   const [showAddForm, setShowAddForm] = useState(false);
   const [showPaste, setShowPaste] = useState(false);
@@ -79,11 +116,9 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
     return () => clearInterval(id);
   }, []);
 
-  // Filter & sort events: LIVE first, then chronological
   const sorted = useMemo(() => {
-    const filtered = leagueFilter === 'ALL'
-      ? schedule
-      : schedule.filter(ev => ev.league === leagueFilter);
+    const filtered =
+      leagueFilter === 'ALL' ? schedule : schedule.filter(ev => ev.league === leagueFilter);
 
     return [...filtered].sort((a, b) => {
       const aLive = isEventLive(a, nowMs) ? 1 : 0;
@@ -93,16 +128,15 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
     });
   }, [schedule, leagueFilter, nowMs]);
 
-  // Group by ICT date
   const groups = useMemo(() => {
     const map = new Map<string, ScheduleEvent[]>();
     for (const ev of sorted) {
-      const key = formatDateGroupICT(ev.startTime);
+      const key = formatDateGroupICT(ev.startTime, nowMs);
       if (!map.has(key)) map.set(key, []);
       map.get(key)!.push(ev);
     }
     return map;
-  }, [sorted]);
+  }, [sorted, nowMs]);
 
   const liveCount = useMemo(
     () => schedule.filter(ev => isEventLive(ev, nowMs)).length,
@@ -110,112 +144,188 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
   );
 
   return (
-    <div className="flex flex-col h-full">
-      {/* Header */}
-      <div className="flex items-center gap-1.5 px-3 py-2.5 border-b border-slate-800">
-        <IconCalendar className="w-4 h-4 text-slate-400 shrink-0" />
-        <h2 className="text-sm font-semibold text-slate-200 flex-1 truncate">
-          ตารางแข่ง / Schedule
+    <div className="flex h-full min-h-0 flex-col">
+      {/* ── Header ── */}
+      <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border px-4">
+        <div className="flex min-w-0 items-center gap-2">
+          <Calendar className="h-4 w-4 shrink-0 text-muted-foreground" />
+          <h2 className="truncate py-0.5 text-sm font-semibold leading-normal text-foreground">
+            ตารางแข่ง
+          </h2>
           {liveCount > 0 && (
-            <span className="ml-1.5 px-1.5 py-px rounded text-[9px] bg-red-950 text-red-400 border border-red-800/50 font-mono">
+            <Badge variant="live" className="shrink-0 font-mono text-[11px]">
               {liveCount} LIVE
-            </span>
+            </Badge>
           )}
-        </h2>
-        <button
-          onClick={onSyncSchedule}
-          disabled={syncingSchedule}
-          className="btn-ghost py-1 px-2 text-xs text-blue-400 hover:text-blue-300"
-          title="Auto-fetch live sports schedules (EPL, UCL, LaLiga, F1, NFL, NBA)"
-        >
-          <IconSync className={`w-3.5 h-3.5 ${syncingSchedule ? 'animate-spin' : ''}`} />
-          <span className="hidden xl:inline">{syncingSchedule ? 'Syncing…' : 'Sync'}</span>
-        </button>
-        <button onClick={() => setShowPaste(true)} className="btn-ghost py-1 px-1.5 text-xs" title="Paste Matchlist">
-          <IconPaste className="w-3.5 h-3.5" />
-        </button>
-        <button onClick={() => setShowAddForm(true)} className="btn-ghost py-1 px-1.5 text-xs" title="Add Event">
-          <IconPlus className="w-3.5 h-3.5" />
-        </button>
-      </div>
+        </div>
 
-      {/* League Filter Pills */}
-      <div className="flex items-center gap-1 px-2.5 py-1.5 border-b border-slate-800/70 overflow-x-auto shrink-0">
-        {LEAGUE_FILTERS.map(l => (
-          <button
-            key={l.key}
-            onClick={() => setLeagueFilter(l.key)}
-            className={`px-2 py-0.5 rounded text-[10px] font-medium whitespace-nowrap transition-colors ${
-              leagueFilter === l.key
-                ? 'bg-blue-600/25 text-blue-400 border border-blue-500/30'
-                : 'text-slate-500 hover:text-slate-300 hover:bg-panel-hover'
-            }`}
+        <div className="flex shrink-0 items-center gap-1">
+          <Button
+            variant="outline"
+            size="icon-sm"
+            onClick={onSyncSchedule}
+            disabled={syncingSchedule}
+            aria-label="ซิงค์ตารางแข่ง"
+            title="ซิงค์ตารางแข่ง (7 วัน)"
           >
-            {l.label}
-          </button>
-        ))}
+            <RefreshCw className={cn('h-3.5 w-3.5', syncingSchedule && 'animate-spin')} />
+          </Button>
+
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="outline" size="icon-sm" aria-label="เพิ่มรายการแข่ง" title="เพิ่มรายการแข่ง">
+                <Plus className="h-4 w-4" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onClick={() => setShowAddForm(true)}>
+                <Plus className="h-3.5 w-3.5" />
+                <span>เพิ่มรายการเอง</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => setShowPaste(true)}>
+                <ClipboardPaste className="h-3.5 w-3.5" />
+                <span>วางตารางแข่งหลายรายการ</span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
       </div>
 
-      {/* Events List */}
-      <div className="flex-1 overflow-y-auto">
-        {sorted.length === 0 ? (
-          <div className="p-6 text-center text-slate-600 text-sm">
-            <IconCalendar className="w-8 h-8 mx-auto mb-2 opacity-30" />
-            <p>ยังไม่มีรายการ</p>
-            <p className="text-xs mt-1 mb-3">กด Sync เพื่อดึงตารางบอล / F1 / NBA / NFL อัตโนมัติ</p>
+      {/* ── League Filter Bar ── */}
+      <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border px-3 py-2">
+        {LEAGUE_FILTERS.map(f => {
+          const active = leagueFilter === f.key;
+          return (
             <button
+              key={f.key}
+              type="button"
+              onClick={() => setLeagueFilter(f.key)}
+              className={cn(
+                'whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium leading-normal transition-colors',
+                active
+                  ? 'bg-secondary text-foreground'
+                  : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground'
+              )}
+            >
+              {f.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* ── Refreshing indicator when schedule already exists ── */}
+      {syncingSchedule && schedule.length > 0 && (
+        <div className="shrink-0 border-b border-border bg-secondary/40 px-4 py-1.5 text-xs text-muted-foreground">
+          กำลังอัปเดตตารางแข่ง...
+        </div>
+      )}
+
+      {/* ── Schedule List Body ── */}
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {syncingSchedule && schedule.length === 0 ? (
+          /* Loading Skeleton Rows */
+          <div className="divide-y divide-border">
+            {Array.from({ length: 4 }).map((_, i) => (
+              <div key={i} className="space-y-2 px-4 py-3.5">
+                <div className="flex items-center gap-2">
+                  <Skeleton className="h-4 w-12" />
+                  <Skeleton className="h-4 w-16" />
+                </div>
+                <Skeleton className="h-4 w-3/4" />
+                <div className="flex gap-1.5">
+                  <Skeleton className="h-6 w-24" />
+                  <Skeleton className="h-6 w-20" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : schedule.length === 0 ? (
+          /* Empty State: 0 total events — Single Primary CTA */
+          <div className="flex flex-col items-center justify-center px-6 py-14 text-center">
+            <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-lg border border-border bg-background text-muted-foreground">
+              <Calendar className="h-5 w-5" />
+            </div>
+            <p className="text-sm font-medium leading-normal text-foreground">ยังไม่มีตารางแข่ง</p>
+            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+              ดึงตารางแข่งกีฬาล่วงหน้า 7 วัน หรือเพิ่มรายการด้วยตัวเอง
+            </p>
+            <Button
+              size="sm"
               onClick={onSyncSchedule}
               disabled={syncingSchedule}
-              className="btn-primary text-xs mx-auto"
+              className="mt-4"
             >
-              <IconSync className={`w-3.5 h-3.5 ${syncingSchedule ? 'animate-spin' : ''}`} />
-              {syncingSchedule ? 'กำลังดึงตาราง…' : 'ดึงตารางสด (7 วัน)'}
-            </button>
+              <RefreshCw className={cn('h-3.5 w-3.5', syncingSchedule && 'animate-spin')} />
+              <span>ดึงตารางแข่ง (7 วัน)</span>
+            </Button>
+          </div>
+        ) : sorted.length === 0 ? (
+          /* Empty State: 0 events in active league filter */
+          <div className="flex flex-col items-center justify-center px-6 py-14 text-center">
+            <p className="text-sm font-medium leading-normal text-foreground">
+              ไม่มีการแข่งขันในลีก {leagueFilter}
+            </p>
+            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+              ลองสลับกลับไปดูทุกลีกที่กำลังแข่งขัน
+            </p>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setLeagueFilter('ALL')}
+              className="mt-4"
+            >
+              แสดงทุกลีก
+            </Button>
           </div>
         ) : (
           Array.from(groups.entries()).map(([dateLabel, events]) => (
             <div key={dateLabel}>
-              <div className="px-3 py-1.5 text-[10px] uppercase tracking-widest text-slate-500 font-semibold bg-canvas sticky top-0 z-10 border-b border-slate-800/40">
+              <div className="sticky top-0 z-10 border-b border-border bg-card/95 px-4 py-1.5 text-xs font-medium leading-normal text-muted-foreground">
                 {dateLabel}
               </div>
-              {events.map(ev => (
-                <EventRow
-                  key={ev.id}
-                  event={ev}
-                  channels={channels}
-                  engineOnline={engineOnline}
-                  nowMs={nowMs}
-                  onRemove={() => onRemoveEvent(ev.id)}
-                  onPlayChannel={onPlayChannel}
-                />
-              ))}
+              <div className="divide-y divide-border">
+                {events.map(ev => (
+                  <EventRow
+                    key={ev.id}
+                    event={ev}
+                    channels={channels}
+                    engineOnline={engineOnline}
+                    nowMs={nowMs}
+                    onRemove={() => onRemoveEvent(ev.id)}
+                    onPlayChannel={onPlayChannel}
+                  />
+                ))}
+              </div>
             </div>
           ))
         )}
       </div>
 
-      {/* Add Event Modal */}
-      {showAddForm && (
-        <AddEventModal
-          channelKeys={Object.keys(channels)}
-          channels={channels}
-          onAdd={(ev) => { onAddEvent(ev); setShowAddForm(false); }}
-          onClose={() => setShowAddForm(false)}
-        />
-      )}
+      {/* ── Add Event Dialog ── */}
+      <AddEventDialog
+        open={showAddForm}
+        onOpenChange={setShowAddForm}
+        channels={channels}
+        onAdd={ev => {
+          onAddEvent(ev);
+          setShowAddForm(false);
+        }}
+      />
 
-      {/* Bulk Paste Modal */}
-      {showPaste && (
-        <PasteMatchlistModal
-          onImport={(events) => { onBulkAddEvents(events); setShowPaste(false); }}
-          onClose={() => setShowPaste(false)}
-        />
-      )}
+      {/* ── Bulk Paste Matchlist Dialog ── */}
+      <PasteMatchlistDialog
+        open={showPaste}
+        onOpenChange={setShowPaste}
+        onImport={events => {
+          onBulkAddEvents(events);
+          setShowPaste(false);
+        }}
+      />
     </div>
   );
 };
 
-/* ── Event Row ── */
+/* ── Event Row (Flat, Hairline Divided, Two-Step Safe Delete) ── */
 
 const EventRow: React.FC<{
   event: ScheduleEvent;
@@ -225,135 +335,154 @@ const EventRow: React.FC<{
   onRemove: () => void;
   onPlayChannel: (key: string) => void;
 }> = ({ event, channels, engineOnline, nowMs, onRemove, onPlayChannel }) => {
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
   const live = isEventLive(event, nowMs);
   const finished = event.status === 'finished';
   const upcoming = !live && !finished && new Date(event.startTime).getTime() > nowMs;
-
-  const validLinked = (event.linkedChannels || []).filter(k => !!channels[k]);
+  const validLinked = (event.linkedChannels || []).filter(k => Boolean(channels[k]));
 
   return (
-    <div className={`px-3 py-2.5 border-b border-slate-800/40 hover:bg-panel-hover transition-colors ${live ? 'bg-red-950/20' : finished ? 'opacity-65' : ''}`}>
-      <div className="flex items-start gap-2">
-        {/* Time & Live indicator */}
-        <div className="shrink-0 w-14 text-right">
+    <div
+      className={cn(
+        'px-4 py-3 transition-colors hover:bg-accent/40',
+        live && 'bg-red-500/5',
+        finished && 'opacity-70'
+      )}
+    >
+      {/* Top Meta Line: Status / Time / League / Delete */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
           {live ? (
-            <span className="inline-flex items-center gap-1 text-[10px] text-red-400 font-semibold mb-0.5">
-              <span className="w-1.5 h-1.5 rounded-full bg-red-500 pulse-live" />
+            <Badge variant="live" className="px-1.5 py-0 font-mono text-[11px]">
+              <span className="h-1.5 w-1.5 rounded-full bg-red-400 pulse-live" />
               LIVE
-            </span>
+            </Badge>
           ) : finished ? (
-            <span className="text-[10px] text-slate-600 font-mono block">{event.clockText || 'FT'}</span>
+            <Badge variant="outline" className="px-1.5 py-0 font-mono text-[11px]">
+              {event.clockText || 'FT'}
+            </Badge>
           ) : null}
-          <div className="font-mono text-xs text-slate-400">{formatTimeICT(event.startTime)}</div>
-        </div>
-
-        {/* Event Info */}
-        <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-1.5">
-            {event.league && (
-              <span className="px-1 py-px rounded text-[9px] font-semibold bg-slate-800 text-slate-400 shrink-0">
-                {event.league}
-              </span>
-            )}
-            <div className="text-xs font-medium text-slate-200 truncate">{event.title}</div>
-          </div>
-
-          {/* Live Score & Clock */}
-          {(event.scoreText || (live && event.clockText)) && (
-            <div className="flex items-center gap-2 mt-0.5">
-              {event.scoreText && (
-                <span className="font-mono text-[11px] font-semibold text-amber-300">
-                  {event.scoreText}
-                </span>
-              )}
-              {live && event.clockText && (
-                <span className="font-mono text-[10px] text-red-400">{event.clockText}</span>
-              )}
-            </div>
-          )}
-
-          {event.competition && !event.league && (
-            <div className="text-[11px] text-slate-500 mt-0.5">{event.competition}</div>
+          <span className="font-mono text-xs text-muted-foreground">
+            {formatTimeICT(event.startTime)}
+          </span>
+          {event.league && (
+            <span className="font-mono text-xs font-medium text-muted-foreground">
+              {event.league}
+            </span>
           )}
           {upcoming && (
-            <div className="text-[10px] text-slate-600 mt-0.5 font-mono">
-              ⏳ {formatRelativeTime(event.startTime)}
-            </div>
+            <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+              <Clock className="h-3 w-3" />
+              {formatRelativeTime(event.startTime, nowMs)}
+            </span>
           )}
-
-          {/* Linked Channels (1-click Play) */}
-          {validLinked.length > 0 ? (
-            <div className="mt-1.5 flex flex-wrap gap-1">
-              {validLinked.map(key => {
-                const ch = channels[key];
-                if (!ch) return null;
-                const primary = ch.ids.find(id => id.isPrimary) || ch.ids[0];
-                const probe = primary?.lastProbe;
-                const ratingCls =
-                  !probe ? 'text-slate-500' :
-                  probe.rating === 'smooth' ? 'text-smooth-fg' :
-                  probe.rating === 'unstable' ? 'text-unstable-fg' :
-                  'text-dead-fg';
-
-                const logoSrc = ch.bannerUrl || ch.logoUrl;
-                return (
-                  <button
-                    key={key}
-                    onClick={() => onPlayChannel(key)}
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700 transition-colors text-[10px]"
-                    title={`Play ${ch.canonicalName}`}
-                  >
-                    {logoSrc ? (
-                      <img
-                        src={logoSrc}
-                        alt=""
-                        loading="lazy"
-                        referrerPolicy="no-referrer"
-                        className="w-4 h-4 object-contain rounded-sm shrink-0"
-                        onError={e => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
-                      />
-                    ) : (
-                      <span className="text-slate-400">📺</span>
-                    )}
-                    <span className="text-slate-300 max-w-[110px] truncate">{ch.canonicalName}</span>
-                    {probe && probe.rating !== 'untested' && (
-                      <span className={`font-mono font-semibold ${ratingCls}`}>{probe.score}</span>
-                    )}
-                    {(engineOnline || primary?.protocol === 'hls') && primary && (
-                      <IconPlay className="w-2.5 h-2.5 text-blue-400" />
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          ) : event.broadcastHints && event.broadcastHints.length > 0 ? (
-            <div className="mt-1 flex flex-wrap gap-1">
-              {event.broadcastHints.slice(0, 3).map(hint => (
-                <span key={hint} className="px-1.5 py-px rounded bg-slate-900 text-slate-500 border border-slate-800 text-[9px]">
-                  📡 {hint}
-                </span>
-              ))}
-            </div>
-          ) : null}
         </div>
 
-        {/* Remove */}
-        <button onClick={onRemove} className="shrink-0 p-1 text-slate-700 hover:text-red-400 transition-colors" title="Remove">
-          <IconTrash className="w-3.5 h-3.5" />
-        </button>
+        {/* Two-step safe delete */}
+        {confirmDelete ? (
+          <div className="flex shrink-0 items-center gap-1">
+            <Button
+              variant="destructive"
+              size="icon-sm"
+              onClick={onRemove}
+              aria-label="ยืนยันลบรายการ"
+              title="ยืนยันลบ"
+              className="h-7 w-7"
+            >
+              <Check className="h-3.5 w-3.5" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              onClick={() => setConfirmDelete(false)}
+              aria-label="ยกเลิกการลบ"
+              title="ยกเลิก"
+              className="h-7 w-7"
+            >
+              <X className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        ) : (
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={() => setConfirmDelete(true)}
+            aria-label="ลบรายการแข่ง"
+            title="ลบรายการ"
+            className="h-7 w-7 shrink-0 text-muted-foreground hover:text-red-400"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </Button>
+        )}
       </div>
+
+      {/* Match Title (2-line clamp with safe Thai line-height) */}
+      <div className="mt-1.5 line-clamp-2 text-xs font-medium leading-normal text-foreground">
+        {event.title}
+      </div>
+
+      {/* Score & Clock */}
+      {(event.scoreText || (live && event.clockText)) && (
+        <div className="mt-1 flex items-center gap-2 font-mono text-xs text-zinc-300">
+          {event.scoreText && <span className="font-semibold">{event.scoreText}</span>}
+          {live && event.clockText && <span className="text-red-400">{event.clockText}</span>}
+        </div>
+      )}
+
+      {/* Linked Channels (12px readable pills) */}
+      {validLinked.length > 0 && (
+        <div className="mt-2.5 flex flex-wrap gap-1.5">
+          {validLinked.map(key => {
+            const ch = channels[key];
+            if (!ch) return null;
+            const primary = ch.ids.find(i => i.isPrimary) || ch.ids[0];
+            const rating = primary?.lastProbe?.rating;
+            const score = primary?.lastProbe?.score;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => onPlayChannel(key)}
+                title={
+                  engineOnline
+                    ? `เล่นช่อง ${ch.canonicalName}`
+                    : `เปิดช่อง ${ch.canonicalName}`
+                }
+                className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-xs leading-normal text-foreground transition-colors hover:border-zinc-600 hover:bg-accent"
+              >
+                <Play className="h-3 w-3 shrink-0 fill-current text-primary" />
+                <span className="max-w-[140px] truncate py-0.5">{ch.canonicalName}</span>
+                {typeof score === 'number' && (
+                  <span
+                    className={cn(
+                      'font-mono text-[11px]',
+                      rating === 'smooth' && 'text-emerald-400',
+                      rating === 'unstable' && 'text-amber-400',
+                      rating === 'dead' && 'text-red-400',
+                      (!rating || rating === 'untested') && 'text-muted-foreground'
+                    )}
+                  >
+                    {score}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };
 
-/* ── Add Event Modal ── */
+/* ── Add Event Dialog (shadcn Dialog + Explicit Labels) ── */
 
-const AddEventModal: React.FC<{
-  channelKeys: string[];
+const AddEventDialog: React.FC<{
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   channels: Record<string, Channel>;
   onAdd: (ev: ScheduleEvent) => void;
-  onClose: () => void;
-}> = ({ channelKeys, channels, onAdd, onClose }) => {
+}> = ({ open, onOpenChange, channels, onAdd }) => {
   const [title, setTitle] = useState('');
   const [competition, setCompetition] = useState('');
   const [date, setDate] = useState(() => getTodayICTDateString());
@@ -361,19 +490,57 @@ const AddEventModal: React.FC<{
   const [duration, setDuration] = useState('2');
   const [linked, setLinked] = useState<string[]>([]);
   const [chSearch, setChSearch] = useState('');
+  const [formError, setFormError] = useState('');
 
-  const filteredKeys = channelKeys.filter(k => {
-    const ch = channels[k];
-    if (!ch) return false;
-    if (!chSearch) return true;
-    return ch.canonicalName.toLowerCase().includes(chSearch.toLowerCase());
-  });
+  // Reset draft whenever dialog opens
+  useEffect(() => {
+    if (open) {
+      setTitle('');
+      setCompetition('');
+      setDate(getTodayICTDateString());
+      setTime('21:00');
+      setDuration('2');
+      setLinked([]);
+      setChSearch('');
+      setFormError('');
+    }
+  }, [open]);
 
-  const submit = () => {
-    if (!title.trim() || !date || !time) return;
+  // Sort channels by Tier & curationScore so top channels surface first
+  const sortedChannelKeys = useMemo(() => {
+    return Object.keys(channels).sort((a, b) => {
+      const ca = getChannelCuration(channels[a]);
+      const cb = getChannelCuration(channels[b]);
+      const td = TIER_ORDER[cb.tier] - TIER_ORDER[ca.tier];
+      if (td !== 0) return td;
+      if (cb.curationScore !== ca.curationScore) return cb.curationScore - ca.curationScore;
+      return channels[a].canonicalName.localeCompare(channels[b].canonicalName);
+    });
+  }, [channels]);
+
+  const filteredKeys = useMemo(() => {
+    if (!chSearch.trim()) return sortedChannelKeys;
+    const q = chSearch.toLowerCase();
+    return sortedChannelKeys.filter(k =>
+      channels[k]?.canonicalName.toLowerCase().includes(q)
+    );
+  }, [sortedChannelKeys, channels, chSearch]);
+
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!title.trim()) {
+      setFormError('กรุณากรอกชื่อรายการแข่งขัน');
+      return;
+    }
+    if (!date || !time) {
+      setFormError('กรุณาระบุวันที่และเวลาเริ่มต้น');
+      return;
+    }
     const startObj = new Date(`${date}T${time}:00+07:00`);
-    if (Number.isNaN(startObj.getTime())) return;
-    const startTime = startObj.toISOString();
+    if (Number.isNaN(startObj.getTime())) {
+      setFormError('รูปแบบวันที่หรือเวลาไม่ถูกต้อง');
+      return;
+    }
     const hours = parseFloat(duration) || 2;
     const endTime = new Date(startObj.getTime() + hours * 3600000).toISOString();
 
@@ -381,7 +548,7 @@ const AddEventModal: React.FC<{
       id: `ev-${Date.now()}`,
       title: title.trim(),
       competition: competition.trim(),
-      startTime,
+      startTime: startObj.toISOString(),
       endTime,
       linkedChannels: linked,
       source: 'manual',
@@ -390,61 +557,136 @@ const AddEventModal: React.FC<{
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal-content max-w-md" onClick={e => e.stopPropagation()}>
-        <div className="flex items-center justify-between px-4 py-3 border-b border-slate-700">
-          <h3 className="text-sm font-semibold">เพิ่มรายการ / Add Event</h3>
-          <button onClick={onClose} className="p-1 hover:text-slate-200"><IconX className="w-4 h-4" /></button>
-        </div>
-        <div className="p-4 space-y-3 overflow-y-auto">
-          <input className="input" placeholder="ชื่อรายการ / Title" value={title} onChange={e => setTitle(e.target.value)} />
-          <input className="input" placeholder="ลีก / Competition" value={competition} onChange={e => setCompetition(e.target.value)} />
-          <div className="flex gap-2">
-            <input className="input" type="date" value={date} onChange={e => setDate(e.target.value)} />
-            <input className="input w-28" type="time" value={time} onChange={e => setTime(e.target.value)} />
-            <input className="input w-20" type="number" min="0.5" step="0.5" value={duration} onChange={e => setDuration(e.target.value)} placeholder="ชม." />
-          </div>
-          <div>
-            <label className="text-xs text-slate-500 mb-1 block">เชื่อมโยงช่อง / Link Channels</label>
-            <input className="input mb-1.5" placeholder="ค้นหาช่อง..." value={chSearch} onChange={e => setChSearch(e.target.value)} />
-            <div className="max-h-32 overflow-y-auto space-y-0.5">
-              {filteredKeys.slice(0, 20).map(key => (
-                <label key={key} className="flex items-center gap-2 px-2 py-1 rounded hover:bg-canvas cursor-pointer text-xs">
-                  <input
-                    type="checkbox"
-                    checked={linked.includes(key)}
-                    onChange={e => {
-                      if (e.target.checked) setLinked([...linked, key]);
-                      else setLinked(linked.filter(k => k !== key));
-                    }}
-                    className="rounded"
-                  />
-                  <span className="text-slate-300">{channels[key]?.canonicalName}</span>
-                </label>
-              ))}
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>เพิ่มรายการแข่งขัน</DialogTitle>
+          <DialogDescription>เวลาทั้งหมดบันทึกตามเวลาประเทศไทย (ICT +7)</DialogDescription>
+        </DialogHeader>
+
+        <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
+          <div className="space-y-4 overflow-y-auto px-5 py-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="ev-title">ชื่อรายการ *</Label>
+              <Input
+                id="ev-title"
+                placeholder="เช่น Arsenal vs Chelsea"
+                value={title}
+                onChange={e => {
+                  setTitle(e.target.value);
+                  if (formError) setFormError('');
+                }}
+              />
             </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="ev-comp">ลีก / การแข่งขัน</Label>
+              <Input
+                id="ev-comp"
+                placeholder="เช่น Premier League, Formula 1"
+                value={competition}
+                onChange={e => setCompetition(e.target.value)}
+              />
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="ev-date">วันที่</Label>
+                <Input id="ev-date" type="date" value={date} onChange={e => setDate(e.target.value)} />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="ev-time">เวลา (ICT)</Label>
+                <Input id="ev-time" type="time" value={time} onChange={e => setTime(e.target.value)} />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="ev-dur">ระยะเวลา (ชม.)</Label>
+                <Input
+                  id="ev-dur"
+                  type="number"
+                  min="0.5"
+                  step="0.5"
+                  value={duration}
+                  onChange={e => setDuration(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="ev-ch-search">
+                เชื่อมโยงช่อง {linked.length > 0 ? `(เลือกแล้ว ${linked.length} ช่อง)` : ''}
+              </Label>
+              <Input
+                id="ev-ch-search"
+                placeholder="ค้นหาช่องเพื่อเชื่อมโยง..."
+                value={chSearch}
+                onChange={e => setChSearch(e.target.value)}
+              />
+              <div className="max-h-36 divide-y divide-border overflow-y-auto rounded-md border border-border bg-background">
+                {filteredKeys.length === 0 ? (
+                  <div className="px-3 py-4 text-center text-xs text-muted-foreground">
+                    ไม่พบช่องที่ค้นหา
+                  </div>
+                ) : (
+                  filteredKeys.slice(0, 25).map(key => {
+                    const checked = linked.includes(key);
+                    return (
+                      <label
+                        key={key}
+                        className="flex cursor-pointer items-center gap-2.5 px-3 py-2 text-xs leading-normal transition-colors hover:bg-accent/50"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={e => {
+                            if (e.target.checked) setLinked(prev => [...prev, key]);
+                            else setLinked(prev => prev.filter(k => k !== key));
+                          }}
+                          className="h-3.5 w-3.5 rounded border-border accent-blue-600"
+                        />
+                        <span className="truncate py-0.5 text-foreground">
+                          {channels[key]?.canonicalName}
+                        </span>
+                      </label>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            {formError && <p className="text-xs text-red-400">{formError}</p>}
           </div>
-        </div>
-        <div className="flex justify-end gap-2 px-4 py-3 border-t border-slate-700">
-          <button onClick={onClose} className="btn-ghost">ยกเลิก</button>
-          <button onClick={submit} disabled={!title.trim()} className="btn-primary">เพิ่ม</button>
-        </div>
-      </div>
-    </div>
+
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
+              ยกเลิก
+            </Button>
+            <Button type="submit" disabled={!title.trim()}>
+              เพิ่มรายการ
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 };
 
-/* ── Bulk Paste Matchlist Modal ── */
+/* ── Bulk Paste Matchlist Dialog (shadcn Dialog) ── */
 
-const PasteMatchlistModal: React.FC<{
+const PasteMatchlistDialog: React.FC<{
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   onImport: (events: ScheduleEvent[]) => void;
-  onClose: () => void;
-}> = ({ onImport, onClose }) => {
+}> = ({ open, onOpenChange, onImport }) => {
   const [text, setText] = useState('');
+
+  useEffect(() => {
+    if (open) setText('');
+  }, [open]);
 
   const parsed = useMemo(() => parseMatchlistText(text), [text]);
 
   const doImport = () => {
+    if (parsed.length === 0) return;
     const events: ScheduleEvent[] = parsed.map((p, i) => ({
       ...p,
       id: `paste-${Date.now()}-${i}`,
@@ -454,42 +696,63 @@ const PasteMatchlistModal: React.FC<{
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal-content" onClick={e => e.stopPropagation()}>
-        <div className="flex items-center justify-between px-4 py-3 border-b border-slate-700">
-          <h3 className="text-sm font-semibold">วางรายการแข่งขัน / Paste Matchlist</h3>
-          <button onClick={onClose} className="p-1 hover:text-slate-200"><IconX className="w-4 h-4" /></button>
-        </div>
-        <div className="p-4 space-y-3 flex-1 overflow-y-auto">
-          <textarea
-            className="input h-36 font-mono text-xs resize-none"
-            placeholder={"21:00 Arsenal vs Chelsea - Premier League\n23:30 F1 Grand Prix — Abu Dhabi\n2024-12-01 02:00 Liverpool vs Man Utd - EPL"}
-            value={text}
-            onChange={e => setText(e.target.value)}
-          />
-          {parsed.length > 0 && (
-            <div>
-              <div className="text-xs text-slate-500 mb-1.5">Preview ({parsed.length} events)</div>
-              <div className="bg-canvas rounded-md border border-slate-800 max-h-40 overflow-y-auto">
-                {parsed.map((ev, i) => (
-                  <div key={i} className="px-3 py-1.5 border-b border-slate-800/40 text-xs">
-                    <span className="text-slate-200">{ev.title}</span>
-                    {ev.competition && <span className="text-slate-500 ml-2">— {ev.competition}</span>}
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>วางตารางแข่งหลายรายการ</DialogTitle>
+          <DialogDescription>
+            วาง 1 รายการต่อบรรทัด เช่น &quot;21:00 Arsenal vs Chelsea - Premier League&quot; หรือ &quot;9:00 PM F1 Grand Prix&quot;
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-3 overflow-y-auto px-5 py-4">
+          <div className="space-y-1.5">
+            <Label htmlFor="paste-matchlist">ข้อความตารางแข่ง</Label>
+            <textarea
+              id="paste-matchlist"
+              rows={6}
+              value={text}
+              onChange={e => setText(e.target.value)}
+              placeholder={'21:00 Arsenal vs Chelsea - Premier League\n23:00 F1 Grand Prix — Formula 1\n2026-12-02 02:45 Real Madrid vs Barcelona - La Liga'}
+              className="flex w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs leading-relaxed text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            />
+          </div>
+
+          {text.trim().length > 0 && parsed.length === 0 ? (
+            <p className="text-xs leading-relaxed text-amber-400">
+              ไม่พบรายการที่อ่านได้ กรุณาตรวจสอบรูปแบบเวลา (เช่น 21:00 ชื่อคู่แข่ง)
+            </p>
+          ) : parsed.length > 0 ? (
+            <div className="space-y-1.5">
+              <div className="text-xs font-medium text-muted-foreground">
+                ตัวอย่างรายการที่พบ ({parsed.length} รายการ)
+              </div>
+              <div className="max-h-40 divide-y divide-border overflow-y-auto rounded-md border border-border bg-background">
+                {parsed.map((ev, idx) => (
+                  <div key={idx} className="flex items-center gap-2.5 px-3 py-2 text-xs leading-normal">
+                    <span className="shrink-0 font-mono text-muted-foreground">
+                      {formatTimeICT(ev.startTime)}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate py-0.5 text-foreground">{ev.title}</span>
+                    {ev.competition && (
+                      <span className="shrink-0 text-muted-foreground">{ev.competition}</span>
+                    )}
                   </div>
                 ))}
               </div>
             </div>
-          )}
+          ) : null}
         </div>
-        <div className="flex justify-end gap-2 px-4 py-3 border-t border-slate-700">
-          <button onClick={onClose} className="btn-ghost">ยกเลิก</button>
-          <button onClick={doImport} disabled={parsed.length === 0} className="btn-primary">
-            Import {parsed.length} events
-          </button>
-        </div>
-      </div>
-    </div>
+
+        <DialogFooter>
+          <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
+            ยกเลิก
+          </Button>
+          <Button type="button" onClick={doImport} disabled={parsed.length === 0}>
+            นำเข้า {parsed.length} รายการ
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 };
-
-export default SchedulePanel;
