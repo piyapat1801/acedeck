@@ -3,62 +3,93 @@
 @tailwind utilities;
 
 @layer base {
-  * {
-    scrollbar-width: thin;
-    scrollbar-color: #334155 #0B0F17;
+  :root,
+  .dark {
+    --background: 240 10% 3.9%;
+    --foreground: 0 0% 98%;
+    --card: 240 10% 6.5%;
+    --card-foreground: 0 0% 98%;
+    --popover: 240 10% 6.5%;
+    --popover-foreground: 0 0% 98%;
+    --primary: 221.2 83.2% 53.3%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 240 3.7% 15.9%;
+    --secondary-foreground: 0 0% 98%;
+    --muted: 240 3.7% 15.9%;
+    --muted-foreground: 240 5% 64.9%;
+    --accent: 240 3.7% 15.9%;
+    --accent-foreground: 0 0% 98%;
+    --destructive: 0 72.2% 50.6%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 240 3.7% 15.9%;
+    --input: 240 3.7% 18%;
+    --ring: 221.2 83.2% 53.3%;
+    --radius: 0.5rem;
   }
-  *::-webkit-scrollbar { width: 6px; height: 6px; }
-  *::-webkit-scrollbar-track { background: #0B0F17; }
-  *::-webkit-scrollbar-thumb { background: #334155; border-radius: 3px; }
-  *::-webkit-scrollbar-thumb:hover { background: #475569; }
+
+  * {
+    @apply border-border;
+    scrollbar-width: thin;
+    scrollbar-color: hsl(240 3.7% 22%) hsl(240 10% 3.9%);
+  }
+
+  body {
+    @apply bg-background text-foreground;
+    line-height: 1.55;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  *::-webkit-scrollbar-track {
+    background: hsl(240 10% 3.9%);
+  }
+  *::-webkit-scrollbar-thumb {
+    background: hsl(240 3.7% 22%);
+    border-radius: 3px;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background: hsl(240 3.7% 32%);
+  }
 }
 
-@layer components {
-  .pill {
-    @apply inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium whitespace-nowrap;
-  }
-  .pill-smooth {
-    @apply pill bg-smooth-bg text-smooth-fg;
-  }
-  .pill-unstable {
-    @apply pill bg-unstable-bg text-unstable-fg;
-  }
-  .pill-dead {
-    @apply pill bg-dead-bg text-dead-fg;
-  }
-  .pill-muted {
-    @apply pill bg-slate-800 text-slate-500;
-  }
-  .btn {
-    @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition-colors;
-    @apply focus:outline-none focus:ring-2 focus:ring-blue-500/50;
-    @apply disabled:opacity-40 disabled:cursor-not-allowed;
-  }
-  .btn-primary {
-    @apply btn bg-blue-600 text-white hover:bg-blue-700;
-  }
-  .btn-ghost {
-    @apply btn text-slate-400 hover:text-slate-200 hover:bg-panel-hover;
-  }
-  .btn-danger {
-    @apply btn bg-dead-bg text-dead-fg hover:bg-red-900;
-  }
-  .input {
-    @apply w-full bg-canvas border border-slate-700 rounded-md px-3 py-2 text-sm text-slate-200;
-    @apply placeholder:text-slate-500 focus:outline-none focus:border-slate-600 focus:ring-1 focus:ring-slate-600;
-  }
-  .modal-overlay {
-    @apply fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4;
-  }
-  .modal-content {
-    @apply bg-panel border border-slate-700 rounded-xl shadow-2xl w-full max-w-3xl max-h-[85vh] overflow-hidden flex flex-col;
-  }
+/* Native dark-mode select options (Windows browser contrast safety) */
+select option {
+  background-color: hsl(240 10% 6.5%);
+  color: hsl(0 0% 98%);
 }
 
 @keyframes pulse-live {
   0%, 100% { opacity: 1; }
-  50% { opacity: 0.3; }
+  50% { opacity: 0.35; }
 }
+
 .pulse-live {
   animation: pulse-live 1.5s ease-in-out infinite;
+}
+
+/* Temporary compatibility classes for components not yet migrated in Step 3.2-3.5 */
+@layer components {
+  .btn {
+    @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-40 disabled:cursor-not-allowed;
+  }
+  .btn-primary {
+    @apply btn bg-primary text-primary-foreground hover:bg-primary/90;
+  }
+  .btn-ghost {
+    @apply btn text-muted-foreground hover:text-foreground hover:bg-accent;
+  }
+  .btn-danger {
+    @apply btn bg-destructive/15 text-red-400 hover:bg-destructive/25;
+  }
+  .input {
+    @apply w-full bg-background border border-input rounded-md px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring;
+  }
+  .modal-overlay {
+    @apply fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4;
+  }
+  .modal-content {
+    @apply bg-card border border-border rounded-lg w-full max-w-3xl max-h-[85vh] overflow-hidden flex flex-col;
+  }
 }
