@@ -11,6 +11,7 @@
 - **12-League Live Sports Schedule**: ตารางการแข่งขันกีฬาสดอัตโนมัติครอบคลุม 12 ลีกหลัก (EPL, UCL, LaLiga, Bundesliga, Serie A, UEL, UFC, F1, NBA, NFL, Tennis, Golf) พร้อมจับคู่ช่องถ่ายทอดสดอัตโนมัติ
 - **Built-in `hls.js` Web Player**: เล่นสตรีม HLS ได้โดยตรงบนเบราว์เซอร์ทันทีโดยไม่ต้องติดตั้งโปรแกรมเสริม พร้อมปรับระดับความคมชัดและสถานะบัฟเฟอร์
 - **Ace Stream Auto-Failover & Prober**: ทดสอบความเสถียรของแต่ละ Stream ID (ความเร็ว, peers, startup latency) ให้คะแนนอัตโนมัติ และสลับไปยังสำรอง (Auto-Failover / Auto-Promote) เมื่อช่องหลักมีปัญหา
+- **Flexible Control Room Workspace**: สลับมุมมองระหว่างการ์ด (Card Grid) และรายการกะทัดรัด (Compact List), แสดงแถบ `LIVE` บนช่องที่มีแมตช์กำลังแข่ง, แก้ไขหมวดหมู่/โลโก้รายช่อง และซ่อนช่องถาวรพร้อมระบบกู้คืนในหน้าตั้งค่า
 - **shadcn/ui Zinc Dark UI**: อินเทอร์เฟซโทนมืดแบบโมเดิร์น ออกแบบด้วย React, Tailwind CSS และ Radix UI เน้นความคมชัดและใช้งานง่ายทั้งบนเดสก์ท็อปและหน้าจอขนาดเล็ก
 
 ---
@@ -59,11 +60,14 @@ npm run build && npm start
 | --- | --- |
 | `npm run dev` | รัน Backend (`server/index.mjs`) และ Vite Dev Server พร้อมกัน |
 | `npm run build` | ตรวจสอบ TypeScript (`tsc --noEmit`) และ Build ไฟล์ Production ไปยัง `dist/` |
+| `npm run preview` | พรีวิวไฟล์ Production ที่ Build แล้วผ่าน `vite preview` |
 | `npm start` | รันเซิร์ฟเวอร์ Backend (`node server/index.mjs`) |
 | `npm run typecheck` | ตรวจสอบ TypeScript ทั้งโปรเจกต์โดยไม่สร้างไฟล์ |
-| `npm run test:unit` | รัน Unit Tests สำหรับตรรกะจัดหมวดหมู่, จัดเกรด และทำความสะอาดชื่อช่อง |
-| `npm run test:e2e:api` | รัน Backend E2E API Tests กับ Mock Source & Mock Ace Stream Engine |
-| `npm test` | รันชุดตรวจสอบทั้งหมด (`typecheck` + `test:unit` + `test:e2e:api`) |
+| `npm run test:unit` | รัน Unit Tests (26 ชุดตรวจสอบตรรกะจัดหมวดหมู่, จัดเกรด, reducer และ time helpers) |
+| `npm run test:e2e:api` | รัน Backend E2E API Tests (100 checks) กับ Mock Source, Mock Schedule & Mock Ace Stream Engine |
+| `npm run test:e2e:ui` | รัน Browser UI & Responsive E2E Tests (Playwright 14 journeys, 106 checks; ต้องรัน `npm run build` ก่อน) |
+| `npm run test:e2e:live` | รัน Live Internet Smoke Suite แบบ Read-Only ตรวจสอบ Presets, ตารางแข่ง 12 ลีก และ Discover จริง |
+| `npm test` | รันชุดตรวจสอบทั้งหมด (`typecheck` + `test:unit` + `test:e2e:api` + `test:e2e:ui`) |
 
 ---
 
@@ -94,8 +98,8 @@ acedeck/
 │   ├── hooks/                  # Custom hooks (persistence, engine polling, sync, probe queue, playback, filter, shortcuts, toast)
 │   ├── utils/                  # M3U builder, parser, curation, channel import & filter/sort selectors
 │   └── components/             # UI Components
-│       ├── layout/             # App shell (SidebarNav, TopHeader, KpiStrip, ChannelFilterToolbar, ChannelGrid, ToastBanner)
-│       ├── channel-card/       # Sub-components & stream action hook สำหรับ ChannelCard.tsx
+│       ├── layout/             # App shell (SidebarNav, TopHeader, WorkspaceHeader, ChannelFilterToolbar, ChannelGrid, ToastBanner)
+│       ├── channel-card/       # Sub-components, ChannelListRow & stream action hook สำหรับ ChannelCard.tsx
 │       ├── schedule/           # Sub-components & ICT time helpers สำหรับ SchedulePanel.tsx
 │       ├── sources/            # Tab components สำหรับ SourcesModal.tsx
 │       ├── ui/                 # shadcn/ui + Radix UI primitives

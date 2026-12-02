@@ -34,6 +34,13 @@ const ID_PLAYER_500    = '8899001122334455667788990011223344556677'; // prefligh
 const ID_SLOW          = '9900112233445566778899001122334455667788'; // slow M3U channel
 const ID_KW_FAST1      = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'; // multi-kw fast1
 const ID_KW_FAST2      = 'b2c3d4e5f60718293a4b5c6d7e8f901234567890'; // multi-kw fast2
+const ID_NO_PLAYERS    = 'c3d4e5f60718293a4b5c6d7e8f90123456789012'; // get_available_players returns []
+const ID_OPEN_ERR_JSON = 'd4e5f60718293a4b5c6d7e8f9012345678901234'; // open_in_player returns 200 { error }
+
+// ── Mock Source State ──
+const sourceState = {
+  discoverFail: false,
+};
 
 // ── State ──
 let backendProcess = null;
@@ -162,6 +169,11 @@ acestream://${ID_SLOW}
           res.end(JSON.stringify([]));
         }
       } else if (req.url.startsWith('/acestream-api-mock')) {
+        if (sourceState.discoverFail) {
+          res.writeHead(502, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Upstream discover failure' }));
+          return;
+        }
         // Mock Ace Stream API JSON response (also used by POST /api/discover)
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify([
@@ -170,6 +182,49 @@ acestream://${ID_SLOW}
           { content_id: 'ccdd11223344556677889900aabbccdd11223344', name: 'Adult 18+ XXX', categories: ['Adult'], availability: 0.9 },
           { content_id: ID_M3U_4, name: 'beIN SPORTS 1 HD (via API)', categories: ['Sports'], availability: 0.95 }, // duplicate
         ]));
+      } else if (url.pathname === '/espn/soccer/eng.1/scoreboard') {
+        const soonIso = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          events: [
+            {
+              id: 'epl-101',
+              date: soonIso,
+              name: 'Liverpool vs Arsenal',
+              competitions: [{
+                date: soonIso,
+                competitors: [
+                  { homeAway: 'home', team: { shortDisplayName: 'Liverpool', abbreviation: 'LIV' } },
+                  { homeAway: 'away', team: { shortDisplayName: 'Arsenal', abbreviation: 'ARS' } },
+                ],
+                status: { type: { state: 'pre', shortDetail: 'Upcoming' } },
+                broadcasts: [{ names: ['Sky Sports Premier League'] }],
+              }],
+            },
+          ],
+        }));
+      } else if (url.pathname.startsWith('/espn/')) {
+        // Other ESPN leagues (including racing/f1) return empty so Jolpi F1 fallback triggers
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ events: [] }));
+      } else if (url.pathname === '/jolpi-f1') {
+        const tomorrow = new Date(Date.now() + 24 * 3600 * 1000);
+        const raceDate = tomorrow.toISOString().slice(0, 10);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          MRData: {
+            RaceTable: {
+              Races: [
+                {
+                  round: '7',
+                  raceName: 'Monaco Grand Prix',
+                  date: raceDate,
+                  time: '14:00:00Z',
+                },
+              ],
+            },
+          },
+        }));
       } else if (url.pathname === '/hls-playlist.m3u8') {
         // Mock HLS playlist for probe test
         res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
@@ -213,9 +268,11 @@ function createMockEngineServer() {
         const cid = params.get('content_id') || params.get('infohash') || '';
 
         if (method === 'get_available_players') {
-          const players = cid === ID_PLAYER_500
-            ? [{ id: 'p1', name: 'Ace Player HD' }]
-            : [{ id: 'p1', name: 'Ace Player HD' }, { id: 'p2', name: 'VLC' }];
+          const players = cid === ID_NO_PLAYERS
+            ? []
+            : cid === ID_PLAYER_500
+              ? [{ id: 'p1', name: 'Ace Player HD' }]
+              : [{ id: 'p1', name: 'Ace Player HD' }, { id: 'p2', name: 'VLC' }];
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ result: { players } }));
           return;
@@ -233,6 +290,12 @@ function createMockEngineServer() {
           if (cid === ID_PLAYER_500) {
             res.writeHead(500, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Internal player launch error' }));
+            return;
+          }
+
+          if (cid === ID_OPEN_ERR_JSON) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'failed to open stream in player' }));
             return;
           }
 
@@ -383,6 +446,8 @@ function startBackend() {
       ACEDECK_PORT: String(BACKEND_PORT),
       ACEDECK_DATA_DIR: tempDataDir,
       ACEDECK_DISCOVER_API_URL: `${MOCK_SOURCE_URL}/acestream-api-mock`,
+      ACEDECK_ESPN_BASE_URL: `${MOCK_SOURCE_URL}/espn`,
+      ACEDECK_JOLPI_F1_URL: `${MOCK_SOURCE_URL}/jolpi-f1`,
     };
 
     backendProcess = spawn('node', ['server/index.mjs'], {
@@ -869,6 +934,28 @@ async function testEnginePlay() {
     invalidPlay.status === 400 && invalidPlay.data.ok === false,
     'POST /api/engine/play rejects invalid CID with HTTP 400',
     `status=${invalidPlay.status}, ok=${invalidPlay.data.ok}`
+  );
+
+  // 6. Empty players list returns { ok: false, error: 'No players available' }
+  const noPlayersPlay = await fetchJSON(`${BACKEND_URL}/api/engine/play`, {
+    method: 'POST',
+    body: JSON.stringify({ cid: ID_NO_PLAYERS, streamKind: 'content_id' }),
+  });
+  assert(
+    noPlayersPlay.status === 200 && noPlayersPlay.data.ok === false && /No players available/i.test(noPlayersPlay.data.error || ''),
+    'ID_NO_PLAYERS returns { ok: false, error: No players available }',
+    `ok=${noPlayersPlay.data.ok}, error=${noPlayersPlay.data.error}`
+  );
+
+  // 7. open_in_player HTTP 200 with JSON { error } returns { ok: false, dead: true }
+  const errJsonPlay = await fetchJSON(`${BACKEND_URL}/api/engine/play`, {
+    method: 'POST',
+    body: JSON.stringify({ cid: ID_OPEN_ERR_JSON, streamKind: 'content_id' }),
+  });
+  assert(
+    errJsonPlay.status === 200 && errJsonPlay.data.ok === false && errJsonPlay.data.dead === true,
+    'ID_OPEN_ERR_JSON returns { ok: false, dead: true } on JSON error payload',
+    `ok=${errJsonPlay.data.ok}, dead=${errJsonPlay.data.dead}, error=${errJsonPlay.data.error}`
   );
 }
 
@@ -1402,6 +1489,146 @@ async function testHiddenChannelsBlocklist() {
   );
 }
 
+async function testScheduleSync() {
+  console.log('\n── Test: POST /api/schedule/sync (ESPN + Jolpi F1 + Manual Preservation) ──');
+
+  const store = (await fetchJSON(`${BACKEND_URL}/api/store`)).data;
+  const manualStart = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  store.schedule = [
+    {
+      id: 'manual-keep-1',
+      title: 'Manual Preserved Match',
+      competition: 'Custom Cup',
+      league: 'EPL',
+      startTime: manualStart,
+      endTime: null,
+      linkedChannels: [],
+      source: 'manual',
+      origin: 'manual',
+    },
+  ];
+  await fetchJSON(`${BACKEND_URL}/api/store`, { method: 'POST', body: JSON.stringify(store) });
+
+  const { status, data } = await fetchJSON(`${BACKEND_URL}/api/schedule/sync`, { method: 'POST' });
+  assert(status === 200, 'POST /api/schedule/sync returns HTTP 200', `status=${status}`);
+  assert(Array.isArray(data.events) && Array.isArray(data.feedResults), 'Schedule sync returns events and feedResults arrays');
+
+  const hasManual = data.events.some(ev => ev.id === 'manual-keep-1');
+  assert(hasManual, 'Schedule sync preserves existing manual events');
+
+  const eplEvent = data.events.find(ev => ev.id === 'auto-epl-epl-101');
+  assert(
+    Boolean(eplEvent && eplEvent.origin === 'auto' && eplEvent.league === 'EPL'),
+    'Schedule sync fetches and parses mock ESPN EPL event',
+    `title=${eplEvent?.title}`
+  );
+  assert(
+    Boolean(eplEvent && Array.isArray(eplEvent.linkedChannels) && eplEvent.linkedChannels.length > 0),
+    'Schedule sync auto-links EPL event to matching library channels',
+    `linked=${JSON.stringify(eplEvent?.linkedChannels)}`
+  );
+
+  const f1Event = data.events.find(ev => ev.id === 'auto-f1-r7-race');
+  assert(
+    Boolean(f1Event && f1Event.league === 'F1' && /Monaco Grand Prix/i.test(f1Event.title)),
+    'Schedule sync falls back to mock Jolpi F1 when ESPN F1 is empty',
+    `title=${f1Event?.title}`
+  );
+  assert(
+    Boolean(f1Event && Array.isArray(f1Event.linkedChannels) && f1Event.linkedChannels.length > 0),
+    'Schedule sync auto-links Jolpi F1 event to Sky Sports F1',
+    `linked=${JSON.stringify(f1Event?.linkedChannels)}`
+  );
+
+  // Verify chronological ordering
+  const times = data.events.map(ev => new Date(ev.startTime).getTime());
+  const sortedChrono = times.every((t, i) => i === 0 || t >= times[i - 1]);
+  assert(sortedChrono, 'Schedule sync sorts merged events chronologically');
+}
+
+async function testDiscoverEdgeCases() {
+  console.log('\n── Test: POST /api/discover Edge Cases (Length Limit, Library Origin, liveError Degradation) ──');
+
+  // 1. Query > 80 chars -> HTTP 400
+  const longRes = await fetchJSON(`${BACKEND_URL}/api/discover`, {
+    method: 'POST',
+    body: JSON.stringify({ query: 'a'.repeat(81) }),
+  });
+  assert(longRes.status === 400, 'POST /api/discover rejects >80-char query with HTTP 400', `status=${longRes.status}`);
+
+  // 2. Local library match returns origin: 'library' and inLibrary: true
+  const libRes = await fetchJSON(`${BACKEND_URL}/api/discover`, {
+    method: 'POST',
+    body: JSON.stringify({ query: 'Sky Sports' }),
+  });
+  const libSky = (libRes.data.results || []).find(r => /Sky Sports/i.test(r.name));
+  assert(
+    libRes.status === 200 && Boolean(libSky && libSky.origin === 'library' && libSky.inLibrary === true),
+    'POST /api/discover returns local library channels with origin=library',
+    `origin=${libSky?.origin}, inLibrary=${libSky?.inLibrary}`
+  );
+
+  // 3. Remote API failure degrades gracefully: returns local library matches + non-empty liveError
+  sourceState.discoverFail = true;
+  try {
+    const degRes = await fetchJSON(`${BACKEND_URL}/api/discover`, {
+      method: 'POST',
+      body: JSON.stringify({ query: 'Sky Sports' }),
+    });
+    const degSky = (degRes.data.results || []).find(r => /Sky Sports/i.test(r.name));
+    assert(
+      degRes.status === 200 &&
+      typeof degRes.data.liveError === 'string' && degRes.data.liveError.length > 0 &&
+      Boolean(degSky && degSky.origin === 'library'),
+      'POST /api/discover degrades gracefully with liveError while returning local library matches',
+      `liveError="${degRes.data.liveError}", count=${degRes.data.results?.length}`
+    );
+  } finally {
+    sourceState.discoverFail = false;
+  }
+}
+
+async function testCurateKeepJunkAndRelink() {
+  console.log('\n── Test: POST /api/store/curate (purgeJunk: false & Schedule Re-link) ──');
+
+  const store = (await fetchJSON(`${BACKEND_URL}/api/store`)).data;
+  store.channels['adult-keep-check'] = {
+    canonicalName: 'Adult 18+ Keep Check',
+    category: 'international',
+    favorite: false,
+    manualCategory: null,
+    ids: [{
+      cid: '4444444444444444444444444444444444444444',
+      streamUrl: null,
+      protocol: 'acestream',
+      originalName: 'Adult 18+ Keep Check',
+      qualityTags: [],
+      tags: [],
+      sources: ['src-m3u'],
+      isPrimary: true,
+      isPinned: false,
+      lastProbe: null,
+    }],
+  };
+  await fetchJSON(`${BACKEND_URL}/api/store`, { method: 'POST', body: JSON.stringify(store) });
+
+  const keepRes = await fetchJSON(`${BACKEND_URL}/api/store/curate`, {
+    method: 'POST',
+    body: JSON.stringify({ purgeJunk: false }),
+  });
+  const keptJunk = keepRes.data.channels?.['adult-keep-check'];
+  assert(
+    keepRes.status === 200 && Boolean(keptJunk) && keptJunk.tier === 'junk' && keepRes.data.stats?.purged === 0,
+    'POST /api/store/curate with purgeJunk=false retains junk channel tagged tier=junk',
+    `tier=${keptJunk?.tier}, purged=${keepRes.data.stats?.purged}`
+  );
+  assert(
+    Array.isArray(keepRes.data.schedule) && keepRes.data.schedule.length > 0,
+    'POST /api/store/curate returns re-linked schedule array',
+    `scheduleCount=${keepRes.data.schedule?.length}`
+  );
+}
+
 // ══════════════════════════════════════════════════════════════
 //  MAIN
 // ══════════════════════════════════════════════════════════════
@@ -1442,6 +1669,9 @@ async function main() {
     await testConcurrencyAndMultiKeyword();
     await testContentTypeCsrfAndStaticServing();
     await testHiddenChannelsBlocklist();
+    await testScheduleSync();
+    await testDiscoverEdgeCases();
+    await testCurateKeepJunkAndRelink();
     await testDiskMigrationAndCorruptRecovery();
 
     // ── Report ──

@@ -141,7 +141,8 @@ export async function fetchAllSchedules(channels = {}) {
 }
 
 async function fetchESPNFeed(feed, range) {
-  const baseUrl = `https://site.api.espn.com/apis/site/v2/sports/${feed.path}/scoreboard`;
+  const espnRoot = (process.env.ACEDECK_ESPN_BASE_URL || 'https://site.api.espn.com/apis/site/v2/sports').replace(/\/+$/, '');
+  const baseUrl = `${espnRoot}/${feed.path}/scoreboard`;
   const urlsToTry = [`${baseUrl}?dates=${range}`, baseUrl];
 
   let res = null;
@@ -653,8 +654,9 @@ function parseGolfEvent(ev, feed) {
 }
 
 async function fetchJolpiF1Fallback() {
+  const jolpiUrl = process.env.ACEDECK_JOLPI_F1_URL || 'https://api.jolpi.ca/ergast/f1/current.json';
   const res = await fetchWithTimeout(
-    'https://api.jolpi.ca/ergast/f1/current.json',
+    jolpiUrl,
     { headers: { 'User-Agent': BROWSER_UA, 'Accept': 'application/json' } },
     FEED_TIMEOUT_MS
   );

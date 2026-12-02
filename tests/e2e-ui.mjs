@@ -184,14 +184,80 @@ ${MOCK_SOURCE_URL}/seg.ts
         return;
       }
 
+      if (path === '/logo.png') {
+        const png1x1 = Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+          'base64'
+        );
+        res.writeHead(200, { ...corsHeaders, 'Content-Type': 'image/png', 'Content-Length': String(png1x1.length) });
+        res.end(png1x1);
+        return;
+      }
+
       if (path === '/discover-api') {
+        const q = (url.searchParams.get('query') || '').toLowerCase();
         res.writeHead(200, { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+        if (q.includes('zzzzempty')) {
+          res.end(JSON.stringify([]));
+          return;
+        }
         res.end(JSON.stringify([
           { content_id: ID_DISCOVER_UFC, name: 'UFC 310 Live', categories: ['Sports'], availability: 0.92 },
           { content_id: ID_DISCOVER_BOXING, name: 'Boxing Championship', categories: ['Sports'], availability: 0.85 },
           { content_id: ID_DISCOVER_HBO, name: 'HBO Cinema', categories: ['Movies'], availability: 0.80 },
           { content_id: ID_DISCOVER_JUNK, name: 'Adult 18+ Junk', categories: ['Adult'], availability: 0.95 },
         ]));
+        return;
+      }
+
+      if (path === '/espn/soccer/eng.1/scoreboard') {
+        const soonIso = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
+        res.writeHead(200, { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({
+          events: [
+            {
+              id: 'ui-epl-202',
+              date: soonIso,
+              name: 'Man City vs Liverpool',
+              competitions: [{
+                date: soonIso,
+                competitors: [
+                  { homeAway: 'home', team: { shortDisplayName: 'Man City', abbreviation: 'MCI' } },
+                  { homeAway: 'away', team: { shortDisplayName: 'Liverpool', abbreviation: 'LIV' } },
+                ],
+                status: { type: { state: 'pre', shortDetail: 'Upcoming' } },
+                broadcasts: [{ names: ['Sky Sports Premier League'] }],
+              }],
+            },
+          ],
+        }));
+        return;
+      }
+
+      if (path.startsWith('/espn/')) {
+        res.writeHead(200, { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ events: [] }));
+        return;
+      }
+
+      if (path === '/jolpi-f1') {
+        const tomorrow = new Date(Date.now() + 24 * 3600 * 1000);
+        const raceDate = tomorrow.toISOString().slice(0, 10);
+        res.writeHead(200, { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({
+          MRData: {
+            RaceTable: {
+              Races: [
+                {
+                  round: '9',
+                  raceName: 'Silverstone Grand Prix',
+                  date: raceDate,
+                  time: '14:00:00Z',
+                },
+              ],
+            },
+          },
+        }));
         return;
       }
 
@@ -378,6 +444,8 @@ function startBackend() {
       ACEDECK_PORT: String(APP_PORT),
       ACEDECK_DATA_DIR: TEMP_DATA_DIR,
       ACEDECK_DISCOVER_API_URL: `${MOCK_SOURCE_URL}/discover-api`,
+      ACEDECK_ESPN_BASE_URL: `${MOCK_SOURCE_URL}/espn`,
+      ACEDECK_JOLPI_F1_URL: `${MOCK_SOURCE_URL}/jolpi-f1`,
     };
 
     backendProcess = spawn('node', ['server/index.mjs'], {
@@ -713,7 +781,10 @@ async function testJourney2CategoriesAndFilters(page) {
   const sortSelect = page.locator('select[aria-label="เรียงลำดับช่อง"]');
   await sortSelect.selectOption('name');
   const namesOrder = await page.locator('main .grid > div h3').allTextContents();
-  const expectedNamesOrder = [...namesOrder].sort((a, b) => a.localeCompare(b));
+  const expectedNamesOrder = await page.evaluate(
+    (names) => [...names].sort((a, b) => a.localeCompare(b)),
+    namesOrder
+  );
   const sortedByName = namesOrder.length > 0 && namesOrder.every((n, i) => n === expectedNamesOrder[i]);
   record(sortedByName, 'J2.15 Sort by name orders cards alphabetically', `first="${namesOrder[0]}"`);
 
@@ -1588,6 +1659,352 @@ async function testJourney11UpgradedUiFeatures(page) {
 }
 
 // ══════════════════════════════════════════════════════════════
+//  JOURNEY 12: SOURCES MODAL FULL ACTIONS (RAW PASTE, CONTROLS, EXPORT/IMPORT)
+// ══════════════════════════════════════════════════════════════
+
+async function testJourney12SourcesFullActions(page) {
+  console.log('\n── Journey 12: Sources Modal Full Actions (Raw Paste, Source Controls, Export/Import) ──');
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const sidebar = getDesktopSidebar(page);
+  await sidebar.locator('button[aria-label="แหล่งข้อมูล"]').click();
+
+  const sourcesDialog = page.locator('[role="dialog"]', { hasText: 'จัดการแหล่งข้อมูล' });
+  await sourcesDialog.waitFor({ state: 'visible', timeout: 5000 });
+
+  // J12.1: Raw Paste Tab — invalid text warning -> valid CID paste -> preview -> import
+  await sourcesDialog.getByRole('tab', { name: 'วาง ID' }).click();
+  const rawTextarea = sourcesDialog.locator('#raw-paste-input');
+  await rawTextarea.fill('no valid hex id here');
+  const invalidPasteWarn = await isVisibleSafe(
+    sourcesDialog.getByText('ไม่พบ Content ID (40 ตัวอักษรฐาน 16) ในข้อความที่วาง'),
+    3000
+  );
+
+  const RAW_PASTE_CID = 'f0e1d2c3b4a5968778695a4b3c2d1e0f12345678';
+  await rawTextarea.fill(`beIN SPORTS 3 - ${RAW_PASTE_CID}`);
+  const previewOk = await isVisibleSafe(sourcesDialog.getByText('พบทั้งหมด 1 รายการ'), 3000);
+  await sourcesDialog.getByRole('button', { name: 'นำเข้า 1 รายการ' }).click();
+  await waitHidden(sourcesDialog, 5000);
+
+  const pastedCardVisible = await isVisibleSafe(getCardByName(page, 'beIN SPORTS 3'), 5000);
+  record(
+    invalidPasteWarn && previewOk && pastedCardVisible,
+    'J12.1 Raw Paste tab validates input, previews CID, and imports beIN SPORTS 3'
+  );
+
+  // Reopen SourcesModal for SourcesListTab controls
+  await sidebar.locator('button[aria-label="แหล่งข้อมูล"]').click();
+  await sourcesDialog.waitFor({ state: 'visible', timeout: 5000 });
+
+  // J12.2: Toggle source switch off -> Sync All disabled -> toggle back on -> Single source sync
+  const toggleSwitch = sourcesDialog.locator('button[aria-label="เปิดหรือปิดแหล่งข้อมูล Mock M3U Source"]');
+  await toggleSwitch.click();
+  const syncAllDisabled = await sourcesDialog.getByRole('button', { name: 'ซิงค์ทั้งหมด' }).isDisabled();
+  await toggleSwitch.click();
+  const syncAllReEnabled = !(await sourcesDialog.getByRole('button', { name: 'ซิงค์ทั้งหมด' }).isDisabled());
+
+  await sourcesDialog.locator('button[aria-label="ซิงค์ Mock M3U Source"]').click();
+  const singleSyncToast = await isVisibleSafe(
+    page.locator('[role="status"]').filter({ hasText: 'ซิงค์สำเร็จ (พบ' }),
+    10000
+  );
+  record(
+    syncAllDisabled && syncAllReEnabled && singleSyncToast,
+    'J12.2 Source toggle disables/enables Sync All and single-source sync succeeds',
+    `disabled=${syncAllDisabled}, reEnabled=${syncAllReEnabled}, toast=${singleSyncToast}`
+  );
+
+  // J12.3: Add temporary secondary source & two-step delete it
+  await sourcesDialog.getByRole('tab', { name: 'เพิ่มใหม่' }).click();
+  await sourcesDialog.locator('#src-name').fill('Temp Delete Source');
+  await sourcesDialog.locator('#src-url').fill(`${MOCK_SOURCE_URL}/live.m3u8`);
+  await sourcesDialog.getByRole('button', { name: 'บันทึกแหล่งข้อมูล' }).click();
+  const tempAdded = await isVisibleSafe(sourcesDialog.getByText('Temp Delete Source'), 4000);
+
+  await sourcesDialog.locator('button[aria-label="ลบ Temp Delete Source"]').click();
+  const confirmDelSrcBtn = sourcesDialog.locator('button[aria-label="ยืนยันลบแหล่งข้อมูล"]');
+  const step1DelVisible = await isVisibleSafe(confirmDelSrcBtn, 3000);
+  await confirmDelSrcBtn.click();
+  await waitHidden(sourcesDialog.getByText('Temp Delete Source'), 4000);
+  const tempDeleted = (await sourcesDialog.getByText('Temp Delete Source').count()) === 0;
+  record(
+    tempAdded && step1DelVisible && tempDeleted,
+    'J12.3 Two-step delete removes secondary source cleanly'
+  );
+
+  // J12.4: Two-step Purge Junk in SourcesListTab
+  await sourcesDialog.getByRole('button', { name: 'ล้างช่องขยะ' }).click();
+  const confirmPurgeBtn = sourcesDialog.getByRole('button', { name: 'ยืนยัน', exact: true });
+  const purgePromptVisible = await isVisibleSafe(confirmPurgeBtn, 3000);
+  await confirmPurgeBtn.click();
+  const purgeDoneMsg = await isVisibleSafe(sourcesDialog.getByText(/ล้างช่องขยะ \d+ ช่องเรียบร้อย/), 6000);
+  record(
+    purgePromptVisible && purgeDoneMsg,
+    'J12.4 Two-step ล้างช่องขยะ purges junk channels and shows summary banner'
+  );
+
+  // J12.5: BackupExportTab — Export M3U & Export JSON downloads
+  await sourcesDialog.getByRole('tab', { name: 'สำรองและส่งออก' }).click();
+
+  const [m3uDownload] = await Promise.all([
+    page.waitForEvent('download', { timeout: 5000 }),
+    sourcesDialog.getByRole('button', { name: /ส่งออก [1-9]\d* ช่องลื่นไหล \(\.m3u\)/ }).click(),
+  ]);
+  const [jsonDownload] = await Promise.all([
+    page.waitForEvent('download', { timeout: 5000 }),
+    sourcesDialog.getByRole('button', { name: 'ดาวน์โหลดไฟล์สำรอง (.json)' }).click(),
+  ]);
+  record(
+    m3uDownload.suggestedFilename().endsWith('.m3u') && jsonDownload.suggestedFilename().endsWith('.json'),
+    'J12.5 Export M3U and Export JSON trigger expected file downloads',
+    `m3u=${m3uDownload.suggestedFilename()}, json=${jsonDownload.suggestedFilename()}`
+  );
+
+  // J12.6: JSON Import — invalid JSON error + valid JSON two-step confirm (and cancel)
+  const importBtn = sourcesDialog.getByRole('button', { name: 'นำเข้าจากไฟล์สำรอง' });
+  const [badChooser] = await Promise.all([
+    page.waitForEvent('filechooser', { timeout: 5000 }),
+    importBtn.click(),
+  ]);
+  await badChooser.setFiles({
+    name: 'bad.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from('{not-valid-json', 'utf-8'),
+  });
+  const badJsonErr = await isVisibleSafe(
+    sourcesDialog.getByText('ไม่สามารถอ่านไฟล์ JSON ได้ กรุณาตรวจสอบไฟล์'),
+    3000
+  );
+
+  const validBackupPayload = JSON.stringify({
+    settings: { engineHost: '127.0.0.1', enginePort: MOCK_ENGINE_PORT, probeDurationSec: 6, autoPromote: true },
+    sources: [],
+    channels: {},
+    schedule: [],
+  });
+  const [goodChooser] = await Promise.all([
+    page.waitForEvent('filechooser', { timeout: 5000 }),
+    importBtn.click(),
+  ]);
+  await goodChooser.setFiles({
+    name: 'valid-backup.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(validBackupPayload, 'utf-8'),
+  });
+  const confirmImportBtn = sourcesDialog.getByRole('button', { name: 'ยืนยันนำเข้าข้อมูล' });
+  const importConfirmShown = await isVisibleSafe(confirmImportBtn, 3000);
+  await sourcesDialog.getByRole('button', { name: 'ยกเลิก' }).click();
+  await waitHidden(confirmImportBtn, 3000);
+
+  record(
+    badJsonErr && importConfirmShown,
+    'J12.6 JSON Import rejects malformed file and prompts two-step confirmation for valid backup'
+  );
+
+  await page.keyboard.press('Escape');
+  await waitHidden(sourcesDialog, 4000);
+}
+
+// ══════════════════════════════════════════════════════════════
+//  JOURNEY 13: CHANNEL CARD BACKUPS, LOGO/UNPIN/VLC & LIST VIEW ACTIONS
+// ══════════════════════════════════════════════════════════════
+
+async function testJourney13CardBackupsAndListView(page) {
+  console.log('\n── Journey 13: Channel Card Backups, Logo/Unpin/VLC & List View Actions ──');
+
+  // J13.1: Expand backups on ONE Lumpinee มวยไทย -> promote backup -> verify primary swaps
+  const oneCard = getCardByName(page, 'ONE Lumpinee มวยไทย');
+  await oneCard.scrollIntoViewIfNeeded();
+  const primaryBeforePromote = (await oneCard.textContent()) || '';
+  const hasOkPrimary = primaryBeforePromote.includes(ID_FAILOVER_OK.slice(0, 10));
+
+  const backupsToggle = oneCard.getByRole('button', { name: /ลิงก์สำรอง \(1\)/ });
+  await backupsToggle.click();
+  const promoteBtn = oneCard.locator('button[aria-label="ตั้งเป็นลิงก์หลัก"]');
+  const backupRowVisible = await isVisibleSafe(promoteBtn, 3000);
+  await promoteBtn.click();
+
+  const primaryAfterPromote = (await oneCard.textContent()) || '';
+  const swappedToOther =
+    hasOkPrimary && primaryAfterPromote.includes(ID_FAILOVER_DEAD.slice(0, 10));
+  // Promote working link back so card stays healthy
+  await oneCard.locator('button[aria-label="ตั้งเป็นลิงก์หลัก"]').click();
+  record(
+    backupRowVisible && swappedToOther,
+    'J13.1 Expanding ลิงก์สำรอง and clicking ตั้งเป็นลิงก์หลัก swaps primary CID'
+  );
+
+  // J13.2: Unpin primary, save valid custom logo URL, clear custom logo, download VLC .m3u
+  const skyCard = getCardByName(page, 'Sky Sports Premier League');
+  await skyCard.scrollIntoViewIfNeeded();
+
+  // Unpin primary (was pinned in J3.4)
+  await skyCard.locator('button[aria-label="ตัวเลือกเพิ่มเติม"]').click();
+  const unpinItem = page.getByRole('menuitem', { name: 'ยกเลิกปักหมุดหลัก' });
+  await unpinItem.waitFor({ state: 'visible', timeout: 4000 });
+  await unpinItem.click();
+  await waitHidden(page.locator('[role="menu"]'), 4000);
+  const unpinnedOk = (await skyCard.getByText('ปักหมุด').count()) === 0;
+
+  // Save valid logo URL then clear it
+  await skyCard.locator('button[aria-label="ตัวเลือกเพิ่มเติม"]').click();
+  await page.getByRole('menuitem', { name: 'แก้ไขโลโก้ช่อง' }).click();
+  await waitHidden(page.locator('[role="menu"]'), 4000);
+  const logoInput = skyCard.locator('input[placeholder*="วาง URL โลโก้"]');
+  await logoInput.fill(`${MOCK_SOURCE_URL}/logo.png`);
+  await skyCard.getByRole('button', { name: 'บันทึก' }).click();
+  await waitHidden(logoInput, 3000);
+
+  await skyCard.locator('button[aria-label="ตัวเลือกเพิ่มเติม"]').click();
+  await page.getByRole('menuitem', { name: 'แก้ไขโลโก้ช่อง' }).click();
+  await waitHidden(page.locator('[role="menu"]'), 4000);
+  const clearLogoBtn = skyCard.getByRole('button', { name: 'ลบ', exact: true });
+  const clearLogoVisible = await isVisibleSafe(clearLogoBtn, 3000);
+  if (clearLogoVisible) {
+    await clearLogoBtn.click();
+    await waitHidden(logoInput, 3000);
+  }
+
+  // VLC .m3u download button on card
+  const [vlcCardDl] = await Promise.all([
+    page.waitForEvent('download', { timeout: 5000 }),
+    skyCard.getByRole('button', { name: 'VLC' }).click(),
+  ]);
+  record(
+    unpinnedOk && clearLogoVisible && vlcCardDl.suggestedFilename().endsWith('.m3u'),
+    'J13.2 Card unpin, valid custom logo save/clear, and VLC .m3u download work cleanly',
+    `vlcFile=${vlcCardDl.suggestedFilename()}`
+  );
+
+  // J13.3: Playing card sets ล่าสุด badge, visible in both Card Grid and Compact List View
+  await skyCard.getByRole('button', { name: 'เล่น' }).click();
+  const lastPlayedBadgeCard = await isVisibleSafe(skyCard.getByText('ล่าสุด', { exact: true }), 5000);
+
+  await page.locator('button[aria-label="มุมมองรายการกะทัดรัด"]').click();
+  const listRowSky = page.locator('main > div > div').filter({
+    has: page.locator('h3', { hasText: /^Sky Sports Premier League$/ }),
+  }).first();
+  const lastPlayedInList = await isVisibleSafe(listRowSky.getByText('ล่าสุด', { exact: true }), 4000);
+
+  // Expand backups inside Compact List View on ONE Lumpinee มวยไทย
+  const listRowOne = page.locator('main > div > div').filter({
+    has: page.locator('h3', { hasText: /^ONE Lumpinee มวยไทย$/ }),
+  }).first();
+  await listRowOne.locator('button', { hasText: '+1' }).click();
+  const listBackupVisible = await isVisibleSafe(listRowOne.locator('button[aria-label="ตั้งเป็นลิงก์หลัก"]'), 3000);
+
+  await page.locator('button[aria-label="มุมมองการ์ด"]').click();
+  record(
+    lastPlayedBadgeCard && lastPlayedInList && listBackupVisible,
+    'J13.3 Last-played ล่าสุด badge syncs across Grid/List views and List View expands backup streams'
+  );
+}
+
+// ══════════════════════════════════════════════════════════════
+//  JOURNEY 14: SCHEDULE SYNC/PLAY, DISCOVER INITIALQUERY/PLAY & SETTINGS SAVE/DEMO
+// ══════════════════════════════════════════════════════════════
+
+async function testJourney14ScheduleDiscoverSettings(page) {
+  console.log('\n── Journey 14: Schedule Sync/Play, Discover InitialQuery/Play & Settings Save/Demo ──');
+
+  const schedulePanel = getDesktopSchedule(page);
+
+  // J14.1: Empty league filter state & แสดงทุกลีก reset
+  await schedulePanel.locator('button', { hasText: /^Golf$/ }).click();
+  const emptyLeagueVisible = await isVisibleSafe(schedulePanel.getByText('ไม่มีการแข่งขันในลีก Golf'), 3000);
+  await schedulePanel.getByRole('button', { name: 'แสดงทุกลีก' }).click();
+  const restoredUfcEvent = await isVisibleSafe(schedulePanel.getByText('UFC 310 Main Event'), 3000);
+  record(emptyLeagueVisible && restoredUfcEvent, 'J14.1 Empty league filter shows empty state and แสดงทุกลีก resets');
+
+  // J14.2: Live Schedule Sync via mock ESPN + Jolpi F1 preserves manual event & auto-links channel
+  await schedulePanel.locator('button[aria-label="ซิงค์ตารางแข่ง"]').click();
+  const syncedEplVisible = await isVisibleSafe(schedulePanel.getByText('Man City vs Liverpool'), 8000);
+  const syncedF1Visible = await isVisibleSafe(schedulePanel.getByText(/Silverstone Grand Prix/), 5000);
+  const manualStillKept = await isVisibleSafe(schedulePanel.getByText('UFC 310 Main Event'), 3000);
+  record(
+    syncedEplVisible && syncedF1Visible && manualStillKept,
+    'J14.2 Schedule Sync loads mock ESPN EPL + Jolpi F1 events while preserving manual event'
+  );
+
+  // J14.3: Clicking linked channel button on EventRow plays channel via engine
+  engineState.openedCids = [];
+  const eplRow = schedulePanel.locator('div.px-4.py-3').filter({ hasText: 'Man City vs Liverpool' }).first();
+  await eplRow.getByRole('button', { name: /Sky Sports Premier League/ }).click();
+  await sleep(800);
+  record(
+    engineState.openedCids.includes(ID_SMOOTH),
+    'J14.3 Clicking linked channel on EventRow launches stream in Engine',
+    `opened=${JSON.stringify(engineState.openedCids)}`
+  );
+
+  // J14.4: Opening Discover from no-match main search passes initialQuery & shows empty state
+  const searchInput = page.locator('header input[placeholder*="ค้นหาช่อง"]');
+  await searchInput.fill('zzzzempty');
+  const discoverFromSearchBtn = page.getByRole('button', { name: /ค้นหาช่องสด.*zzzzempty/ });
+  await discoverFromSearchBtn.click();
+
+  const discoverDialog = page.locator('[role="dialog"]', { hasText: 'ค้นหาช่องสด' });
+  await discoverDialog.waitFor({ state: 'visible', timeout: 5000 });
+  const prefilledVal = await discoverDialog.locator('input[aria-label="คำค้นหาช่องสด"]').inputValue();
+  const emptyDiscoverVisible = await isVisibleSafe(discoverDialog.getByText('ไม่พบช่องที่ตรงกับคำค้นหา'), 6000);
+  record(
+    prefilledVal === 'zzzzempty' && emptyDiscoverVisible,
+    'J14.4 No-match search CTA opens Discover with prefilled query and renders empty results state'
+  );
+
+  // J14.5: Direct Play from DiscoverDialog
+  engineState.openedCids = [];
+  await discoverDialog.getByRole('button', { name: 'UFC', exact: true }).click();
+  const ufcLiveRow = discoverDialog.locator('div.flex.flex-col').filter({ hasText: 'UFC 310 Live' }).first();
+  await ufcLiveRow.waitFor({ state: 'visible', timeout: 6000 });
+  await ufcLiveRow.getByRole('button', { name: 'เล่น' }).click();
+  await sleep(800);
+  record(
+    engineState.openedCids.includes(ID_DISCOVER_UFC),
+    'J14.5 Clicking เล่น inside DiscoverDialog launches remote stream in Engine',
+    `opened=${JSON.stringify(engineState.openedCids)}`
+  );
+
+  await page.keyboard.press('Escape');
+  await waitHidden(discoverDialog, 4000);
+  await page.getByRole('button', { name: 'ล้างตัวกรองทั้งหมด' }).click();
+
+  // J14.6: SettingsDialog — save valid settings & verify persistence on reopen
+  const sidebar = getDesktopSidebar(page);
+  await sidebar.locator('button[aria-label="ตั้งค่า"]').click();
+  const settingsDialog = page.locator('[role="dialog"]', { hasText: 'ตั้งค่าระบบ' });
+  await settingsDialog.waitFor({ state: 'visible', timeout: 4000 });
+
+  await settingsDialog.locator('#settings-duration').fill('12');
+  await settingsDialog.locator('#settings-autopromote').click();
+  await settingsDialog.getByRole('button', { name: 'บันทึกการตั้งค่า' }).click();
+  await waitHidden(settingsDialog, 4000);
+
+  await sidebar.locator('button[aria-label="ตั้งค่า"]').click();
+  await settingsDialog.waitFor({ state: 'visible', timeout: 4000 });
+  const savedDurationVisible = await isVisibleSafe(settingsDialog.getByText('12 วินาที'), 3000);
+  const autoPromoteUnchecked =
+    (await settingsDialog.locator('#settings-autopromote').getAttribute('aria-checked')) === 'false';
+  record(
+    savedDurationVisible && autoPromoteUnchecked,
+    'J14.6 Saving valid settings persists probeDuration=12 and autoPromote=false'
+  );
+
+  // J14.7: Confirm Demo Data Load (two-step destructive confirm)
+  await settingsDialog.getByRole('button', { name: 'โหลดข้อมูลตัวอย่าง (แทนที่ข้อมูลปัจจุบัน)' }).click();
+  await settingsDialog.getByRole('button', { name: 'ยืนยันโหลดข้อมูลตัวอย่าง' }).click();
+  await waitHidden(settingsDialog, 5000);
+
+  const demoCount = await getChannelCards(page).count();
+  record(
+    demoCount > 0,
+    'J14.7 Confirming Demo Data load replaces library and renders demo channels',
+    `demoCards=${demoCount}`
+  );
+}
+
+// ══════════════════════════════════════════════════════════════
 //  MAIN RUNNER
 // ══════════════════════════════════════════════════════════════
 
@@ -1637,7 +2054,7 @@ async function main() {
       }
     });
 
-    // Execute all 10 journeys (catch per-journey unexpected exceptions so table always prints)
+    // Execute all 14 journeys (catch per-journey unexpected exceptions so table always prints)
     const journeys = [
       ['Journey 1', testJourney1Onboarding],
       ['Journey 2', testJourney2CategoriesAndFilters],
@@ -1650,6 +2067,9 @@ async function main() {
       ['Journey 9', testJourney9ExportAndPersistence],
       ['Journey 10', testJourney10Responsive],
       ['Journey 11', testJourney11UpgradedUiFeatures],
+      ['Journey 12', testJourney12SourcesFullActions],
+      ['Journey 13', testJourney13CardBackupsAndListView],
+      ['Journey 14', testJourney14ScheduleDiscoverSettings],
     ];
     for (const [name, fn] of journeys) {
       try {
@@ -1663,12 +2083,12 @@ async function main() {
     console.log('\n── Global Runtime Hygiene ──');
     record(
       pageErrors.length === 0,
-      'Global: 0 uncaught pageerrors across all 10 journeys',
+      'Global: 0 uncaught pageerrors across all 14 journeys',
       pageErrors.length ? pageErrors.join(' | ') : 'clean'
     );
     record(
       unexpectedConsoleErrors.length === 0,
-      'Global: 0 unexpected console.errors across all 10 journeys',
+      'Global: 0 unexpected console.errors across all 14 journeys',
       unexpectedConsoleErrors.length ? unexpectedConsoleErrors.join(' | ') : 'clean'
     );
 
