@@ -1,0 +1,174 @@
+/* ── Primary Stream Block (Status, Telemetry & Action Bar) ── */
+
+import React from 'react';
+import {
+  Play,
+  Activity,
+  Pin,
+  Copy,
+  Check,
+  Tv,
+  MoreHorizontal,
+  Image as ImageIcon,
+  Loader2,
+} from 'lucide-react';
+import type { StreamID, Settings } from '@/types';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import {
+  DropdownMenu,
+  DropdownMenuTrigger,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+} from '@/components/ui/dropdown-menu';
+import { cn } from '@/lib/utils';
+import { useStreamActions } from './useStreamActions';
+import { HealthBadge } from './HealthBadge';
+import { TelemetrySummary } from './TelemetrySummary';
+
+export interface PrimaryStreamBlockProps {
+  channelName: string;
+  sid: StreamID;
+  settings: Settings;
+  engineOnline: boolean;
+  isTesting: boolean;
+  onTest: () => void;
+  onPin: () => void;
+  onEditLogo?: () => void;
+  onNotify?: (message: string, tone?: 'info' | 'error') => void;
+  onPlayHls?: (title: string, streamUrl: string) => void;
+  onPlayAceOverride?: () => Promise<void> | void;
+}
+
+export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
+  channelName,
+  sid,
+  settings,
+  engineOnline,
+  isTesting,
+  onTest,
+  onPin,
+  onEditLogo,
+  onNotify,
+  onPlayHls,
+  onPlayAceOverride,
+}) => {
+  const { isHLS, copied, launching, playErr, copyId, downloadVlcPlaylist, playStream } = useStreamActions(
+    channelName,
+    sid,
+    settings,
+    engineOnline,
+    onNotify,
+    onPlayHls,
+    onPlayAceOverride
+  );
+
+  const probe = sid.lastProbe;
+  const canTest = isHLS || engineOnline;
+  const qualityTags = (sid.qualityTags || []).slice(0, 2);
+
+  return (
+    <div className="space-y-2.5">
+      {/* Status & Protocol Row (single protocol badge — no duplication) */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <HealthBadge probe={probe} />
+        <Badge variant="outline" className="font-mono text-[11px]">
+          {isHLS ? 'HLS' : 'ACE'}
+        </Badge>
+        {qualityTags.map(tag => (
+          <Badge key={tag} variant="secondary" className="font-mono text-[11px]">
+            {tag}
+          </Badge>
+        ))}
+        {sid.isPinned && (
+          <Badge variant="outline" className="border-amber-500/30 text-amber-400">
+            <Pin className="h-3 w-3" />
+            ปักหมุด
+          </Badge>
+        )}
+        {playErr && <span className="text-xs font-medium text-red-400">{playErr}</span>}
+      </div>
+
+      {/* Telemetry / Stream Identifier (visible on mobile & desktop) */}
+      <TelemetrySummary sid={sid} isHLS={isHLS} />
+
+      {/* Always-visible Action Bar */}
+      <div className="flex items-center gap-1.5 pt-0.5">
+        <Button
+          variant="contrast"
+          size="sm"
+          onClick={playStream}
+          disabled={launching}
+          className="h-9 flex-1 sm:h-8 sm:flex-none sm:px-3.5"
+        >
+          {launching ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5 fill-current" />}
+          <span>{launching ? 'กำลังเปิด...' : 'เล่น'}</span>
+        </Button>
+
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={downloadVlcPlaylist}
+          title="ดาวน์โหลดไฟล์ .m3u สำหรับ VLC / Ace Player"
+          className="h-9 sm:h-8"
+        >
+          <Tv className="h-3.5 w-3.5" />
+          <span>VLC</span>
+        </Button>
+
+        <Button
+          variant="outline"
+          size="icon-sm"
+          onClick={onTest}
+          disabled={!canTest || isTesting}
+          aria-label="ทดสอบความลื่นไหล"
+          title={
+            isTesting
+              ? 'กำลังทดสอบ...'
+              : isHLS
+                ? 'ทดสอบลิงก์ HLS'
+                : engineOnline
+                  ? 'ทดสอบสตรีมตอนนี้'
+                  : 'Engine ออฟไลน์ — ตั้งค่าเพื่อทดสอบ Ace Stream'
+          }
+          className="h-9 w-9 sm:h-8 sm:w-8"
+        >
+          <Activity className={cn('h-3.5 w-3.5', isTesting && 'animate-spin text-primary')} />
+        </Button>
+
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label="ตัวเลือกเพิ่มเติม"
+              className="ml-auto h-9 w-9 sm:h-8 sm:w-8"
+            >
+              <MoreHorizontal className="h-4 w-4" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem onClick={onPin}>
+              <Pin className="h-3.5 w-3.5" />
+              <span>{sid.isPinned ? 'ยกเลิกปักหมุดหลัก' : 'ปักหมุดเป็นลิงก์หลัก'}</span>
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={copyId}>
+              {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+              <span>{isHLS ? 'คัดลอก URL สตรีม' : 'คัดลอก Content ID'}</span>
+            </DropdownMenuItem>
+            {onEditLogo && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onClick={onEditLogo}>
+                  <ImageIcon className="h-3.5 w-3.5" />
+                  <span>แก้ไขโลโก้ช่อง</span>
+                </DropdownMenuItem>
+              </>
+            )}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
+    </div>
+  );
+};

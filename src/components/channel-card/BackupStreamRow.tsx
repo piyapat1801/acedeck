@@ -1,0 +1,105 @@
+/* ── Compact Backup Stream Row ── */
+
+import React from 'react';
+import { Play, Activity, Copy, Check, ArrowUp, Loader2 } from 'lucide-react';
+import type { StreamID, Settings } from '@/types';
+import { Button } from '@/components/ui/button';
+import { cn } from '@/lib/utils';
+import { useStreamActions } from './useStreamActions';
+import { HealthBadge } from './HealthBadge';
+
+export interface BackupStreamRowProps {
+  channelName: string;
+  sid: StreamID;
+  settings: Settings;
+  engineOnline: boolean;
+  isTesting: boolean;
+  onTest: () => void;
+  onPromote: () => void;
+  onNotify?: (message: string, tone?: 'info' | 'error') => void;
+  onPlayHls?: (title: string, streamUrl: string) => void;
+}
+
+export const BackupStreamRow: React.FC<BackupStreamRowProps> = ({
+  channelName,
+  sid,
+  settings,
+  engineOnline,
+  isTesting,
+  onTest,
+  onPromote,
+  onNotify,
+  onPlayHls,
+}) => {
+  const { isHLS, copied, launching, copyId, playStream } = useStreamActions(
+    channelName,
+    sid,
+    settings,
+    engineOnline,
+    onNotify,
+    onPlayHls
+  );
+
+  const canTest = isHLS || engineOnline;
+  const shortId = isHLS
+    ? (sid.streamUrl && sid.streamUrl.length > 34 ? '…' + sid.streamUrl.slice(-30) : sid.streamUrl || '—')
+    : sid.cid
+      ? `${sid.cid.slice(0, 8)}…${sid.cid.slice(-4)}`
+      : '—';
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
+      <div className="flex min-w-0 items-center gap-2">
+        <HealthBadge probe={sid.lastProbe} compact />
+        <span className="truncate font-mono text-xs text-muted-foreground" title={isHLS ? (sid.streamUrl ?? '') : sid.cid}>
+          {shortId}
+        </span>
+      </div>
+
+      <div className="flex items-center gap-1">
+        <Button
+          variant="outline"
+          size="icon-sm"
+          onClick={playStream}
+          disabled={launching}
+          aria-label="เล่นลิงก์สำรอง"
+          title="เล่น"
+          className="h-9 w-9 sm:h-8 sm:w-8"
+        >
+          {launching ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          onClick={onTest}
+          disabled={!canTest || isTesting}
+          aria-label="ทดสอบลิงก์สำรอง"
+          title="ทดสอบ"
+          className="h-9 w-9 sm:h-8 sm:w-8"
+        >
+          <Activity className={cn('h-3.5 w-3.5', isTesting && 'animate-spin text-primary')} />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          onClick={onPromote}
+          aria-label="ตั้งเป็นลิงก์หลัก"
+          title="ตั้งเป็นลิงก์หลัก"
+          className="h-9 w-9 sm:h-8 sm:w-8"
+        >
+          <ArrowUp className="h-3.5 w-3.5" />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          onClick={copyId}
+          aria-label="คัดลอก"
+          title="คัดลอก"
+          className="h-9 w-9 sm:h-8 sm:w-8"
+        >
+          {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+        </Button>
+      </div>
+    </div>
+  );
+};

@@ -297,6 +297,7 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
   const reducerMod = await loadTsModule('src/state/storeReducer.ts');
   const channelImport = await loadTsModule('src/utils/channelImport.ts');
   const channelQuery = await loadTsModule('src/utils/channelQuery.ts');
+  const timeFormat = await loadTsModule('src/components/schedule/timeFormat.ts');
 
   test('P1-9: parseMatchlistText parses AM/PM accurately and never crashes on invalid dates', () => {
     const evs = parser.parseMatchlistText(`9:00 PM F1 Grand Prix - Formula 1\n12:00 AM Late Match\n2026-99-99 99:99 Bad Date Line`);
@@ -537,6 +538,17 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
     crossPollinateLogos(logoChannels);
     assert.equal(logoChannels.b.logoUrl, 'https://img.example.com/skyf1.png');
     assert.equal(logoChannels.c.logoUrl, undefined);
+  });
+
+  test('Refactor-P3: schedule timeFormat formats ICT +7 hours and relative date groups accurately', () => {
+    assert.equal(timeFormat.formatTimeICT('2026-12-02T14:30:00.000Z'), '21:30');
+    assert.equal(timeFormat.formatTimeICT('invalid-iso'), '--:--');
+
+    const nowMs = new Date('2026-12-02T12:00:00+07:00').getTime();
+    assert.equal(timeFormat.formatDateGroupICT('2026-12-02T21:00:00+07:00', nowMs), 'วันนี้ (ICT +7)');
+    assert.equal(timeFormat.formatDateGroupICT('2026-12-03T01:00:00+07:00', nowMs), 'พรุ่งนี้ (ICT +7)');
+    assert.equal(timeFormat.formatDateGroupICT('2026-12-01T23:00:00+07:00', nowMs), 'เมื่อวาน (ICT +7)');
+    assert.equal(timeFormat.formatDateGroupICT('bad-date', nowMs), 'ไม่ระบุวัน');
   });
 
   console.log(`\nUnit tests: ${passed} passed, ${failed} failed\n`);
