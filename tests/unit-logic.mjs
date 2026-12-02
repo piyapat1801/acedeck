@@ -17,12 +17,14 @@ import { parseM3UText, extractFromHTMLText, buildKeywordQueryUrl } from '../serv
 import { linkEventsToChannels } from '../server/schedule-fetcher.mjs';
 import {
   mergeExtracted,
+  crossPollinateLogos,
   validateStorePayload,
   isValidHttpUrl,
   isAllowedEngineHost,
   isValidExternalHttpUrl,
   migrateStoreIfNeeded,
 } from '../server/index.mjs';
+import { buildEngineUrl, isAllowedEngineUrl } from '../server/validation.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = join(__dirname, '..');
@@ -516,6 +518,25 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
     assert.equal(channelQuery.countSmoothChannels(channels), 2);
     assert.equal(channelQuery.hasVisibleHlsStream(channels, ['sky', 'tpbs'], 1), false);
     assert.equal(channelQuery.hasVisibleHlsStream(channels, ['sky', 'tpbs'], 2), true);
+  });
+
+  test('Refactor-P2: buildEngineUrl, isAllowedEngineUrl, and crossPollinateLogos work cleanly', () => {
+    assert.equal(buildEngineUrl('127.0.0.1', 6878), 'http://127.0.0.1:6878');
+    assert.equal(buildEngineUrl('::1', 6878), 'http://[::1]:6878');
+    assert.equal(buildEngineUrl('[::1]', 6878), 'http://[::1]:6878');
+    assert.equal(isAllowedEngineUrl('http://127.0.0.1:6878/stat', '192.168.1.50'), true);
+    assert.equal(isAllowedEngineUrl('http://192.168.1.50:6878/stat', '192.168.1.50'), true);
+    assert.equal(isAllowedEngineUrl('http://192.168.1.99:6878/stat', '192.168.1.50'), false);
+    assert.equal(isAllowedEngineUrl('http://169.254.169.254/latest', '169.254.169.254'), false);
+
+    const logoChannels = {
+      a: { canonicalName: 'Sky Sports F1 HD', logoUrl: 'https://img.example.com/skyf1.png', ids: [] },
+      b: { canonicalName: 'Sky Sports F1 50fps Backup', ids: [] },
+      c: { canonicalName: 'BBC News', ids: [] },
+    };
+    crossPollinateLogos(logoChannels);
+    assert.equal(logoChannels.b.logoUrl, 'https://img.example.com/skyf1.png');
+    assert.equal(logoChannels.c.logoUrl, undefined);
   });
 
   console.log(`\nUnit tests: ${passed} passed, ${failed} failed\n`);
