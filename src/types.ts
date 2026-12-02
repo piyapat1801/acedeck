@@ -127,6 +127,7 @@ export interface AppStore {
   sources: Source[];
   channels: Record<string, Channel>;
   schedule: ScheduleEvent[];
+  hiddenChannels?: Record<string, string>;
 }
 
 export interface EngineStatus {

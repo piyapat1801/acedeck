@@ -1,6 +1,7 @@
-/* ── AddEventDialog (shadcn Dialog + Explicit Labels) ── */
+/* ── AddEventDialog (Create & Edit Schedule Event + Channel Linking) ── */
 
 import React, { useState, useMemo, useEffect } from 'react';
+import { ChevronDown, X } from 'lucide-react';
 import type { ScheduleEvent, ScheduleLeague, Channel } from '@/types';
 import { getTodayICTDateString } from '@/utils/parser';
 import { getChannelCuration, TIER_ORDER } from '@/utils/curator';
@@ -15,6 +16,7 @@ import {
   DialogDescription,
   DialogFooter,
 } from '@/components/ui/dialog';
+import { formatDateInputICT, formatTimeICT } from './timeFormat';
 
 const SCHEDULE_LEAGUES: ScheduleLeague[] = [
   'EPL',
@@ -31,18 +33,24 @@ const SCHEDULE_LEAGUES: ScheduleLeague[] = [
   'Golf',
 ];
 
+const PICKER_LIMIT = 25;
+
 export interface AddEventDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   channels: Record<string, Channel>;
+  editingEvent?: ScheduleEvent | null;
   onAdd: (ev: ScheduleEvent) => void;
+  onUpdate?: (ev: ScheduleEvent) => void;
 }
 
 export const AddEventDialog: React.FC<AddEventDialogProps> = ({
   open,
   onOpenChange,
   channels,
+  editingEvent = null,
   onAdd,
+  onUpdate,
 }) => {
   const [title, setTitle] = useState('');
   const [competition, setCompetition] = useState('');
@@ -54,9 +62,32 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
   const [chSearch, setChSearch] = useState('');
   const [formError, setFormError] = useState('');
 
-  // Reset draft whenever dialog opens
+  const isEditing = Boolean(editingEvent);
+
+  // Sync draft whenever dialog opens
   useEffect(() => {
-    if (open) {
+    if (!open) return;
+    if (editingEvent) {
+      const startMs = new Date(editingEvent.startTime).getTime();
+      const endMs = editingEvent.endTime ? new Date(editingEvent.endTime).getTime() : NaN;
+      const computedHours =
+        Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs
+          ? Math.round(((endMs - startMs) / 3600000) * 2) / 2
+          : 2;
+
+      setTitle(editingEvent.title || '');
+      setCompetition(editingEvent.competition || '');
+      setLeague(editingEvent.league || '');
+      setDate(formatDateInputICT(editingEvent.startTime) || getTodayICTDateString());
+      const parsedTime = formatTimeICT(editingEvent.startTime);
+      setTime(parsedTime !== '--:--' ? parsedTime : '21:00');
+      setDuration(String(Math.max(0.5, computedHours || 2)));
+      setLinked(
+        (editingEvent.linkedChannels || []).filter(k =>
+          Object.prototype.hasOwnProperty.call(channels, k)
+        )
+      );
+    } else {
       setTitle('');
       setCompetition('');
       setLeague('');
@@ -64,10 +95,10 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
       setTime('21:00');
       setDuration('2');
       setLinked([]);
-      setChSearch('');
-      setFormError('');
     }
-  }, [open]);
+    setChSearch('');
+    setFormError('');
+  }, [open, editingEvent, channels]);
 
   // Sort channels by Tier & curationScore so top channels surface first
   const sortedChannelKeys = useMemo(() => {
@@ -82,13 +113,24 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
     });
   }, [open, channels]);
 
+  // Pin already-linked channels to the top of filtered results
   const filteredKeys = useMemo(() => {
-    if (!chSearch.trim()) return sortedChannelKeys;
-    const q = chSearch.toLowerCase();
-    return sortedChannelKeys.filter(k =>
-      channels[k]?.canonicalName.toLowerCase().includes(q)
-    );
-  }, [sortedChannelKeys, channels, chSearch]);
+    const base = !chSearch.trim()
+      ? sortedChannelKeys
+      : sortedChannelKeys.filter(k =>
+          channels[k]?.canonicalName.toLowerCase().includes(chSearch.trim().toLowerCase())
+        );
+
+    if (linked.length === 0) return base;
+    const selectedSet = new Set(linked);
+    const selected: string[] = [];
+    const rest: string[] = [];
+    for (const k of base) {
+      if (selectedSet.has(k)) selected.push(k);
+      else rest.push(k);
+    }
+    return [...selected, ...rest];
+  }, [sortedChannelKeys, channels, chSearch, linked]);
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -108,6 +150,20 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
     const hours = parseFloat(duration) || 2;
     const endTime = new Date(startObj.getTime() + hours * 3600000).toISOString();
 
+    if (editingEvent && onUpdate) {
+      onUpdate({
+        ...editingEvent,
+        title: title.trim(),
+        competition: competition.trim(),
+        league: league || undefined,
+        startTime: startObj.toISOString(),
+        endTime,
+        linkedChannels: linked,
+        origin: 'manual',
+      });
+      return;
+    }
+
     onAdd({
       id: `ev-${Date.now()}`,
       title: title.trim(),
@@ -121,11 +177,13 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
     });
   };
 
+  const hiddenPickerCount = Math.max(0, filteredKeys.length - PICKER_LIMIT);
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-md">
         <DialogHeader>
-          <DialogTitle>เพิ่มรายการแข่งขัน</DialogTitle>
+          <DialogTitle>{isEditing ? 'แก้ไขรายการและเชื่อมโยงช่อง' : 'เพิ่มรายการแข่งขัน'}</DialogTitle>
           <DialogDescription>เวลาทั้งหมดบันทึกตามเวลาประเทศไทย (ICT +7)</DialogDescription>
         </DialogHeader>
 
@@ -146,30 +204,33 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
-                <Label htmlFor="ev-comp">ลีก / การแข่งขัน</Label>
-                <Input
-                  id="ev-comp"
-                  placeholder="เช่น Premier League, Formula 1"
-                  value={competition}
-                  onChange={e => setCompetition(e.target.value)}
-                />
+                <Label htmlFor="ev-league">ลีก (หมวดตัวกรอง)</Label>
+                <div className="relative">
+                  <select
+                    id="ev-league"
+                    value={league}
+                    onChange={e => setLeague(e.target.value as '' | ScheduleLeague)}
+                    className="flex h-9 w-full appearance-none rounded-md border border-input bg-background pl-3 pr-8 py-1.5 text-sm leading-normal text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <option value="">ไม่ระบุ</option>
+                    {SCHEDULE_LEAGUES.map(lg => (
+                      <option key={lg} value={lg}>
+                        {lg}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                </div>
               </div>
 
               <div className="space-y-1.5">
-                <Label htmlFor="ev-league">ลีก (ตัวกรอง)</Label>
-                <select
-                  id="ev-league"
-                  value={league}
-                  onChange={e => setLeague(e.target.value as '' | ScheduleLeague)}
-                  className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm leading-normal text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <option value="">ไม่ระบุ</option>
-                  {SCHEDULE_LEAGUES.map(lg => (
-                    <option key={lg} value={lg}>
-                      {lg}
-                    </option>
-                  ))}
-                </select>
+                <Label htmlFor="ev-comp">รายการเพิ่มเติม (ไม่บังคับ)</Label>
+                <Input
+                  id="ev-comp"
+                  placeholder="เช่น Premier League, รอบชิง"
+                  value={competition}
+                  onChange={e => setCompetition(e.target.value)}
+                />
               </div>
             </div>
 
@@ -199,6 +260,33 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
               <Label htmlFor="ev-ch-search">
                 เชื่อมโยงช่อง {linked.length > 0 ? `(เลือกแล้ว ${linked.length} ช่อง)` : ''}
               </Label>
+
+              {/* Selected Channels Summary Chips */}
+              {linked.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pb-0.5">
+                  {linked.map(key => {
+                    const ch = channels[key];
+                    if (!ch) return null;
+                    return (
+                      <span
+                        key={key}
+                        className="inline-flex max-w-full items-center gap-1 rounded-md border border-primary/35 bg-primary/10 px-2 py-0.5 text-xs text-foreground"
+                      >
+                        <span className="max-w-[140px] truncate">{ch.canonicalName}</span>
+                        <button
+                          type="button"
+                          onClick={() => setLinked(prev => prev.filter(k => k !== key))}
+                          aria-label={`ยกเลิกการเชื่อมช่อง ${ch.canonicalName}`}
+                          className="rounded-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+
               <Input
                 id="ev-ch-search"
                 placeholder="ค้นหาช่องเพื่อเชื่อมโยง..."
@@ -211,28 +299,35 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
                     ไม่พบช่องที่ค้นหา
                   </div>
                 ) : (
-                  filteredKeys.slice(0, 25).map(key => {
-                    const checked = linked.includes(key);
-                    return (
-                      <label
-                        key={key}
-                        className="flex cursor-pointer items-center gap-2.5 px-3 py-2 text-xs leading-normal transition-colors hover:bg-accent/50"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={e => {
-                            if (e.target.checked) setLinked(prev => [...prev, key]);
-                            else setLinked(prev => prev.filter(k => k !== key));
-                          }}
-                          className="h-3.5 w-3.5 rounded border-border accent-blue-600"
-                        />
-                        <span className="truncate py-0.5 text-foreground">
-                          {channels[key]?.canonicalName}
-                        </span>
-                      </label>
-                    );
-                  })
+                  <>
+                    {filteredKeys.slice(0, PICKER_LIMIT).map(key => {
+                      const checked = linked.includes(key);
+                      return (
+                        <label
+                          key={key}
+                          className="flex cursor-pointer items-center gap-2.5 px-3 py-2 text-xs leading-normal transition-colors hover:bg-accent/50"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={e => {
+                              if (e.target.checked) setLinked(prev => [...prev, key]);
+                              else setLinked(prev => prev.filter(k => k !== key));
+                            }}
+                            className="h-3.5 w-3.5 rounded border-border accent-blue-600"
+                          />
+                          <span className="truncate py-0.5 text-foreground">
+                            {channels[key]?.canonicalName}
+                          </span>
+                        </label>
+                      );
+                    })}
+                    {hiddenPickerCount > 0 && (
+                      <div className="px-3 py-2 text-center text-[11px] tabular-nums text-muted-foreground">
+                        แสดง {PICKER_LIMIT} จาก {filteredKeys.length} ช่อง — พิมพ์ชื่อช่องเพื่อค้นหาอีก {hiddenPickerCount} ช่อง
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             </div>
@@ -245,7 +340,7 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
               ยกเลิก
             </Button>
             <Button type="submit" disabled={!title.trim()}>
-              เพิ่มรายการ
+              {isEditing ? 'บันทึกการแก้ไข' : 'เพิ่มรายการ'}
             </Button>
           </DialogFooter>
         </form>

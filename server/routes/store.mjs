@@ -4,7 +4,7 @@ import { Router } from 'express';
 import { curateChannelMap } from '../../shared/channel-rules.mjs';
 import { linkEventsToChannels } from '../schedule-fetcher.mjs';
 import { loadPresets, loadStore, saveStore } from '../store.mjs';
-import { validateStorePayload } from '../validation.mjs';
+import { isPlainObject, validateStorePayload } from '../validation.mjs';
 
 export const storeRouter = Router();
 
@@ -25,6 +25,7 @@ storeRouter.post('/api/store', (req, res) => {
     sources: req.body.sources,
     channels: req.body.channels,
     schedule: req.body.schedule,
+    hiddenChannels: isPlainObject(req.body.hiddenChannels) ? req.body.hiddenChannels : {},
   });
   res.json({ ok: true });
 });

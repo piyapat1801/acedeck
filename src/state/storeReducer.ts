@@ -38,17 +38,22 @@ export type Action =
   | { type: 'TOGGLE_HIDE_DEAD' }
   | { type: 'SET_SORT'; sortBy: 'score' | 'name' | 'peers' }
   | { type: 'UPDATE_PROBE'; channelKey: string; cidIndex: number; telemetry: TelemetryResult }
-  | { type: 'SET_CHANNELS'; channels: Record<string, Channel> }
+  | { type: 'SET_CHANNELS'; channels: Record<string, Channel>; unhidePresent?: boolean }
   | { type: 'SET_SCHEDULE'; schedule: ScheduleEvent[] }
   | { type: 'TOGGLE_FAVORITE'; channelKey: string }
   | { type: 'PIN_PRIMARY'; channelKey: string; cidIndex: number }
   | { type: 'PROMOTE'; channelKey: string; cidIndex: number }
   | { type: 'UPDATE_CHANNEL_BANNER'; channelKey: string; bannerUrl: string | undefined }
+  | { type: 'SET_MANUAL_CATEGORY'; channelKey: string; category: CategoryKey | null }
+  | { type: 'HIDE_CHANNEL'; channelKey: string }
+  | { type: 'UNHIDE_CHANNEL'; channelKey: string }
+  | { type: 'UNHIDE_ALL_CHANNELS' }
   | { type: 'SET_SOURCES'; sources: Source[] }
   | { type: 'ADD_SOURCE'; source: Source }
   | { type: 'REMOVE_SOURCE'; id: string }
   | { type: 'TOGGLE_SOURCE'; id: string }
   | { type: 'ADD_EVENT'; event: ScheduleEvent }
+  | { type: 'UPDATE_EVENT'; event: ScheduleEvent }
   | { type: 'REMOVE_EVENT'; id: string }
   | { type: 'BULK_EVENTS'; events: ScheduleEvent[] }
   | { type: 'UPDATE_SETTINGS'; settings: Partial<Settings> }
@@ -63,6 +68,7 @@ export const defaultStore: AppStore = {
   sources: [],
   channels: {},
   schedule: [],
+  hiddenChannels: {},
 };
 
 export const defaultState: AppState = {
@@ -83,7 +89,17 @@ export function storeReducer(state: AppState, action: Action): AppState {
   const s = { ...state, store: { ...state.store } };
 
   switch (action.type) {
-    case 'SET_STORE':
+    case 'SET_STORE': {
+      const rawHidden =
+        action.store?.hiddenChannels &&
+        typeof action.store.hiddenChannels === 'object' &&
+        !Array.isArray(action.store.hiddenChannels)
+          ? Object.fromEntries(
+              Object.entries(action.store.hiddenChannels).filter(
+                ([k, v]) => Boolean(k) && typeof v === 'string'
+              )
+            )
+          : {};
       return {
         ...state,
         store: {
@@ -93,8 +109,10 @@ export function storeReducer(state: AppState, action: Action): AppState {
           sources: Array.isArray(action.store?.sources) ? action.store.sources : [],
           channels: action.store?.channels && typeof action.store.channels === 'object' ? action.store.channels : {},
           schedule: Array.isArray(action.store?.schedule) ? action.store.schedule : [],
+          hiddenChannels: rawHidden,
         },
       };
+    }
     case 'SET_ENGINE':
       return { ...state, engine: action.engine };
     case 'SET_CATEGORY':
@@ -139,9 +157,21 @@ export function storeReducer(state: AppState, action: Action): AppState {
       return s;
     }
 
-    case 'SET_CHANNELS':
+    case 'SET_CHANNELS': {
       s.store.channels = action.channels;
+      if (action.unhidePresent && s.store.hiddenChannels) {
+        const nextHidden = { ...s.store.hiddenChannels };
+        let changed = false;
+        for (const key of Object.keys(action.channels)) {
+          if (Object.prototype.hasOwnProperty.call(nextHidden, key)) {
+            delete nextHidden[key];
+            changed = true;
+          }
+        }
+        if (changed) s.store.hiddenChannels = nextHidden;
+      }
       return s;
+    }
 
     case 'TOGGLE_FAVORITE': {
       if (!Object.prototype.hasOwnProperty.call(s.store.channels, action.channelKey)) return state;
@@ -162,6 +192,53 @@ export function storeReducer(state: AppState, action: Action): AppState {
         ...s.store.channels,
         [action.channelKey]: { ...existing, bannerUrl: action.bannerUrl },
       };
+      return s;
+    }
+
+    case 'SET_MANUAL_CATEGORY': {
+      if (!Object.prototype.hasOwnProperty.call(s.store.channels, action.channelKey)) return state;
+      const existing = s.store.channels[action.channelKey];
+      if (!existing) return state;
+      const nextManual =
+        action.category && action.category !== 'all' && action.category !== 'favorites'
+          ? action.category
+          : null;
+      const updated: Channel = { ...existing, manualCategory: nextManual };
+      const { tier, curationScore } = curateChannel(updated);
+      updated.tier = tier;
+      updated.curationScore = curationScore;
+      s.store.channels = {
+        ...s.store.channels,
+        [action.channelKey]: updated,
+      };
+      return s;
+    }
+
+    case 'HIDE_CHANNEL': {
+      if (!Object.prototype.hasOwnProperty.call(s.store.channels, action.channelKey)) return state;
+      const existing = s.store.channels[action.channelKey];
+      if (!existing) return state;
+      const nextChannels = { ...s.store.channels };
+      delete nextChannels[action.channelKey];
+      s.store.channels = nextChannels;
+      s.store.hiddenChannels = {
+        ...(s.store.hiddenChannels || {}),
+        [action.channelKey]: existing.canonicalName,
+      };
+      return s;
+    }
+
+    case 'UNHIDE_CHANNEL': {
+      const currentHidden = s.store.hiddenChannels || {};
+      if (!Object.prototype.hasOwnProperty.call(currentHidden, action.channelKey)) return state;
+      const nextHidden = { ...currentHidden };
+      delete nextHidden[action.channelKey];
+      s.store.hiddenChannels = nextHidden;
+      return s;
+    }
+
+    case 'UNHIDE_ALL_CHANNELS': {
+      s.store.hiddenChannels = {};
       return s;
     }
 
@@ -217,6 +294,11 @@ export function storeReducer(state: AppState, action: Action): AppState {
     case 'ADD_EVENT':
       s.store.schedule = [...s.store.schedule, action.event];
       return s;
+    case 'UPDATE_EVENT':
+      s.store.schedule = s.store.schedule.map(ev =>
+        ev.id === action.event.id ? { ...ev, ...action.event } : ev
+      );
+      return s;
     case 'REMOVE_EVENT':
       s.store.schedule = s.store.schedule.filter(ev => ev.id !== action.id);
       return s;
@@ -239,6 +321,7 @@ export function storeReducer(state: AppState, action: Action): AppState {
       const demo = generateDemoData();
       s.store.channels = demo.channels;
       s.store.schedule = demo.schedule;
+      s.store.hiddenChannels = {};
       return s;
     }
 

@@ -1,7 +1,7 @@
-/* ── EventRow (Flat, Hairline Divided, Two-Step Safe Delete) ── */
+/* ── EventRow (Flat, Hairline Divided, Edit/Link, Discover & Two-Step Safe Delete) ── */
 
 import React, { useState } from 'react';
-import { Play, Trash2, Clock, Check, X } from 'lucide-react';
+import { Play, Trash2, Clock, Check, X, Pencil, Compass, Link2 } from 'lucide-react';
 import type { ScheduleEvent, Channel } from '@/types';
 import { isEventLive, formatRelativeTime } from '@/utils/parser';
 import { Button } from '@/components/ui/button';
@@ -14,8 +14,36 @@ export interface EventRowProps {
   channels: Record<string, Channel>;
   engineOnline: boolean;
   nowMs: number;
+  onEdit?: () => void;
+  onDiscover?: (query: string) => void;
   onRemove: () => void;
   onPlayChannel: (key: string) => void;
+}
+
+const LEAGUE_DISCOVER_QUERY: Record<string, string> = {
+  EPL: 'Premier League',
+  UCL: 'Champions League',
+  LaLiga: 'La Liga',
+  Bundesliga: 'Bundesliga',
+  SerieA: 'Serie A',
+  UEL: 'Europa League',
+  UFC: 'UFC',
+  F1: 'F1',
+  NBA: 'NBA',
+  NFL: 'NFL',
+  Tennis: 'Tennis',
+  Golf: 'Golf',
+};
+
+function buildEventDiscoverQuery(ev: ScheduleEvent): string {
+  if (ev.league && LEAGUE_DISCOVER_QUERY[ev.league]) {
+    return LEAGUE_DISCOVER_QUERY[ev.league];
+  }
+  if (ev.competition && ev.competition.trim().length >= 2) {
+    return ev.competition.trim();
+  }
+  const firstSegment = ev.title.split(/\bvs\.?\b|—|-/i)[0]?.trim() || ev.title.trim();
+  return firstSegment.slice(0, 40);
 }
 
 export const EventRow: React.FC<EventRowProps> = ({
@@ -23,6 +51,8 @@ export const EventRow: React.FC<EventRowProps> = ({
   channels,
   engineOnline,
   nowMs,
+  onEdit,
+  onDiscover,
   onRemove,
   onPlayChannel,
 }) => {
@@ -31,7 +61,11 @@ export const EventRow: React.FC<EventRowProps> = ({
   const live = isEventLive(event, nowMs);
   const finished = event.status === 'finished';
   const upcoming = !live && !finished && new Date(event.startTime).getTime() > nowMs;
-  const validLinked = (event.linkedChannels || []).filter(k => Boolean(channels[k]));
+  const validLinked = (event.linkedChannels || []).filter(k =>
+    Object.prototype.hasOwnProperty.call(channels, k)
+  );
+  const leagueOrCompetition = event.league || event.competition?.trim() || '';
+  const discoverQuery = buildEventDiscoverQuery(event);
 
   return (
     <div
@@ -41,7 +75,7 @@ export const EventRow: React.FC<EventRowProps> = ({
         finished && 'opacity-70'
       )}
     >
-      {/* Top Meta Line: Status / Time / League / Delete */}
+      {/* Top Meta Line: Status / Time / League or Competition / Actions */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           {live ? (
@@ -54,23 +88,26 @@ export const EventRow: React.FC<EventRowProps> = ({
               {event.clockText || 'FT'}
             </Badge>
           ) : null}
-          <span className="font-mono text-xs text-muted-foreground">
+          <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
             {formatTimeICT(event.startTime)}
           </span>
-          {event.league && (
-            <span className="font-mono text-xs font-medium text-muted-foreground">
-              {event.league}
+          {leagueOrCompetition && (
+            <span
+              className="truncate font-mono text-xs font-medium text-muted-foreground"
+              title={event.competition || event.league}
+            >
+              {leagueOrCompetition}
             </span>
           )}
           {upcoming && (
-            <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+            <span className="inline-flex shrink-0 items-center gap-1 text-xs tabular-nums text-muted-foreground">
               <Clock className="h-3 w-3" />
               {formatRelativeTime(event.startTime, nowMs)}
             </span>
           )}
         </div>
 
-        {/* Two-step safe delete */}
+        {/* Row Actions: Edit + Two-Step Safe Delete */}
         {confirmDelete ? (
           <div className="flex shrink-0 items-center gap-1">
             <Button
@@ -95,16 +132,30 @@ export const EventRow: React.FC<EventRowProps> = ({
             </Button>
           </div>
         ) : (
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            onClick={() => setConfirmDelete(true)}
-            aria-label="ลบรายการแข่ง"
-            title="ลบรายการ"
-            className="h-8 w-8 shrink-0 text-muted-foreground hover:text-red-400"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </Button>
+          <div className="flex shrink-0 items-center gap-0.5">
+            {onEdit && (
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                onClick={onEdit}
+                aria-label="แก้ไขหรือเชื่อมช่อง"
+                title="แก้ไขรายการ / เชื่อมโยงช่อง"
+                className="h-8 w-8 text-muted-foreground hover:text-foreground"
+              >
+                <Pencil className="h-3.5 w-3.5" />
+              </Button>
+            )}
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              onClick={() => setConfirmDelete(true)}
+              aria-label="ลบรายการแข่ง"
+              title="ลบรายการ"
+              className="h-8 w-8 text-muted-foreground hover:text-red-400"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
+          </div>
         )}
       </div>
 
@@ -115,15 +166,15 @@ export const EventRow: React.FC<EventRowProps> = ({
 
       {/* Score & Clock */}
       {(event.scoreText || (live && event.clockText)) && (
-        <div className="mt-1 flex items-center gap-2 font-mono text-xs text-zinc-300">
+        <div className="mt-1 flex items-center gap-2 font-mono text-xs tabular-nums text-zinc-300">
           {event.scoreText && <span className="font-semibold">{event.scoreText}</span>}
           {live && event.clockText && <span className="text-red-400">{event.clockText}</span>}
         </div>
       )}
 
-      {/* Linked Channels (12px readable pills) */}
-      {validLinked.length > 0 && (
-        <div className="mt-2.5 flex flex-wrap gap-1.5">
+      {/* Linked Channels or Quick Link / Discover Actions */}
+      {validLinked.length > 0 ? (
+        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
           {validLinked.map(key => {
             const ch = channels[key];
             if (!ch) return null;
@@ -147,7 +198,7 @@ export const EventRow: React.FC<EventRowProps> = ({
                 {typeof score === 'number' && (
                   <span
                     className={cn(
-                      'font-mono text-[11px]',
+                      'font-mono text-[11px] tabular-nums',
                       rating === 'smooth' && 'text-emerald-400',
                       rating === 'unstable' && 'text-amber-400',
                       rating === 'dead' && 'text-red-400',
@@ -160,8 +211,42 @@ export const EventRow: React.FC<EventRowProps> = ({
               </button>
             );
           })}
+          {onDiscover && discoverQuery.length >= 2 && (
+            <button
+              type="button"
+              onClick={() => onDiscover(discoverQuery)}
+              aria-label={`ค้นหาช่องสดสำหรับ ${event.title}`}
+              title={`ค้นหาช่องสด "${discoverQuery}"`}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-dashed border-border text-muted-foreground transition-colors hover:border-zinc-500 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <Compass className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
-      )}
+      ) : (onEdit || onDiscover) && !finished ? (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          {onEdit && (
+            <button
+              type="button"
+              onClick={onEdit}
+              className="inline-flex items-center gap-1 rounded-md border border-dashed border-border px-2 py-1 text-[11px] leading-normal text-muted-foreground transition-colors hover:border-zinc-500 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <Link2 className="h-3 w-3" />
+              <span>เชื่อมช่อง</span>
+            </button>
+          )}
+          {onDiscover && discoverQuery.length >= 2 && (
+            <button
+              type="button"
+              onClick={() => onDiscover(discoverQuery)}
+              className="inline-flex items-center gap-1 rounded-md border border-dashed border-border px-2 py-1 text-[11px] leading-normal text-muted-foreground transition-colors hover:border-zinc-500 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <Compass className="h-3 w-3 text-primary" />
+              <span>ค้นหาช่องสด</span>
+            </button>
+          )}
+        </div>
+      ) : null}
     </div>
   );
 };

@@ -10,6 +10,8 @@ import {
   Tv,
   MoreHorizontal,
   Image as ImageIcon,
+  FolderCog,
+  EyeOff,
   Loader2,
 } from 'lucide-react';
 import type { StreamID, Settings } from '@/types';
@@ -28,6 +30,7 @@ import { HealthBadge } from './HealthBadge';
 import { TelemetrySummary } from './TelemetrySummary';
 
 export interface PrimaryStreamBlockProps {
+  channelKey: string;
   channelName: string;
   sid: StreamID;
   settings: Settings;
@@ -36,12 +39,15 @@ export interface PrimaryStreamBlockProps {
   onTest: () => void;
   onPin: () => void;
   onEditLogo?: () => void;
+  onEditCategory?: () => void;
+  onRequestHide?: () => void;
   onNotify?: (message: string, tone?: 'info' | 'error') => void;
-  onPlayHls?: (title: string, streamUrl: string) => void;
+  onPlayHls?: (title: string, streamUrl: string, channelKey?: string) => void;
   onPlayAceOverride?: () => Promise<void> | void;
 }
 
 export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
+  channelKey,
   channelName,
   sid,
   settings,
@@ -50,6 +56,8 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
   onTest,
   onPin,
   onEditLogo,
+  onEditCategory,
+  onRequestHide,
   onNotify,
   onPlayHls,
   onPlayAceOverride,
@@ -60,11 +68,12 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
     settings,
     engineOnline,
     onNotify,
-    onPlayHls,
+    onPlayHls ? (title, url) => onPlayHls(title, url, channelKey) : undefined,
     onPlayAceOverride
   );
 
   const probe = sid.lastProbe;
+  const isDead = probe?.rating === 'dead';
   const canTest = isHLS || engineOnline;
   const qualityTags = (sid.qualityTags || []).slice(0, 2);
 
@@ -96,11 +105,14 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
       {/* Always-visible Action Bar */}
       <div className="flex items-center gap-1.5 pt-0.5">
         <Button
-          variant="contrast"
+          variant={isDead ? 'outline' : 'contrast'}
           size="sm"
           onClick={playStream}
           disabled={launching}
-          className="h-9 flex-1 sm:h-8 sm:flex-none sm:px-3.5"
+          className={cn(
+            'h-9 flex-1 sm:h-8 sm:flex-none sm:px-3.5',
+            isDead && 'text-muted-foreground hover:text-foreground'
+          )}
         >
           {launching ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5 fill-current" />}
           <span>{launching ? 'กำลังเปิด...' : 'เล่น'}</span>
@@ -157,12 +169,28 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
               {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
               <span>{isHLS ? 'คัดลอก URL สตรีม' : 'คัดลอก Content ID'}</span>
             </DropdownMenuItem>
+            {(onEditLogo || onEditCategory) && <DropdownMenuSeparator />}
             {onEditLogo && (
+              <DropdownMenuItem onClick={onEditLogo}>
+                <ImageIcon className="h-3.5 w-3.5" />
+                <span>แก้ไขโลโก้ช่อง</span>
+              </DropdownMenuItem>
+            )}
+            {onEditCategory && (
+              <DropdownMenuItem onClick={onEditCategory}>
+                <FolderCog className="h-3.5 w-3.5" />
+                <span>เปลี่ยนหมวดหมู่</span>
+              </DropdownMenuItem>
+            )}
+            {onRequestHide && (
               <>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem onClick={onEditLogo}>
-                  <ImageIcon className="h-3.5 w-3.5" />
-                  <span>แก้ไขโลโก้ช่อง</span>
+                <DropdownMenuItem
+                  onClick={onRequestHide}
+                  className="text-red-400 focus:bg-red-500/10 focus:text-red-300"
+                >
+                  <EyeOff className="h-3.5 w-3.5" />
+                  <span>ซ่อนช่องนี้ถาวร</span>
                 </DropdownMenuItem>
               </>
             )}

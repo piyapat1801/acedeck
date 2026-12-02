@@ -12,6 +12,13 @@ export function formatTimeICT(iso: string): string {
   }).format(d);
 }
 
+/** Format YYYY-MM-DD explicitly in ICT (Asia/Bangkok, GMT+7) for <input type="date"> */
+export function formatDateInputICT(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok' }).format(d);
+}
+
 /** Format date group header in ICT (Asia/Bangkok, GMT+7) */
 export function formatDateGroupICT(iso: string, nowMs: number): string {
   const d = new Date(iso);

@@ -93,6 +93,16 @@ export function validateStorePayload(body) {
   }
   if (!isPlainObject(body.channels)) return { ok: false, error: 'Missing or invalid channels map' };
   if (!Array.isArray(body.schedule)) return { ok: false, error: 'Missing or invalid schedule array' };
+  if (body.hiddenChannels !== undefined) {
+    if (!isPlainObject(body.hiddenChannels)) {
+      return { ok: false, error: 'Invalid hiddenChannels map' };
+    }
+    for (const [k, v] of Object.entries(body.hiddenChannels)) {
+      if (!k || typeof v !== 'string' || v.length > 200) {
+        return { ok: false, error: 'Invalid hiddenChannels entry (must map non-empty key to channel name string)' };
+      }
+    }
+  }
 
   return { ok: true };
 }

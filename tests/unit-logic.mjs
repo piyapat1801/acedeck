@@ -549,6 +549,130 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
     assert.equal(timeFormat.formatDateGroupICT('2026-12-03T01:00:00+07:00', nowMs), 'พรุ่งนี้ (ICT +7)');
     assert.equal(timeFormat.formatDateGroupICT('2026-12-01T23:00:00+07:00', nowMs), 'เมื่อวาน (ICT +7)');
     assert.equal(timeFormat.formatDateGroupICT('bad-date', nowMs), 'ไม่ระบุวัน');
+    assert.equal(timeFormat.formatDateInputICT('2026-12-02T18:30:00.000Z'), '2026-12-03');
+    assert.equal(timeFormat.formatDateInputICT('invalid'), '');
+  });
+
+  test('UI Upgrade: hiddenChannels validation, mergeExtracted blocklist skip, and reducer channel/event actions', () => {
+    // 1. validateStorePayload accepts valid hiddenChannels and rejects invalid shapes
+    assert.equal(
+      validateStorePayload({
+        settings: { engineHost: '127.0.0.1', enginePort: 6878 },
+        sources: [],
+        channels: {},
+        schedule: [],
+        hiddenChannels: { 'bbc-news': 'BBC News' },
+      }).ok,
+      true
+    );
+    assert.equal(
+      validateStorePayload({
+        settings: { engineHost: '127.0.0.1', enginePort: 6878 },
+        sources: [],
+        channels: {},
+        schedule: [],
+        hiddenChannels: ['bad-array'],
+      }).ok,
+      false
+    );
+    assert.equal(
+      validateStorePayload({
+        settings: { engineHost: '127.0.0.1', enginePort: 6878 },
+        sources: [],
+        channels: {},
+        schedule: [],
+        hiddenChannels: { 'bad-val': 123 },
+      }).ok,
+      false
+    );
+
+    // 2. mergeExtracted skips hidden channel keys
+    const hiddenKey = generateChannelKey('BBC News');
+    const merged = {};
+    mergeExtracted(
+      merged,
+      [
+        { cid: 'a'.repeat(40), name: 'BBC News', protocol: 'acestream', sourceId: 's1' },
+        { cid: 'b'.repeat(40), name: 'Sky Sports F1', protocol: 'acestream', sourceId: 's1' },
+      ],
+      { [hiddenKey]: 'BBC News' }
+    );
+    assert.equal(Object.prototype.hasOwnProperty.call(merged, hiddenKey), false);
+    assert.equal(Object.keys(merged).length, 1);
+
+    // 3. storeReducer: SET_MANUAL_CATEGORY, HIDE_CHANNEL, UNHIDE_CHANNEL, SET_CHANNELS(unhidePresent), UPDATE_EVENT
+    const baseChannel = {
+      canonicalName: 'HBO',
+      category: 'movies',
+      favorite: false,
+      manualCategory: null,
+      ids: [{ cid: 'c'.repeat(40), originalName: 'HBO HD', qualityTags: ['HD'], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null }],
+    };
+    let st = reducerMod.storeReducer(reducerMod.defaultState, {
+      type: 'SET_CHANNELS',
+      channels: { hbo: baseChannel },
+    });
+    st = reducerMod.storeReducer(st, {
+      type: 'SET_MANUAL_CATEGORY',
+      channelKey: 'hbo',
+      category: 'thai',
+    });
+    assert.equal(st.store.channels.hbo.manualCategory, 'thai');
+    // 'all' resets manualCategory back to null
+    st = reducerMod.storeReducer(st, {
+      type: 'SET_MANUAL_CATEGORY',
+      channelKey: 'hbo',
+      category: 'all',
+    });
+    assert.equal(st.store.channels.hbo.manualCategory, null);
+
+    // HIDE_CHANNEL removes from channels & adds to hiddenChannels
+    st = reducerMod.storeReducer(st, { type: 'HIDE_CHANNEL', channelKey: 'hbo' });
+    assert.equal(Object.prototype.hasOwnProperty.call(st.store.channels, 'hbo'), false);
+    assert.equal(st.store.hiddenChannels.hbo, 'HBO');
+
+    // Explicit re-add with unhidePresent clears blocklist entry
+    st = reducerMod.storeReducer(st, {
+      type: 'SET_CHANNELS',
+      channels: { hbo: baseChannel },
+      unhidePresent: true,
+    });
+    assert.equal(Object.prototype.hasOwnProperty.call(st.store.hiddenChannels, 'hbo'), false);
+
+    // Hide again and test UNHIDE_CHANNEL + UNHIDE_ALL_CHANNELS
+    st = reducerMod.storeReducer(st, { type: 'HIDE_CHANNEL', channelKey: 'hbo' });
+    st = reducerMod.storeReducer(st, { type: 'UNHIDE_CHANNEL', channelKey: 'hbo' });
+    assert.equal(Object.keys(st.store.hiddenChannels).length, 0);
+
+    // UPDATE_EVENT updates matching event in place
+    st = reducerMod.storeReducer(st, {
+      type: 'ADD_EVENT',
+      event: {
+        id: 'ev-edit-1',
+        title: 'Team A vs Team B',
+        competition: 'EPL',
+        startTime: '2026-12-02T14:00:00.000Z',
+        endTime: '2026-12-02T16:00:00.000Z',
+        linkedChannels: [],
+        source: 'manual',
+      },
+    });
+    st = reducerMod.storeReducer(st, {
+      type: 'UPDATE_EVENT',
+      event: {
+        id: 'ev-edit-1',
+        title: 'Team A vs Team B (Updated)',
+        competition: 'Premier League',
+        league: 'EPL',
+        startTime: '2026-12-02T14:00:00.000Z',
+        endTime: '2026-12-02T16:00:00.000Z',
+        linkedChannels: ['hbo'],
+        source: 'manual',
+        origin: 'manual',
+      },
+    });
+    assert.equal(st.store.schedule[0].title, 'Team A vs Team B (Updated)');
+    assert.deepEqual(st.store.schedule[0].linkedChannels, ['hbo']);
   });
 
   console.log(`\nUnit tests: ${passed} passed, ${failed} failed\n`);

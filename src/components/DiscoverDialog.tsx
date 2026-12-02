@@ -62,6 +62,7 @@ const CATEGORY_LABELS: Record<CategoryKey, string> = {
 };
 
 type SearchState = 'idle' | 'loading' | 'results' | 'empty' | 'error';
+type OriginFilter = 'all' | 'live' | 'library';
 
 function getItemKey(item: DiscoverItem): string {
   if (item.protocol === 'hls') {
@@ -112,6 +113,7 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
   const [activeQuery, setActiveQuery] = useState('');
   const [searchState, setSearchState] = useState<SearchState>('idle');
   const [results, setResults] = useState<DiscoverItem[]>([]);
+  const [originFilter, setOriginFilter] = useState<OriginFilter>('all');
   const [liveError, setLiveError] = useState<string | null>(null);
   const [requestError, setRequestError] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -141,6 +143,7 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
       abortRef.current = controller;
 
       setActiveQuery(trimmed);
+      setOriginFilter('all');
       setSearchState('loading');
       setLiveError(null);
       setRequestError(null);
@@ -204,6 +207,7 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
 
     setAddedIds(new Set());
     setPlayingKey(null);
+    setOriginFilter('all');
     setValidationError(null);
     setLiveError(null);
     setRequestError(null);
@@ -421,122 +425,179 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
             </div>
           )}
 
-          {searchState === 'results' && (
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs leading-normal text-muted-foreground">
-                <span>
-                  พบ {results.length} ช่องสำหรับ “{activeQuery}”
-                </span>
-                {!engineOnline && (
-                  <span>Engine ออฟไลน์ — ช่อง ACE จะเปิดผ่านลิงก์ acestream://</span>
+          {searchState === 'results' && (() => {
+            const liveCount = results.filter(r => r.origin === 'live').length;
+            const libraryCount = results.filter(r => r.origin === 'library').length;
+            const visibleResults =
+              originFilter === 'all'
+                ? results
+                : results.filter(r => r.origin === originFilter);
+
+            return (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs leading-normal text-muted-foreground">
+                  <span className="tabular-nums">
+                    พบ {results.length} ช่องสำหรับ “{activeQuery}”
+                  </span>
+                  {!engineOnline && (
+                    <span>Engine ออฟไลน์ — ช่อง ACE จะเปิดผ่านลิงก์ acestream://</span>
+                  )}
+                </div>
+
+                {/* Origin Filter Pills (Live Public Network vs Local Library) */}
+                {(liveCount > 0 || libraryCount > 0) && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        { key: 'all', label: 'ทั้งหมด', count: results.length },
+                        { key: 'live', label: 'เครือข่ายสด', count: liveCount },
+                        { key: 'library', label: 'ในคลัง', count: libraryCount },
+                      ] as const
+                    ).map(tab => {
+                      const active = originFilter === tab.key;
+                      const disabled = tab.key !== 'all' && tab.count === 0;
+                      return (
+                        <button
+                          key={tab.key}
+                          type="button"
+                          disabled={disabled}
+                          aria-pressed={active}
+                          onClick={() => setOriginFilter(tab.key)}
+                          className={cn(
+                            'rounded-md border px-2.5 py-1 text-xs font-medium leading-normal tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40',
+                            active
+                              ? 'border-zinc-500 bg-accent text-foreground'
+                              : 'border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground'
+                          )}
+                        >
+                          {tab.label} ({tab.count})
+                        </button>
+                      );
+                    })}
+                  </div>
                 )}
-              </div>
 
-              <div className="divide-y divide-border rounded-md border border-border bg-background">
-                {results.map(item => {
-                  const key = getItemKey(item);
-                  const isAdded = item.inLibrary || addedIds.has(key);
-                  const isPlaying = playingKey === key;
-                  const categoryLabel = CATEGORY_LABELS[item.category] || item.category;
-                  const isHls = item.protocol === 'hls';
+                <div className="divide-y divide-border rounded-md border border-border bg-background">
+                  {visibleResults.map(item => {
+                    const key = getItemKey(item);
+                    const isAdded = item.inLibrary || addedIds.has(key);
+                    const isPlaying = playingKey === key;
+                    const categoryLabel = CATEGORY_LABELS[item.category] || item.category;
+                    const isHls = item.protocol === 'hls';
 
-                  return (
-                    <div
-                      key={key}
-                      className="flex flex-col gap-2.5 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between"
-                    >
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div
-                          className="truncate py-0.5 text-sm font-medium leading-normal text-foreground"
-                          title={item.name}
-                        >
-                          {item.name}
+                    return (
+                      <div
+                        key={key}
+                        className="flex flex-col gap-2.5 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between"
+                      >
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div
+                            className="truncate py-0.5 text-sm font-medium leading-normal text-foreground"
+                            title={item.name}
+                          >
+                            {item.name}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs leading-normal">
+                            <span className="text-muted-foreground">{categoryLabel}</span>
+
+                            <Badge variant="outline" className="font-mono text-[11px]">
+                              {isHls ? 'HLS' : 'ACE'}
+                            </Badge>
+
+                            {item.origin === 'live' && (
+                              <Badge
+                                variant="outline"
+                                className="border-blue-500/30 bg-blue-500/10 text-[11px] text-blue-300"
+                              >
+                                เครือข่ายสด
+                              </Badge>
+                            )}
+
+                            {item.origin === 'library' && (
+                              <Badge variant="secondary" className="text-[11px]">
+                                ในคลัง
+                              </Badge>
+                            )}
+
+                            {item.tier === 'S' && (
+                              <Badge
+                                variant="outline"
+                                className="border-amber-500/30 bg-amber-500/10 font-mono text-xs text-amber-400"
+                              >
+                                S
+                              </Badge>
+                            )}
+
+                            {item.tier === 'A' && (
+                              <Badge
+                                variant="outline"
+                                className="border-emerald-500/25 bg-emerald-500/10 font-mono text-xs text-emerald-400"
+                              >
+                                A
+                              </Badge>
+                            )}
+
+                            {typeof item.availability === 'number' && (
+                              <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                                {formatAvailability(item.availability)}
+                              </span>
+                            )}
+                          </div>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-1.5 text-xs leading-normal">
-                          <span className="text-muted-foreground">{categoryLabel}</span>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <Button
+                            type="button"
+                            variant="contrast"
+                            size="sm"
+                            disabled={isPlaying}
+                            onClick={() => void handlePlay(item)}
+                            className="h-9 flex-1 sm:h-8 sm:flex-none"
+                            title={
+                              isHls
+                                ? 'เล่นสตรีม HLS'
+                                : engineOnline
+                                  ? 'เล่นผ่าน Ace Stream Engine'
+                                  : 'เปิดลิงก์ acestream://'
+                            }
+                          >
+                            {isPlaying ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Play className="h-3.5 w-3.5 fill-current" />
+                            )}
+                            <span>{isPlaying ? 'กำลังเปิด...' : 'เล่น'}</span>
+                          </Button>
 
-                          <Badge variant="outline" className="font-mono text-[11px]">
-                            {isHls ? 'HLS' : 'ACE'}
-                          </Badge>
-
-                          {item.tier === 'S' && (
-                            <Badge
-                              variant="outline"
-                              className="border-amber-500/30 bg-amber-500/10 font-mono text-xs text-amber-400"
-                            >
-                              S
-                            </Badge>
-                          )}
-
-                          {item.tier === 'A' && (
-                            <Badge
-                              variant="outline"
-                              className="border-emerald-500/25 bg-emerald-500/10 font-mono text-xs text-emerald-400"
-                            >
-                              A
-                            </Badge>
-                          )}
-
-                          {typeof item.availability === 'number' && (
-                            <span className="font-mono text-xs text-muted-foreground">
-                              {formatAvailability(item.availability)}
-                            </span>
-                          )}
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={isAdded}
+                            onClick={() => handleAdd(item)}
+                            className="h-9 flex-1 sm:h-8 sm:flex-none"
+                          >
+                            {isAdded ? (
+                              <>
+                                <Check className="h-3.5 w-3.5 text-emerald-400" />
+                                <span>อยู่ในคลัง</span>
+                              </>
+                            ) : (
+                              <>
+                                <Plus className="h-3.5 w-3.5" />
+                                <span>เพิ่มเข้าคลัง</span>
+                              </>
+                            )}
+                          </Button>
                         </div>
                       </div>
-
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        <Button
-                          type="button"
-                          variant="contrast"
-                          size="sm"
-                          disabled={isPlaying}
-                          onClick={() => void handlePlay(item)}
-                          className="h-9 flex-1 sm:h-8 sm:flex-none"
-                          title={
-                            isHls
-                              ? 'เล่นสตรีม HLS'
-                              : engineOnline
-                                ? 'เล่นผ่าน Ace Stream Engine'
-                                : 'เปิดลิงก์ acestream://'
-                          }
-                        >
-                          {isPlaying ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Play className="h-3.5 w-3.5 fill-current" />
-                          )}
-                          <span>{isPlaying ? 'กำลังเปิด...' : 'เล่น'}</span>
-                        </Button>
-
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          disabled={isAdded}
-                          onClick={() => handleAdd(item)}
-                          className="h-9 flex-1 sm:h-8 sm:flex-none"
-                        >
-                          {isAdded ? (
-                            <>
-                              <Check className="h-3.5 w-3.5 text-emerald-400" />
-                              <span>อยู่ในคลัง</span>
-                            </>
-                          ) : (
-                            <>
-                              <Plus className="h-3.5 w-3.5" />
-                              <span>เพิ่มเข้าคลัง</span>
-                            </>
-                          )}
-                        </Button>
-                      </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
         </div>
       </DialogContent>
     </Dialog>

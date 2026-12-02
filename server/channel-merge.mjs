@@ -8,7 +8,7 @@ import {
 } from '../shared/channel-rules.mjs';
 import { hasOwn } from './validation.mjs';
 
-export function mergeExtracted(channels, extracted) {
+export function mergeExtracted(channels, extracted, hiddenChannels = null) {
   for (const item of extracted) {
     const isHLS = item.protocol === 'hls' || (!item.cid && item.streamUrl);
     const uniqueKey = isHLS ? item.streamUrl : item.cid;
@@ -17,6 +17,7 @@ export function mergeExtracted(channels, extracted) {
     const rawName = item.name || uniqueKey;
     const { canonical, tags: qualityTags } = normalizeChannelName(rawName);
     const key = generateChannelKey(canonical, uniqueKey);
+    if (hiddenChannels && hasOwn(hiddenChannels, key)) continue;
     const itemTags = Array.isArray(item.tags) ? [...new Set(item.tags.filter(Boolean))] : [];
     const category = categorizeChannel(canonical, itemTags);
 

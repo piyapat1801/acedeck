@@ -8,6 +8,9 @@ import {
   Activity,
   Square,
   Calendar,
+  Compass,
+  PanelRightClose,
+  PanelRightOpen,
   Menu,
   X,
 } from 'lucide-react';
@@ -21,6 +24,7 @@ export interface TopHeaderProps {
   searchQuery: string;
   onSearchChange: (query: string) => void;
   onOpenMobileNav: () => void;
+  onOpenDiscover: () => void;
   isTesting: boolean;
   onCancelBatch: () => void;
   onTestVisible: () => void;
@@ -28,6 +32,8 @@ export interface TopHeaderProps {
   hasVisibleHLS: boolean;
   sortedCount: number;
   liveMatchesCount: number;
+  desktopScheduleOpen: boolean;
+  onToggleDesktopSchedule: () => void;
   onToggleSchedule: () => void;
   totalChannels: number;
   syncing: boolean;
@@ -39,6 +45,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   searchQuery,
   onSearchChange,
   onOpenMobileNav,
+  onOpenDiscover,
   isTesting,
   onCancelBatch,
   onTestVisible,
@@ -46,6 +53,8 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   hasVisibleHLS,
   sortedCount,
   liveMatchesCount,
+  desktopScheduleOpen,
+  onToggleDesktopSchedule,
   onToggleSchedule,
   totalChannels,
   syncing,
@@ -72,7 +81,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
         value={searchQuery}
         onChange={e => onSearchChange(e.target.value)}
       />
-      {searchQuery && (
+      {searchQuery ? (
         <button
           type="button"
           aria-label="ล้างคำค้นหา"
@@ -81,10 +90,30 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
         >
           <X className="h-3.5 w-3.5" />
         </button>
+      ) : (
+        <kbd
+          aria-hidden="true"
+          className="pointer-events-none absolute right-2.5 top-1/2 hidden -translate-y-1/2 rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:inline-flex"
+        >
+          /
+        </kbd>
       )}
     </div>
 
     <div className="ml-auto flex items-center gap-2">
+      {/* Quick Discover Shortcut (sm+; mobile accesses prominently at top of drawer) */}
+      <Button
+        variant="outline"
+        size="sm"
+        onClick={onOpenDiscover}
+        aria-label="เปิดค้นหาช่องสด"
+        title="ค้นหาช่องสดจากเครือข่ายสาธารณะ"
+        className="hidden h-9 sm:inline-flex"
+      >
+        <Compass className="h-4 w-4 text-primary" />
+        <span className="hidden md:inline">ค้นหาสด</span>
+      </Button>
+
       {/* Test Visible / Cancel */}
       {isTesting ? (
         <Button
@@ -127,7 +156,30 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
         <Calendar className="h-4 w-4" />
         <span className="hidden sm:inline">ตารางแข่ง</span>
         {liveMatchesCount > 0 && (
-          <Badge variant="live" className="px-1.5 py-0 font-mono text-[10px]">
+          <Badge variant="live" className="px-1.5 py-0 font-mono text-[10px] tabular-nums">
+            {liveMatchesCount}
+          </Badge>
+        )}
+      </Button>
+
+      {/* Desktop Schedule Panel Toggle (xl+) */}
+      <Button
+        variant={desktopScheduleOpen ? 'secondary' : 'outline'}
+        size="sm"
+        onClick={onToggleDesktopSchedule}
+        aria-label={desktopScheduleOpen ? 'ซ่อนแผงตารางแข่ง' : 'แสดงแผงตารางแข่ง'}
+        aria-pressed={desktopScheduleOpen}
+        title={desktopScheduleOpen ? 'ซ่อนแผงตารางแข่ง' : 'แสดงแผงตารางแข่ง'}
+        className="hidden h-9 xl:inline-flex"
+      >
+        {desktopScheduleOpen ? (
+          <PanelRightClose className="h-4 w-4" />
+        ) : (
+          <PanelRightOpen className="h-4 w-4" />
+        )}
+        <span className="hidden 2xl:inline">ตารางแข่ง</span>
+        {!desktopScheduleOpen && liveMatchesCount > 0 && (
+          <Badge variant="live" className="px-1.5 py-0 font-mono text-[10px] tabular-nums">
             {liveMatchesCount}
           </Badge>
         )}

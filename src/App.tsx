@@ -1,8 +1,15 @@
 /* ── AceDeck — Broadcast Control Room (shadcn/ui blocks: sidebar-07 + dashboard-01) ── */
 
 import React, { Suspense, useReducer, useEffect, useCallback, useRef, useState, useMemo } from 'react';
-import { X, AlertCircle, RotateCcw } from 'lucide-react';
-import type { AppStore, CategoryKey, CurationFilterMode, DiscoverItem, EngineStatus } from '@/types';
+import { AlertCircle, RotateCcw } from 'lucide-react';
+import type {
+  AppStore,
+  CategoryKey,
+  CurationFilterMode,
+  DiscoverItem,
+  EngineStatus,
+  ScheduleEvent,
+} from '@/types';
 import { buildSmoothM3U, downloadM3U, isHLSStream, isInfohashStream } from '@/utils/m3u';
 import { isEventLive } from '@/utils/parser';
 import { mergeDiscoverItem, mergePastedChannels } from '@/utils/channelImport';
@@ -18,8 +25,9 @@ import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts';
 import { useChannelFilter } from '@/hooks/useChannelFilter';
 import { SidebarNav } from '@/components/layout/SidebarNav';
 import { TopHeader } from '@/components/layout/TopHeader';
-import { KpiStrip } from '@/components/layout/KpiStrip';
+import { WorkspaceHeader } from '@/components/layout/WorkspaceHeader';
 import { ChannelFilterToolbar } from '@/components/layout/ChannelFilterToolbar';
+import type { ChannelViewMode } from '@/components/layout/ChannelFilterToolbar';
 import { ChannelGrid } from '@/components/layout/ChannelGrid';
 import { ToastBanner } from '@/components/layout/ToastBanner';
 import { SchedulePanel } from '@/components/SchedulePanel';
@@ -27,24 +35,70 @@ import { SourcesModal } from '@/components/SourcesModal';
 import { SettingsDialog } from '@/components/SettingsDialog';
 import { DiscoverDialog } from '@/components/DiscoverDialog';
 import { Button } from '@/components/ui/button';
-import { Sheet, SheetClose, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { cn } from '@/lib/utils';
 
 const HlsPlayerDialog = React.lazy(() =>
   import('@/components/HlsPlayerDialog').then(m => ({ default: m.HlsPlayerDialog }))
 );
 
+function readStoredBool(key: string, fallback: boolean): boolean {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+  } catch {
+    // Ignore storage errors in restricted browser contexts.
+  }
+  return fallback;
+}
+
+function readStoredViewMode(): ChannelViewMode {
+  try {
+    const raw = window.localStorage.getItem('acedeck:viewMode');
+    if (raw === 'grid' || raw === 'list') return raw;
+  } catch {
+    // Ignore storage errors.
+  }
+  return 'grid';
+}
+
 const App: React.FC = () => {
   const [state, dispatch] = useReducer(storeReducer, defaultState);
   const { store, engine, activeCategory, curationMode, searchQuery, filterSmooth, filterHideDead, sortBy } = state;
   const searchRef = useRef<HTMLInputElement>(null);
 
-  // Navigation & Dialog shell states
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  // Navigation, Layout Preferences & Dialog Shell States
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
+    readStoredBool('acedeck:sidebarCollapsed', false)
+  );
+  const [desktopScheduleOpen, setDesktopScheduleOpen] = useState(() =>
+    readStoredBool('acedeck:desktopScheduleOpen', true)
+  );
+  const [viewMode, setViewMode] = useState<ChannelViewMode>(() => readStoredViewMode());
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [showDiscover, setShowDiscover] = useState(false);
   const [discoverSeedQuery, setDiscoverSeedQuery] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Persist lightweight UI layout preferences
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('acedeck:sidebarCollapsed', String(sidebarCollapsed));
+    } catch {}
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('acedeck:desktopScheduleOpen', String(desktopScheduleOpen));
+    } catch {}
+  }, [desktopScheduleOpen]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('acedeck:viewMode', viewMode);
+    } catch {}
+  }, [viewMode]);
 
   // Latest-state refs for async hooks & callbacks
   const storeRef = useRef<AppStore>(store);
@@ -92,6 +146,7 @@ const App: React.FC = () => {
 
   const {
     hlsTarget,
+    lastPlayedKey,
     closeHlsPlayer,
     playChannel,
     handlePlayDiscoverItem,
@@ -133,22 +188,22 @@ const App: React.FC = () => {
 
   useKeyboardShortcuts({ searchRef, anyOverlayOpen, onClearSearch: handleClearSearch });
 
-  /* ── Import Raw Paste (Immutable + Normalized + Curated) ── */
+  /* ── Import Raw Paste (Immutable + Normalized + Curated + Un-hide) ── */
   const handleImportPaste = useCallback(
     (items: { cid: string; label: string }[]) => {
       const channels = mergePastedChannels(storeRef.current.channels, items);
-      dispatch({ type: 'SET_CHANNELS', channels });
+      dispatch({ type: 'SET_CHANNELS', channels, unhidePresent: true });
       dispatch({ type: 'SHOW_SOURCES', show: false });
       notify(`นำเข้า ${items.length} รายการเรียบร้อย`, 'info');
     },
     [notify]
   );
 
-  /* ── Discover: Add Item to Library (Immutable + Prototype-Safe + Curated) ── */
+  /* ── Discover: Add Item to Library (Immutable + Prototype-Safe + Curated + Un-hide) ── */
   const handleAddDiscoverItem = useCallback(
     (item: DiscoverItem) => {
       const { channels, displayName } = mergeDiscoverItem(storeRef.current.channels, item);
-      dispatch({ type: 'SET_CHANNELS', channels });
+      dispatch({ type: 'SET_CHANNELS', channels, unhidePresent: true });
       notify(`เพิ่มช่อง "${displayName}" เข้าคลังแล้ว`, 'info');
     },
     [notify]
@@ -202,6 +257,51 @@ const App: React.FC = () => {
     dispatch({ type: 'UPDATE_CHANNEL_BANNER', channelKey, bannerUrl });
   }, []);
 
+  const handleSetManualCategory = useCallback(
+    (channelKey: string, category: CategoryKey | null) => {
+      dispatch({ type: 'SET_MANUAL_CATEGORY', channelKey, category });
+      notify('อัปเดตหมวดหมู่ช่องแล้ว', 'info');
+    },
+    [notify]
+  );
+
+  const handleHideChannel = useCallback(
+    (channelKey: string) => {
+      const name = Object.prototype.hasOwnProperty.call(storeRef.current.channels, channelKey)
+        ? storeRef.current.channels[channelKey]?.canonicalName
+        : '';
+      dispatch({ type: 'HIDE_CHANNEL', channelKey });
+      notify(
+        name
+          ? `ซ่อนช่อง "${name}" ถาวรแล้ว (กู้คืนได้ในหน้าตั้งค่า)`
+          : 'ซ่อนช่องถาวรแล้ว (กู้คืนได้ในหน้าตั้งค่า)',
+        'info'
+      );
+    },
+    [notify]
+  );
+
+  const handleUnhideChannel = useCallback(
+    (channelKey: string) => {
+      dispatch({ type: 'UNHIDE_CHANNEL', channelKey });
+      notify('กู้คืนรายชื่อช่องแล้ว กดซิงค์เพื่อดึงช่องกลับมา', 'info');
+    },
+    [notify]
+  );
+
+  const handleUnhideAllChannels = useCallback(() => {
+    dispatch({ type: 'UNHIDE_ALL_CHANNELS' });
+    notify('กู้คืนช่องที่ซ่อนทั้งหมดแล้ว กดซิงค์เพื่อดึงช่องกลับมา', 'info');
+  }, [notify]);
+
+  const handleUpdateEvent = useCallback(
+    (event: ScheduleEvent) => {
+      dispatch({ type: 'UPDATE_EVENT', event });
+      notify('บันทึกรายการแข่งขันแล้ว', 'info');
+    },
+    [notify]
+  );
+
   const handleLoadDemo = useCallback(() => {
     dispatch({ type: 'LOAD_DEMO' });
     notify('โหลดข้อมูลตัวอย่างแล้ว', 'info');
@@ -233,10 +333,30 @@ const App: React.FC = () => {
     dispatch({ type: 'RESET_FILTERS' });
   }, []);
 
-  const liveMatchesCount = useMemo(
-    () => store.schedule.filter(ev => isEventLive(ev, nowMs)).length,
-    [store.schedule, nowMs]
-  );
+  const handleFocusSchedule = useCallback(() => {
+    if (window.innerWidth < 1280) {
+      dispatch({ type: 'SHOW_SCHEDULE', show: true });
+    } else {
+      setDesktopScheduleOpen(true);
+    }
+  }, []);
+
+  const { liveMatchesCount, liveEventByChannel } = useMemo(() => {
+    let count = 0;
+    const byChannel: Record<string, ScheduleEvent> = {};
+    for (const ev of store.schedule) {
+      if (!isEventLive(ev, nowMs)) continue;
+      count++;
+      for (const chKey of ev.linkedChannels || []) {
+        if (chKey && !Object.prototype.hasOwnProperty.call(byChannel, chKey)) {
+          byChannel[chKey] = ev;
+        }
+      }
+    }
+    return { liveMatchesCount: count, liveEventByChannel: byChannel };
+  }, [store.schedule, nowMs]);
+
+  const hiddenChannelsCount = Object.keys(store.hiddenChannels || {}).length;
 
   return (
     <div className="flex h-screen overflow-hidden bg-background text-foreground">
@@ -252,6 +372,7 @@ const App: React.FC = () => {
           activeCategory={activeCategory}
           categoryCounts={categoryCounts}
           sourcesCount={store.sources.length}
+          hiddenCount={hiddenChannelsCount}
           engine={engine}
           settings={store.settings}
           onToggleCollapse={() => setSidebarCollapsed(c => !c)}
@@ -274,6 +395,7 @@ const App: React.FC = () => {
             activeCategory={activeCategory}
             categoryCounts={categoryCounts}
             sourcesCount={store.sources.length}
+            hiddenCount={hiddenChannelsCount}
             engine={engine}
             settings={store.settings}
             onSelectCategory={handleSelectCategory}
@@ -285,13 +407,14 @@ const App: React.FC = () => {
         </SheetContent>
       </Sheet>
 
-      {/* ── Center Workspace + Optional Right Schedule Panel ── */}
+      {/* ── Center Workspace + Collapsible Desktop Schedule Panel ── */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <TopHeader
           searchRef={searchRef}
           searchQuery={searchQuery}
           onSearchChange={query => dispatch({ type: 'SET_SEARCH', query })}
           onOpenMobileNav={() => setMobileNavOpen(true)}
+          onOpenDiscover={handleOpenDiscover}
           isTesting={isTesting}
           onCancelBatch={cancelBatch}
           onTestVisible={testVisible}
@@ -299,21 +422,27 @@ const App: React.FC = () => {
           hasVisibleHLS={hasVisibleHLS}
           sortedCount={sortedKeys.length}
           liveMatchesCount={liveMatchesCount}
+          desktopScheduleOpen={desktopScheduleOpen}
+          onToggleDesktopSchedule={() => setDesktopScheduleOpen(o => !o)}
           onToggleSchedule={() => dispatch({ type: 'SHOW_SCHEDULE', show: !state.showSchedule })}
           totalChannels={totalChannels}
           syncing={syncing}
           onSyncAll={handleSyncAll}
         />
 
-        {/* ── Main Body + Desktop Right Schedule ── */}
+        {/* ── Main Body + Optional Desktop Right Schedule ── */}
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-            <KpiStrip
+            <WorkspaceHeader
+              activeCategory={activeCategory}
               smoothChannelsCount={smoothChannelsCount}
               liveMatchesCount={liveMatchesCount}
+              filterSmooth={filterSmooth}
               engine={engine}
               visibleCount={visibleCount}
               sortedCount={sortedKeys.length}
+              onToggleSmooth={() => dispatch({ type: 'TOGGLE_SMOOTH' })}
+              onFocusSchedule={handleFocusSchedule}
               onOpenSettings={handleOpenSettings}
             />
 
@@ -339,7 +468,7 @@ const App: React.FC = () => {
             {/* ── Batch Test Progress Bar ── */}
             {isTesting && (
               <div className="flex shrink-0 items-center gap-3 border-b border-border bg-card/50 px-4 py-2 text-xs">
-                <span className="font-mono text-muted-foreground">
+                <span className="font-mono tabular-nums text-muted-foreground">
                   กำลังทดสอบ {testingIdx + 1} / {testQueue.length}
                 </span>
                 <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-secondary">
@@ -357,11 +486,13 @@ const App: React.FC = () => {
               filterHideDead={filterHideDead}
               hasActiveFilters={hasActiveFilters}
               sortBy={sortBy}
+              viewMode={viewMode}
               onCurationModeChange={(mode: CurationFilterMode) => dispatch({ type: 'SET_CURATION_MODE', mode })}
               onToggleSmooth={() => dispatch({ type: 'TOGGLE_SMOOTH' })}
               onToggleHideDead={() => dispatch({ type: 'TOGGLE_HIDE_DEAD' })}
               onResetFilters={handleResetFilters}
               onSortChange={nextSort => dispatch({ type: 'SET_SORT', sortBy: nextSort })}
+              onViewModeChange={setViewMode}
             />
 
             <ChannelGrid
@@ -376,6 +507,10 @@ const App: React.FC = () => {
               settings={store.settings}
               engineOnline={engine.online}
               testingCid={testingCid}
+              viewMode={viewMode}
+              wideGrid={!desktopScheduleOpen}
+              liveEventByChannel={liveEventByChannel}
+              lastPlayedKey={lastPlayedKey}
               onSyncAll={handleSyncAll}
               onOpenSources={handleOpenSources}
               onLoadDemo={handleLoadDemo}
@@ -387,47 +522,17 @@ const App: React.FC = () => {
               onPinPrimary={handlePinPrimary}
               onPromote={handlePromote}
               onUpdateBanner={handleUpdateBanner}
+              onSetManualCategory={handleSetManualCategory}
+              onHideChannel={handleHideChannel}
               onNotify={notify}
               onPlayHls={handlePlayHls}
               onPlayPrimary={playChannel}
             />
           </div>
 
-          {/* ── Desktop Right Schedule Panel (xl+) ── */}
-          <aside className="hidden w-80 shrink-0 flex-col border-l border-border bg-card xl:flex 2xl:w-96">
-            <SchedulePanel
-              schedule={store.schedule}
-              channels={store.channels}
-              engineOnline={engine.online}
-              syncingSchedule={syncingSchedule}
-              onSyncSchedule={handleSyncSchedule}
-              onAddEvent={ev => dispatch({ type: 'ADD_EVENT', event: ev })}
-              onRemoveEvent={id => dispatch({ type: 'REMOVE_EVENT', id })}
-              onBulkAddEvents={events => dispatch({ type: 'BULK_EVENTS', events })}
-              onPlayChannel={playChannel}
-            />
-          </aside>
-        </div>
-      </div>
-
-      {/* ── Mobile / Tablet Schedule Sheet (< xl) — Proper Flex Layout, Zero Dead Gap ── */}
-      <Sheet open={state.showSchedule} onOpenChange={open => dispatch({ type: 'SHOW_SCHEDULE', show: open })}>
-        <SheetContent side="right" hideClose className="p-0">
-          <SheetHeader className="sr-only">
-            <SheetTitle>ตารางแข่ง</SheetTitle>
-            <SheetDescription>รายการแข่งขันสดและกำลังจะมาถึง</SheetDescription>
-          </SheetHeader>
-          <div className="flex h-full flex-col">
-            <div className="flex h-10 shrink-0 items-center justify-between border-b border-border px-4">
-              <span className="text-xs font-semibold text-foreground">ตารางแข่ง (ICT +7)</span>
-              <SheetClose
-                aria-label="ปิด"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <X className="h-4 w-4" />
-              </SheetClose>
-            </div>
-            <div className="flex min-h-0 flex-1 flex-col">
+          {/* ── Desktop Right Schedule Panel (xl+, Collapsible) ── */}
+          {desktopScheduleOpen && (
+            <aside className="hidden w-80 shrink-0 flex-col border-l border-border bg-card xl:flex 2xl:w-96">
               <SchedulePanel
                 schedule={store.schedule}
                 channels={store.channels}
@@ -435,12 +540,39 @@ const App: React.FC = () => {
                 syncingSchedule={syncingSchedule}
                 onSyncSchedule={handleSyncSchedule}
                 onAddEvent={ev => dispatch({ type: 'ADD_EVENT', event: ev })}
+                onUpdateEvent={handleUpdateEvent}
                 onRemoveEvent={id => dispatch({ type: 'REMOVE_EVENT', id })}
                 onBulkAddEvents={events => dispatch({ type: 'BULK_EVENTS', events })}
                 onPlayChannel={playChannel}
+                onDiscoverQuery={handleOpenDiscoverWithQuery}
               />
-            </div>
-          </div>
+            </aside>
+          )}
+        </div>
+      </div>
+
+      {/* ── Mobile / Tablet Schedule Sheet (< xl) — Single Unified Header ── */}
+      <Sheet open={state.showSchedule} onOpenChange={open => dispatch({ type: 'SHOW_SCHEDULE', show: open })}>
+        <SheetContent side="right" hideClose className="p-0">
+          <SheetHeader className="sr-only">
+            <SheetTitle>ตารางแข่ง</SheetTitle>
+            <SheetDescription>รายการแข่งขันสดและกำลังจะมาถึง</SheetDescription>
+          </SheetHeader>
+          <SchedulePanel
+            schedule={store.schedule}
+            channels={store.channels}
+            engineOnline={engine.online}
+            syncingSchedule={syncingSchedule}
+            showTimezoneInHeader
+            onCloseSheet={() => dispatch({ type: 'SHOW_SCHEDULE', show: false })}
+            onSyncSchedule={handleSyncSchedule}
+            onAddEvent={ev => dispatch({ type: 'ADD_EVENT', event: ev })}
+            onUpdateEvent={handleUpdateEvent}
+            onRemoveEvent={id => dispatch({ type: 'REMOVE_EVENT', id })}
+            onBulkAddEvents={events => dispatch({ type: 'BULK_EVENTS', events })}
+            onPlayChannel={playChannel}
+            onDiscoverQuery={handleOpenDiscoverWithQuery}
+          />
         </SheetContent>
       </Sheet>
 
@@ -469,6 +601,9 @@ const App: React.FC = () => {
         onOpenChange={open => dispatch({ type: 'SHOW_SETTINGS', show: open })}
         settings={store.settings}
         engine={engine}
+        hiddenChannels={store.hiddenChannels}
+        onUnhideChannel={handleUnhideChannel}
+        onUnhideAllChannels={handleUnhideAllChannels}
         onSave={handleSaveSettings}
         onLoadDemo={handleLoadDemo}
       />

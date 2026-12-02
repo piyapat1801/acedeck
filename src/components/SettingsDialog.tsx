@@ -1,6 +1,7 @@
 /* ── SettingsDialog — Draft-State System Settings & Safe Demo Loader (shadcn/ui) ── */
 
 import React, { useState, useEffect } from 'react';
+import { RotateCcw } from 'lucide-react';
 import type { EngineStatus, Settings } from '@/types';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -22,6 +23,9 @@ interface SettingsDialogProps {
   onOpenChange: (open: boolean) => void;
   settings: Settings;
   engine: EngineStatus;
+  hiddenChannels?: Record<string, string>;
+  onUnhideChannel?: (channelKey: string) => void;
+  onUnhideAllChannels?: () => void;
   onSave: (settings: Settings) => void;
   onLoadDemo: () => void;
 }
@@ -33,9 +37,13 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   onOpenChange,
   settings,
   engine,
+  hiddenChannels,
+  onUnhideChannel,
+  onUnhideAllChannels,
   onSave,
   onLoadDemo,
 }) => {
+  const hiddenEntries = Object.entries(hiddenChannels || {});
   const [host, setHost] = useState(settings.engineHost);
   const [port, setPort] = useState(String(settings.enginePort));
   const [probeDuration, setProbeDuration] = useState(settings.probeDurationSec);
@@ -186,6 +194,62 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   onCheckedChange={setAutoPromote}
                 />
               </div>
+            </div>
+
+            <Separator />
+
+            {/* Hidden Channels Blocklist Recovery */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-foreground">
+                  ช่องที่ซ่อนถาวร ({hiddenEntries.length})
+                </span>
+                {hiddenEntries.length > 0 && onUnhideAllChannels && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={onUnhideAllChannels}
+                    className="h-7 px-2 text-xs"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>กู้คืนทั้งหมด</span>
+                  </Button>
+                )}
+              </div>
+
+              {hiddenEntries.length === 0 ? (
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  ยังไม่มีช่องที่ซ่อน — ซ่อนช่องที่ไม่ต้องการได้จากเมนู ⋯ บนการ์ดช่องเพื่อไม่ให้กลับมาเมื่อซิงค์ใหม่
+                </p>
+              ) : (
+                <>
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    ช่องเหล่านี้จะถูกข้ามเมื่อซิงค์แหล่งข้อมูล กดกู้คืนเพื่อให้กลับมาในรอบซิงค์ถัดไป
+                  </p>
+                  <div className="max-h-36 divide-y divide-border overflow-y-auto rounded-md border border-border bg-background">
+                    {hiddenEntries.map(([key, name]) => (
+                      <div key={key} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                        <span className="min-w-0 flex-1 truncate py-0.5 text-foreground" title={name}>
+                          {name}
+                        </span>
+                        {onUnhideChannel && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => onUnhideChannel(key)}
+                            className="h-7 shrink-0 px-2 text-xs"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            <span>กู้คืน</span>
+                          </Button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
             </div>
 
             <Separator />

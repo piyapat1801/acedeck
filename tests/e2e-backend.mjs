@@ -1345,6 +1345,63 @@ async function testDiskMigrationAndCorruptRecovery() {
   }
 }
 
+async function testHiddenChannelsBlocklist() {
+  console.log('\n── Test: Hidden Channels Blocklist & Sync Exclusion ──');
+
+  // Reject malformed hiddenChannels with HTTP 400
+  const store = (await fetchJSON(`${BACKEND_URL}/api/store`)).data;
+  const badHidden = await fetchJSON(`${BACKEND_URL}/api/store`, {
+    method: 'POST',
+    body: JSON.stringify({ ...store, hiddenChannels: ['not-an-object'] }),
+  });
+  assert(
+    badHidden.status === 400,
+    'POST /api/store rejects non-object hiddenChannels with HTTP 400',
+    `status=${badHidden.status}`
+  );
+
+  // Persist hidden channel key and verify sync-all skips re-importing it
+  const hiddenKey = 'monomax-1';
+  const nextChannels = { ...(store.channels || {}) };
+  delete nextChannels[hiddenKey];
+  const saveRes = await fetchJSON(`${BACKEND_URL}/api/store`, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...store,
+      sources: [
+        {
+          id: 'src-m3u-hidden-test',
+          name: 'Hidden Test M3U',
+          type: 'm3u',
+          url: `${MOCK_SOURCE_URL}/playlist.m3u`,
+          enabled: true,
+          lastSyncStatus: null,
+          lastSyncAt: null,
+          extractedCount: 0,
+        },
+      ],
+      channels: nextChannels,
+      hiddenChannels: { [hiddenKey]: 'Monomax 1' },
+    }),
+  });
+  assert(saveRes.status === 200 && saveRes.data.ok === true, 'POST /api/store persists hiddenChannels map');
+
+  const syncRes = await fetchJSON(`${BACKEND_URL}/api/sources/sync-all`, { method: 'POST' });
+  const reimportedHidden = Object.prototype.hasOwnProperty.call(syncRes.data.channels || {}, hiddenKey);
+  assert(
+    syncRes.status === 200 && !reimportedHidden && Object.keys(syncRes.data.channels || {}).length > 0,
+    'POST /api/sources/sync-all skips channels in hiddenChannels blocklist',
+    `reimported=${reimportedHidden}, channels=${Object.keys(syncRes.data.channels || {}).length}`
+  );
+
+  const afterStore = (await fetchJSON(`${BACKEND_URL}/api/store`)).data;
+  assert(
+    afterStore.hiddenChannels?.[hiddenKey] === 'Monomax 1',
+    'GET /api/store retains hiddenChannels after sync-all',
+    `hidden=${JSON.stringify(afterStore.hiddenChannels)}`
+  );
+}
+
 // ══════════════════════════════════════════════════════════════
 //  MAIN
 // ══════════════════════════════════════════════════════════════
@@ -1384,6 +1441,7 @@ async function main() {
     await testSyncSingleAndCurate();
     await testConcurrencyAndMultiKeyword();
     await testContentTypeCsrfAndStaticServing();
+    await testHiddenChannelsBlocklist();
     await testDiskMigrationAndCorruptRecovery();
 
     // ── Report ──

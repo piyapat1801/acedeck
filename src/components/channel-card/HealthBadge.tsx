@@ -35,7 +35,7 @@ export const HealthBadge: React.FC<HealthBadgeProps> = ({ probe, compact }) => {
           probe.rating === 'dead' && 'bg-red-400'
         )}
       />
-      <span className="font-mono">{probe.score}</span>
+      <span className="font-mono tabular-nums">{probe.score}</span>
       {!compact && <span>{label}</span>}
     </Badge>
   );

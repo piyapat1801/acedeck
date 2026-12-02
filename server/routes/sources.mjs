@@ -16,7 +16,7 @@ sourcesRouter.post('/api/sources/sync-all', asyncHandler(async (req, res) => {
 
   const latestStore = loadStore();
   const channels = { ...latestStore.channels };
-  mergeExtracted(channels, extracted);
+  mergeExtracted(channels, extracted, latestStore.hiddenChannels);
 
   for (const r of results) {
     const src = latestStore.sources.find(s => s.id === r.sourceId);
@@ -45,7 +45,7 @@ sourcesRouter.post('/api/sources/sync/:id', asyncHandler(async (req, res) => {
   const { results, extracted } = await fetchAllSources([{ ...source, enabled: true }]);
   const latestStore = loadStore();
   const channels = { ...latestStore.channels };
-  mergeExtracted(channels, extracted);
+  mergeExtracted(channels, extracted, latestStore.hiddenChannels);
 
   const latestSource = latestStore.sources.find(s => s.id === req.params.id);
   if (latestSource && results[0]) {

@@ -44,6 +44,7 @@ export interface SidebarNavProps {
   activeCategory: CategoryKey;
   categoryCounts: Record<string, number>;
   sourcesCount: number;
+  hiddenCount?: number;
   engine: EngineStatus;
   settings: Pick<Settings, 'engineHost' | 'enginePort'>;
   onToggleCollapse?: () => void;
@@ -59,6 +60,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
   activeCategory,
   categoryCounts,
   sourcesCount,
+  hiddenCount = 0,
   engine,
   settings,
   onToggleCollapse,
@@ -97,6 +99,26 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       )}
     </div>
 
+    {/* Prominent Discover Entry (Core Workflow — above categories) */}
+    <div className="border-b border-border px-2 py-2.5">
+      <button
+        type="button"
+        onClick={() => {
+          onOpenDiscover();
+          onSelectClose?.();
+        }}
+        title="ค้นหาช่องสดจากเครือข่ายสาธารณะ"
+        aria-label="ค้นหาช่องสด"
+        className={cn(
+          'flex h-9 w-full items-center gap-2.5 rounded-md border border-border bg-background/80 px-2.5 text-xs font-medium leading-normal text-foreground transition-colors hover:border-zinc-600 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+          collapsed && 'justify-center px-0'
+        )}
+      >
+        <Compass className="h-4 w-4 shrink-0 text-primary" />
+        {!collapsed && <span className="flex-1 truncate py-0.5 text-left">ค้นหาช่องสด</span>}
+      </button>
+    </div>
+
     {/* Category Navigation */}
     <div className="flex-1 space-y-1 overflow-y-auto px-2 py-3">
       {!collapsed && (
@@ -128,7 +150,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
             {!collapsed && (
               <>
                 <span className="flex-1 truncate py-0.5 text-left">{cat.label}</span>
-                <span className="font-mono text-[11px] text-muted-foreground">
+                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
                   {categoryCounts[cat.key] || 0}
                 </span>
               </>
@@ -142,22 +164,6 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       {!collapsed && (
         <div className="px-2 pb-1.5 text-xs font-medium text-muted-foreground">ระบบ</div>
       )}
-      <button
-        type="button"
-        onClick={() => {
-          onOpenDiscover();
-          onSelectClose?.();
-        }}
-        title="ค้นหาช่องสด"
-        aria-label="ค้นหาช่องสด"
-        className={cn(
-          'flex h-9 w-full items-center gap-2.5 rounded-md px-2.5 text-xs font-medium leading-normal text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-          collapsed && 'justify-center px-0'
-        )}
-      >
-        <Compass className="h-4 w-4 shrink-0" />
-        {!collapsed && <span className="flex-1 truncate py-0.5 text-left">ค้นหาช่องสด</span>}
-      </button>
 
       <button
         type="button"
@@ -176,7 +182,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
         {!collapsed && (
           <>
             <span className="flex-1 truncate py-0.5 text-left">แหล่งข้อมูล</span>
-            <span className="font-mono text-[11px] text-muted-foreground">{sourcesCount}</span>
+            <span className="font-mono text-[11px] tabular-nums text-muted-foreground">{sourcesCount}</span>
           </>
         )}
       </button>
@@ -195,7 +201,19 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
         )}
       >
         <SettingsIcon className="h-4 w-4 shrink-0" />
-        {!collapsed && <span className="flex-1 truncate py-0.5 text-left">ตั้งค่า</span>}
+        {!collapsed && (
+          <>
+            <span className="flex-1 truncate py-0.5 text-left">ตั้งค่า</span>
+            {hiddenCount > 0 && (
+              <span
+                className="font-mono text-[11px] tabular-nums text-muted-foreground"
+                title={`มีช่องที่ซ่อนไว้ ${hiddenCount} ช่อง`}
+              >
+                ซ่อน {hiddenCount}
+              </span>
+            )}
+          </>
+        )}
       </button>
     </div>
 

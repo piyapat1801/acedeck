@@ -20,6 +20,7 @@ interface UsePlaybackParams {
 
 export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlaybackParams) {
   const [hlsTarget, setHlsTarget] = useState<HlsPlayerTarget | null>(null);
+  const [lastPlayedKey, setLastPlayedKey] = useState<string | null>(null);
 
   const closeHlsPlayer = useCallback(() => {
     setHlsTarget(null);
@@ -27,8 +28,9 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
 
   /* ── Play HLS directly in built-in player ── */
   const handlePlayHls = useCallback(
-    (title: string, streamUrl: string) => {
+    (title: string, streamUrl: string, channelKey?: string) => {
       if (HTTP_URL_RE.test(streamUrl)) {
+        if (channelKey) setLastPlayedKey(channelKey);
         setHlsTarget({ title, streamUrl });
       } else {
         notify('ลิงก์สตรีม HLS ไม่ถูกต้อง', 'error');
@@ -66,6 +68,7 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
 
       if (isHLSStream(primary)) {
         if (primary.streamUrl && HTTP_URL_RE.test(primary.streamUrl)) {
+          setLastPlayedKey(channelKey);
           setHlsTarget({ title: ch.canonicalName, streamUrl: primary.streamUrl });
         } else {
           notify(`ไม่พบลิงก์สตรีม HLS ที่ถูกต้องสำหรับช่อง ${ch.canonicalName}`, 'error');
@@ -90,9 +93,12 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
               isInfohashStream(candidate.sid) ? 'infohash' : 'content_id'
             );
             if (data?.ok) {
+              setLastPlayedKey(channelKey);
               if (attemptIdx > 0) {
                 dispatch({ type: 'PROMOTE', channelKey, cidIndex: candidate.idx });
                 notify(`เปิดช่อง ${ch.canonicalName} ด้วยลิงก์สำรองสำเร็จ`, 'info');
+              } else {
+                notify(`กำลังเปิดช่อง ${ch.canonicalName}`, 'info');
               }
               return;
             }
@@ -120,11 +126,14 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
         }
       }
 
+      setLastPlayedKey(channelKey);
       if (isInfohashStream(primary)) {
         const m3u = buildSingleChannelM3U(ch.canonicalName, primary, currentStore.settings);
         downloadM3U(m3u, `${ch.canonicalName.replace(/[^a-zA-Z0-9]/g, '_') || 'stream'}.m3u`);
+        notify(`ดาวน์โหลดไฟล์ .m3u สำหรับช่อง ${ch.canonicalName} แล้ว`, 'info');
       } else {
         window.open(`acestream://${primary.cid}`, '_blank', 'noopener,noreferrer');
+        notify(`กำลังเปิดช่อง ${ch.canonicalName}`, 'info');
       }
     },
     [dispatch, engineRef, notify, storeRef]
@@ -189,6 +198,7 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
 
   return {
     hlsTarget,
+    lastPlayedKey,
     closeHlsPlayer,
     playChannel,
     handlePlayDiscoverItem,

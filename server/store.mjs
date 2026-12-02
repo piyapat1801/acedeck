@@ -30,7 +30,17 @@ export function defaultStore() {
     sources: [],
     channels: {},
     schedule: [],
+    hiddenChannels: {},
   };
+}
+
+function sanitizeHiddenChannels(raw) {
+  if (!isPlainObject(raw)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (k && typeof v === 'string') out[k] = v.slice(0, 200);
+  }
+  return out;
 }
 
 export function loadPresets() {
@@ -142,6 +152,7 @@ export function migrateStoreIfNeeded(parsed, storePath = null) {
     sources: migratedSources,
     channels: migratedChannels,
     schedule: Array.isArray(parsed.schedule) ? parsed.schedule : [],
+    hiddenChannels: sanitizeHiddenChannels(parsed.hiddenChannels),
   };
 
   if (storePath) {
@@ -168,6 +179,7 @@ export function loadStore() {
       sources: Array.isArray(parsed.sources) ? parsed.sources : [],
       channels: isPlainObject(parsed.channels) ? parsed.channels : {},
       schedule: Array.isArray(parsed.schedule) ? parsed.schedule : [],
+      hiddenChannels: sanitizeHiddenChannels(parsed.hiddenChannels),
     };
     return migrateStoreIfNeeded(base, STORE_PATH);
   } catch (err) {

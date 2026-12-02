@@ -19,7 +19,7 @@ export const TelemetrySummary: React.FC<TelemetrySummaryProps> = ({ sid, isHLS }
     }
     if (parts.length > 0) {
       return (
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs tabular-nums text-muted-foreground">
           {parts.map((part, i) => (
             <span key={i}>{part}</span>
           ))}

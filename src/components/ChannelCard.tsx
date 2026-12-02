@@ -1,23 +1,27 @@
-/* ── ChannelCard — Flat shadcn/ui Control Room Card (Zero AI Slop) ── */
+/* ── ChannelCard — Flat shadcn/ui Control Room Card with LIVE, Now-Playing & Channel Management ── */
 
 import React, { useState, useEffect } from 'react';
 import { Star, ChevronDown } from 'lucide-react';
-import type { Channel, StreamID, Settings } from '@/types';
+import type { CategoryKey, Channel, ScheduleEvent, StreamID, Settings } from '@/types';
+import { CATEGORIES } from '@/types';
 import { getChannelCuration } from '@/utils/curator';
 import { isHLSStream, isInfohashStream } from '@/utils/m3u';
 import { Card } from '@/components/ui/card';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import { PrimaryStreamBlock } from './channel-card/PrimaryStreamBlock';
 import { BackupStreamRow } from './channel-card/BackupStreamRow';
 
-interface ChannelCardProps {
+export interface ChannelCardProps {
   channelKey: string;
   channel: Channel;
   settings: Settings;
   engineOnline: boolean;
   testingCid: string | null;
+  liveEvent?: ScheduleEvent;
+  isLastPlayed?: boolean;
   onToggleFavorite: (key: string) => void;
   onTestId: (
     cid: string,
@@ -32,22 +36,20 @@ interface ChannelCardProps {
   onPinPrimary: (channelKey: string, cidIndex: number) => void;
   onPromote: (channelKey: string, cidIndex: number) => void;
   onUpdateBanner?: (channelKey: string, bannerUrl: string | undefined) => void;
+  onSetManualCategory?: (channelKey: string, category: CategoryKey | null) => void;
+  onHideChannel?: (channelKey: string) => void;
   onNotify?: (message: string, tone?: 'info' | 'error') => void;
-  onPlayHls?: (title: string, streamUrl: string) => void;
+  onPlayHls?: (title: string, streamUrl: string, channelKey?: string) => void;
   onPlayPrimary?: (channelKey: string) => Promise<void> | void;
 }
 
-const CATEGORY_LABEL: Record<string, string> = {
-  football: 'ฟุตบอล',
-  bein: 'beIN SPORTS',
-  combat: 'มวย / Combat',
-  f1: 'F1 & มอเตอร์สปอร์ต',
-  sports: 'กีฬาอื่นๆ',
-  thai: 'ช่องไทย',
-  movies: 'หนัง & บันเทิง',
-  docs_news: 'สารคดี & ข่าว',
-  international: 'ต่างประเทศ',
-};
+const ASSIGNABLE_CATEGORIES = CATEGORIES.filter(
+  c => c.key !== 'all' && c.key !== 'favorites'
+);
+
+const CATEGORY_LABEL: Record<string, string> = Object.fromEntries(
+  ASSIGNABLE_CATEGORIES.map(c => [c.key, c.label])
+);
 
 /** Unique stable key for a stream entry — HLS uses streamUrl, Ace uses cid */
 function sidKey(sid: StreamID): string {
@@ -67,11 +69,15 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
   settings,
   engineOnline,
   testingCid,
+  liveEvent,
+  isLastPlayed = false,
   onToggleFavorite,
   onTestId,
   onPinPrimary,
   onPromote,
   onUpdateBanner,
+  onSetManualCategory,
+  onHideChannel,
   onNotify,
   onPlayHls,
   onPlayPrimary,
@@ -81,6 +87,9 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
   const [editingBanner, setEditingBanner] = useState(false);
   const [bannerDraft, setBannerDraft] = useState(channel.bannerUrl || channel.logoUrl || '');
   const [bannerError, setBannerError] = useState('');
+  const [editingCategory, setEditingCategory] = useState(false);
+  const [categoryDraft, setCategoryDraft] = useState<string>(channel.manualCategory || '');
+  const [confirmingHide, setConfirmingHide] = useState(false);
 
   const activeLogoSrc = channel.bannerUrl || channel.logoUrl || '';
 
@@ -97,11 +106,27 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
 
   const primaryIdx = channel.ids.indexOf(primary);
   const effectiveCategory = channel.manualCategory || channel.category;
+  const isDead = primary.lastProbe?.rating === 'dead';
 
   const openLogoEditor = () => {
+    setEditingCategory(false);
+    setConfirmingHide(false);
     setBannerDraft(channel.bannerUrl || channel.logoUrl || '');
     setBannerError('');
     setEditingBanner(true);
+  };
+
+  const openCategoryEditor = () => {
+    setEditingBanner(false);
+    setConfirmingHide(false);
+    setCategoryDraft(channel.manualCategory || '');
+    setEditingCategory(true);
+  };
+
+  const requestHide = () => {
+    setEditingBanner(false);
+    setEditingCategory(false);
+    setConfirmingHide(true);
   };
 
   const saveBanner = () => {
@@ -122,8 +147,43 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
     setEditingBanner(false);
   };
 
+  const saveCategory = () => {
+    const nextCat = categoryDraft ? (categoryDraft as CategoryKey) : null;
+    onSetManualCategory?.(channelKey, nextCat);
+    setEditingCategory(false);
+  };
+
   return (
-    <Card className="flex flex-col overflow-hidden transition-colors hover:border-zinc-700">
+    <Card
+      className={cn(
+        'flex flex-col overflow-hidden transition-colors',
+        liveEvent
+          ? 'border-red-500/40 hover:border-red-500/60'
+          : isLastPlayed
+            ? 'border-primary/50 hover:border-primary/70'
+            : isDead
+              ? 'border-border/70 opacity-75 hover:border-zinc-700 hover:opacity-100'
+              : 'hover:border-zinc-700'
+      )}
+    >
+      {/* ── Live Match Strip (shown when a currently live schedule event links this channel) ── */}
+      {liveEvent && (
+        <div className="flex items-center gap-2 border-b border-red-500/20 bg-red-500/10 px-4 py-1.5 text-xs leading-normal">
+          <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] font-semibold text-red-400">
+            <span className="h-1.5 w-1.5 rounded-full bg-red-400 pulse-live" />
+            LIVE
+          </span>
+          <span className="min-w-0 flex-1 truncate font-medium text-foreground" title={liveEvent.title}>
+            {liveEvent.title}
+          </span>
+          {(liveEvent.scoreText || liveEvent.clockText) && (
+            <span className="shrink-0 font-mono text-[11px] tabular-nums text-red-300">
+              {[liveEvent.scoreText, liveEvent.clockText].filter(Boolean).join(' · ')}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* ── Card Header (Flat Neutral Surface) ── */}
       <div className="flex items-start gap-3 px-4 py-3.5">
         {/* 36x36 Neutral Logo Tile */}
@@ -145,16 +205,26 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
 
         {/* Title & Metadata */}
         <div className="min-w-0 flex-1">
-          <h3
-            className="truncate py-0.5 text-sm font-semibold leading-normal text-foreground"
-            title={channel.canonicalName}
-          >
-            {channel.canonicalName}
-          </h3>
-          <div className="flex items-center gap-1.5 text-xs leading-normal text-muted-foreground">
+          <div className="flex items-center gap-1.5">
+            <h3
+              className="min-w-0 truncate py-0.5 text-sm font-semibold leading-normal text-foreground"
+              title={channel.canonicalName}
+            >
+              {channel.canonicalName}
+            </h3>
+            {isLastPlayed && (
+              <Badge
+                variant="outline"
+                className="shrink-0 border-primary/40 bg-primary/10 px-1.5 py-0 text-[10px] text-blue-300"
+              >
+                ล่าสุด
+              </Badge>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs leading-normal text-muted-foreground">
             <span>{CATEGORY_LABEL[effectiveCategory] || effectiveCategory}</span>
             <span aria-hidden="true">·</span>
-            <span>{sourceCount} แหล่ง</span>
+            <span className="tabular-nums">{sourceCount} แหล่ง</span>
             {tier === 'S' && (
               <>
                 <span aria-hidden="true">·</span>
@@ -214,9 +284,66 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
         </div>
       )}
 
+      {/* ── Optional Manual Category Editor (triggered from ⋯ menu) ── */}
+      {editingCategory && (
+        <div className="space-y-2 border-t border-border bg-background/60 px-4 py-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="เลือกหมวดหมู่ช่อง"
+              value={categoryDraft}
+              onChange={e => setCategoryDraft(e.target.value)}
+              className="h-8 min-w-[150px] flex-1 rounded-md border border-input bg-card px-2.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <option value="">อัตโนมัติ ({CATEGORY_LABEL[channel.category] || channel.category})</option>
+              {ASSIGNABLE_CATEGORIES.map(cat => (
+                <option key={cat.key} value={cat.key}>
+                  {cat.label}
+                </option>
+              ))}
+            </select>
+            <Button size="sm" onClick={saveCategory}>
+              บันทึก
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => setEditingCategory(false)}>
+              ยกเลิก
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* ── Optional Permanent Hide Confirmation (triggered from ⋯ menu) ── */}
+      {confirmingHide && (
+        <div className="space-y-2 border-t border-red-500/25 bg-red-500/10 px-4 py-3">
+          <p className="text-xs leading-relaxed text-red-200">
+            ซ่อนช่อง &ldquo;{channel.canonicalName}&rdquo; ถาวร? ช่องนี้จะไม่กลับมาเมื่อซิงค์ใหม่ (กู้คืนได้ในหน้าตั้งค่า)
+          </p>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => setConfirmingHide(false)}
+              autoFocus
+            >
+              ยกเลิก
+            </Button>
+            <Button
+              size="sm"
+              variant="destructive"
+              onClick={() => {
+                setConfirmingHide(false);
+                onHideChannel?.(channelKey);
+              }}
+            >
+              ยืนยันซ่อนช่อง
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* ── Primary Stream Section ── */}
       <div className="border-t border-border px-4 py-3">
         <PrimaryStreamBlock
+          channelKey={channelKey}
           channelName={channel.canonicalName}
           sid={primary}
           settings={settings}
@@ -233,6 +360,8 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
           }
           onPin={() => onPinPrimary(channelKey, primaryIdx)}
           onEditLogo={onUpdateBanner ? openLogoEditor : undefined}
+          onEditCategory={onSetManualCategory ? openCategoryEditor : undefined}
+          onRequestHide={onHideChannel ? requestHide : undefined}
           onNotify={onNotify}
           onPlayHls={onPlayHls}
           onPlayAceOverride={onPlayPrimary ? () => onPlayPrimary(channelKey) : undefined}
@@ -248,7 +377,7 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
             onClick={() => setExpanded(!expanded)}
             className="flex w-full items-center justify-between px-4 py-2 text-xs font-medium leading-normal text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
-            <span>ลิงก์สำรอง ({backups.length})</span>
+            <span className="tabular-nums">ลิงก์สำรอง ({backups.length})</span>
             <ChevronDown
               className={cn('h-3.5 w-3.5 transition-transform duration-150', expanded && 'rotate-180')}
             />
@@ -276,7 +405,7 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
                     }
                     onPromote={() => onPromote(channelKey, idx)}
                     onNotify={onNotify}
-                    onPlayHls={onPlayHls}
+                    onPlayHls={onPlayHls ? (title, url) => onPlayHls(title, url, channelKey) : undefined}
                   />
                 );
               })}

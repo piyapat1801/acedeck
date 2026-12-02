@@ -1,7 +1,7 @@
 /* ── SchedulePanel — Live Sports Schedule Board (ICT GMT+7, shadcn/ui) ── */
 
 import React, { useState, useMemo, useEffect } from 'react';
-import { Calendar, RefreshCw, Plus, ClipboardPaste } from 'lucide-react';
+import { Calendar, RefreshCw, Plus, ClipboardPaste, X } from 'lucide-react';
 import type { ScheduleEvent, ScheduleLeague, Channel } from '@/types';
 import { isEventLive } from '@/utils/parser';
 import { Button } from '@/components/ui/button';
@@ -24,11 +24,15 @@ interface SchedulePanelProps {
   channels: Record<string, Channel>;
   engineOnline: boolean;
   syncingSchedule: boolean;
+  showTimezoneInHeader?: boolean;
+  onCloseSheet?: () => void;
   onSyncSchedule: () => void;
   onAddEvent: (event: ScheduleEvent) => void;
+  onUpdateEvent: (event: ScheduleEvent) => void;
   onRemoveEvent: (id: string) => void;
   onBulkAddEvents: (events: ScheduleEvent[]) => void;
   onPlayChannel: (channelKey: string) => void;
+  onDiscoverQuery?: (query: string) => void;
 }
 
 const LEAGUE_FILTERS: { key: 'ALL' | ScheduleLeague; label: string }[] = [
@@ -52,13 +56,18 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
   channels,
   engineOnline,
   syncingSchedule,
+  showTimezoneInHeader = false,
+  onCloseSheet,
   onSyncSchedule,
   onAddEvent,
+  onUpdateEvent,
   onRemoveEvent,
   onBulkAddEvents,
   onPlayChannel,
+  onDiscoverQuery,
 }) => {
   const [showAddForm, setShowAddForm] = useState(false);
+  const [editingEvent, setEditingEvent] = useState<ScheduleEvent | null>(null);
   const [showPaste, setShowPaste] = useState(false);
   const [leagueFilter, setLeagueFilter] = useState<'ALL' | ScheduleLeague>('ALL');
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -105,17 +114,35 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
     return counts;
   }, [schedule]);
 
+  // Surface active leagues (count > 0) before empty leagues while keeping all 12 accessible
+  const orderedLeagues = useMemo(() => {
+    const [allItem, ...leagues] = LEAGUE_FILTERS;
+    const withEvents = leagues.filter(f => (leagueCounts[f.key] || 0) > 0);
+    const empty = leagues.filter(f => (leagueCounts[f.key] || 0) === 0);
+    return [allItem, ...withEvents, ...empty];
+  }, [leagueCounts]);
+
+  const handleOpenCreate = () => {
+    setEditingEvent(null);
+    setShowAddForm(true);
+  };
+
+  const handleOpenEdit = (ev: ScheduleEvent) => {
+    setEditingEvent(ev);
+    setShowAddForm(true);
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* ── Header ── */}
+      {/* ── Single Unified Header (Desktop + Mobile Sheet) ── */}
       <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border px-4">
         <div className="flex min-w-0 items-center gap-2">
           <Calendar className="h-4 w-4 shrink-0 text-muted-foreground" />
           <h2 className="truncate py-0.5 text-sm font-semibold leading-normal text-foreground">
-            ตารางแข่ง
+            {showTimezoneInHeader ? 'ตารางแข่ง (ICT +7)' : 'ตารางแข่ง'}
           </h2>
           {liveCount > 0 && (
-            <Badge variant="live" className="shrink-0 font-mono text-[11px]">
+            <Badge variant="live" className="shrink-0 font-mono text-[11px] tabular-nums">
               {liveCount} LIVE
             </Badge>
           )}
@@ -140,7 +167,7 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <DropdownMenuItem onClick={() => setShowAddForm(true)}>
+              <DropdownMenuItem onClick={handleOpenCreate}>
                 <Plus className="h-3.5 w-3.5" />
                 <span>เพิ่มรายการเอง</span>
               </DropdownMenuItem>
@@ -150,14 +177,27 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
+
+          {onCloseSheet && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              onClick={onCloseSheet}
+              aria-label="ปิด"
+              title="ปิด"
+            >
+              <X className="h-4 w-4" />
+            </Button>
+          )}
         </div>
       </div>
 
-      {/* ── League Filter Bar ── */}
+      {/* ── League Filter Bar (Active leagues first, 0-count leagues softened) ── */}
       <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border px-3 py-2">
-        {LEAGUE_FILTERS.map(f => {
+        {orderedLeagues.map(f => {
           const active = leagueFilter === f.key;
           const count = leagueCounts[f.key] || 0;
+          const isEmptyLeague = f.key !== 'ALL' && count === 0;
           return (
             <button
               key={f.key}
@@ -165,10 +205,12 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
               aria-pressed={active}
               onClick={() => setLeagueFilter(f.key)}
               className={cn(
-                'whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium leading-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                'whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium leading-normal tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                 active
                   ? 'bg-secondary text-foreground'
-                  : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground'
+                  : isEmptyLeague
+                    ? 'text-muted-foreground/50 hover:bg-accent/50 hover:text-muted-foreground'
+                    : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground'
               )}
             >
               {count > 0 ? `${f.label} (${count})` : f.label}
@@ -255,6 +297,15 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
                     channels={channels}
                     engineOnline={engineOnline}
                     nowMs={nowMs}
+                    onEdit={() => handleOpenEdit(ev)}
+                    onDiscover={
+                      onDiscoverQuery
+                        ? q => {
+                            onCloseSheet?.();
+                            onDiscoverQuery(q);
+                          }
+                        : undefined
+                    }
                     onRemove={() => onRemoveEvent(ev.id)}
                     onPlayChannel={onPlayChannel}
                   />
@@ -265,14 +316,23 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
         )}
       </div>
 
-      {/* ── Add Event Dialog ── */}
+      {/* ── Create / Edit Event Dialog ── */}
       <AddEventDialog
         open={showAddForm}
-        onOpenChange={setShowAddForm}
+        onOpenChange={open => {
+          setShowAddForm(open);
+          if (!open) setEditingEvent(null);
+        }}
         channels={channels}
+        editingEvent={editingEvent}
         onAdd={ev => {
           onAddEvent(ev);
           setShowAddForm(false);
+        }}
+        onUpdate={ev => {
+          onUpdateEvent(ev);
+          setShowAddForm(false);
+          setEditingEvent(null);
         }}
       />
 

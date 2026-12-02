@@ -761,12 +761,11 @@ async function testJourney3CardActionsAndProbe(page) {
     `score=${scoreNum}`
   );
 
-  // KPI ช่องลื่นไหล >= 1
-  const smoothKpiLabel = page.getByText('ช่องลื่นไหล', { exact: true });
+  // Workspace header ช่องลื่นไหล >= 1
   const smoothKpiVal = Number(
-    (await smoothKpiLabel.locator('xpath=following-sibling::div[1]').textContent())?.trim() || '0'
+    (await page.locator('[data-testid="workspace-smooth-count"]').textContent())?.trim() || '0'
   );
-  record(smoothKpiVal >= 1, 'J3.3 KPI ช่องลื่นไหล >= 1 after probe', `kpi=${smoothKpiVal}`);
+  record(smoothKpiVal >= 1, 'J3.3 Workspace header ช่องลื่นไหล >= 1 after probe', `kpi=${smoothKpiVal}`);
 
   // Open ⋯ dropdown -> ปักหมุดเป็นลิงก์หลัก
   await skyCard.locator('button[aria-label="ตัวเลือกเพิ่มเติม"]').click();
@@ -1382,6 +1381,213 @@ async function testJourney10Responsive(page) {
 }
 
 // ══════════════════════════════════════════════════════════════
+//  JOURNEY 11: UPGRADED UI FEATURES (HEADER, LIST, LIVE, HIDE/RECOVERY)
+// ══════════════════════════════════════════════════════════════
+
+async function testJourney11UpgradedUiFeatures(page) {
+  console.log('\n── Journey 11: Upgraded UI Features (Header, List, Schedule Collapse, LIVE, Category & Blocklist) ──');
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await sleep(150);
+
+  const sidebar = getDesktopSidebar(page);
+
+  // J11.1: WorkspaceHeader active category heading & clickable smooth filter chip
+  const headingAll = page.locator('h1', { hasText: 'ทั้งหมด' });
+  const headingAllOk = await isVisibleSafe(headingAll, 3000);
+  await sidebar.locator('button[aria-label="มวย / Combat"]').click();
+  const headingCombatOk = await isVisibleSafe(page.locator('h1', { hasText: 'มวย / Combat' }), 3000);
+  await sidebar.locator('button[aria-label="ทั้งหมด"]').click();
+  await isVisibleSafe(headingAll, 3000);
+
+  const totalBeforeSmooth = await getChannelCards(page).count();
+  const smoothChip = page.locator('button', { hasText: 'ช่องลื่นไหล' }).first();
+  await smoothChip.click();
+  const smoothPressed = (await smoothChip.getAttribute('aria-pressed')) === 'true';
+  const smoothFilteredCount = await getChannelCards(page).count();
+  const skyInSmooth = await isVisibleSafe(getCardByName(page, 'Sky Sports Premier League'), 3000);
+  await smoothChip.click();
+  const smoothUnpressed = (await smoothChip.getAttribute('aria-pressed')) === 'false';
+  const restoredAfterSmooth = (await getChannelCards(page).count()) === totalBeforeSmooth;
+
+  record(
+    headingAllOk && headingCombatOk && smoothPressed && smoothFilteredCount < totalBeforeSmooth && skyInSmooth && smoothUnpressed && restoredAfterSmooth,
+    'J11.1 WorkspaceHeader shows active category heading and interactive smooth chip toggles filter',
+    `before=${totalBeforeSmooth}, smoothOnly=${smoothFilteredCount}`
+  );
+
+  // J11.2: Compact List / Card Grid view mode toggle
+  const listViewBtn = page.locator('button[aria-label="มุมมองรายการกะทัดรัด"]');
+  const gridViewBtn = page.locator('button[aria-label="มุมมองการ์ด"]');
+  await listViewBtn.click();
+  const listPressed = (await listViewBtn.getAttribute('aria-pressed')) === 'true';
+  const gridHiddenInList = (await page.locator('main .grid').count()) === 0;
+  const skyInList = await isVisibleSafe(page.locator('main h3', { hasText: 'Sky Sports Premier League' }).first(), 3000);
+
+  await gridViewBtn.click();
+  const gridRestored =
+    (await gridViewBtn.getAttribute('aria-pressed')) === 'true' &&
+    (await getChannelCards(page).count()) === totalBeforeSmooth;
+
+  record(
+    listPressed && gridHiddenInList && skyInList && gridRestored,
+    'J11.2 View mode toggles cleanly between Compact List and Card Grid'
+  );
+
+  // J11.3: Desktop collapsible Schedule panel toggle
+  const hideSchedBtn = page.locator('header button[aria-label="ซ่อนแผงตารางแข่ง"]');
+  await hideSchedBtn.click();
+  const schedCollapsed =
+    (await getDesktopSchedule(page).count()) === 0 &&
+    (await isVisibleSafe(page.locator('header button[aria-label="แสดงแผงตารางแข่ง"]'), 3000));
+
+  await page.locator('header button[aria-label="แสดงแผงตารางแข่ง"]').click();
+  const schedExpanded = await isVisibleSafe(getDesktopSchedule(page), 3000);
+  record(schedCollapsed && schedExpanded, 'J11.3 Desktop SchedulePanel collapses and expands via TopHeader toggle');
+
+  // J11.4 & J11.5: Edit event, link Sky Sports Premier League, set LIVE NOW -> verify EventRow & ChannelCard LIVE strip
+  const schedulePanel = getDesktopSchedule(page);
+  const ufcEventRow = schedulePanel.locator('div.px-4.py-3').filter({ hasText: 'UFC 310 Main Event' }).first();
+  await ufcEventRow.locator('button[aria-label="แก้ไขหรือเชื่อมช่อง"]').click();
+
+  const editDialog = page.locator('[role="dialog"]', { hasText: 'แก้ไขรายการและเชื่อมโยงช่อง' });
+  const editOpened = await isVisibleSafe(editDialog, 4000);
+
+  const liveStart = new Date(Date.now() - 30 * 60000);
+  const liveDateIct = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok' }).format(liveStart);
+  const liveTimeIct = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Bangkok',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(liveStart);
+
+  await editDialog.locator('#ev-comp').fill('UFC Main Card');
+  await editDialog.locator('#ev-date').fill(liveDateIct);
+  await editDialog.locator('#ev-time').fill(liveTimeIct);
+  await editDialog.locator('#ev-ch-search').fill('Sky Sports Premier League');
+  await editDialog.locator('label', { hasText: 'Sky Sports Premier League' }).first().click();
+  await editDialog.getByRole('button', { name: 'บันทึกการแก้ไข' }).click();
+  await waitHidden(editDialog, 4000);
+
+  const updatedRow = schedulePanel.locator('div.px-4.py-3').filter({ hasText: 'UFC 310 Main Event' }).first();
+  const rowHasLiveAndChannel =
+    (await isVisibleSafe(updatedRow.getByText('LIVE', { exact: true }), 3000)) &&
+    (await isVisibleSafe(updatedRow.getByRole('button', { name: /Sky Sports Premier League/ }), 3000));
+  record(editOpened && rowHasLiveAndChannel, 'J11.4 Editing schedule event links channel and marks LIVE on EventRow');
+
+  const liveCountVal = Number((await page.locator('[data-testid="workspace-live-count"]').textContent())?.trim() || '0');
+  const skyCard = getCardByName(page, 'Sky Sports Premier League');
+  const cardHasLiveStrip =
+    (await isVisibleSafe(skyCard.getByText('UFC 310 Main Event'), 3000)) &&
+    (await isVisibleSafe(skyCard.getByText('LIVE', { exact: true }), 3000));
+  record(
+    liveCountVal >= 1 && cardHasLiveStrip,
+    'J11.5 Live schedule event displays LIVE strip on linked ChannelCard and updates WorkspaceHeader live count',
+    `liveCount=${liveCountVal}`
+  );
+
+  // J11.6: TopHeader Discover shortcut + origin badges & origin filter tabs (เครือข่ายสด / ในคลัง)
+  await page.locator('header button[aria-label="เปิดค้นหาช่องสด"]').click();
+  const discoverDialog = page.locator('[role="dialog"]', { hasText: 'ค้นหาช่องสด' });
+  await discoverDialog.waitFor({ state: 'visible', timeout: 5000 });
+  await discoverDialog.getByRole('button', { name: 'UFC', exact: true }).click();
+
+  const liveOriginTab = discoverDialog.locator('button', { hasText: /^เครือข่ายสด \(\d+\)$/ });
+  const libOriginTab = discoverDialog.locator('button', { hasText: /^ในคลัง \(\d+\)$/ });
+  const bothOriginTabsVisible =
+    (await isVisibleSafe(liveOriginTab, 6000)) && (await isVisibleSafe(libOriginTab, 3000));
+
+  await libOriginTab.click();
+  const libFilterOk =
+    (await isVisibleSafe(discoverDialog.locator('div.flex.flex-col').filter({ hasText: 'UFC Fight Pass' }).first(), 3000)) &&
+    (await discoverDialog.locator('div.flex.flex-col').filter({ hasText: 'UFC 310 Live' }).count()) === 0;
+
+  await liveOriginTab.click();
+  const liveFilterOk =
+    (await isVisibleSafe(discoverDialog.locator('div.flex.flex-col').filter({ hasText: 'UFC 310 Live' }).first(), 3000)) &&
+    (await discoverDialog.locator('div.flex.flex-col').filter({ hasText: 'UFC Fight Pass' }).count()) === 0;
+
+  record(
+    bothOriginTabsVisible && libFilterOk && liveFilterOk,
+    'J11.6 TopHeader Discover shortcut opens dialog and origin filters separate เครือข่ายสด vs ในคลัง'
+  );
+
+  await page.keyboard.press('Escape');
+  await waitHidden(discoverDialog, 4000);
+
+  // J11.7: Manual category override via card ⋯ menu (HBO -> ช่องไทย)
+  const hboCard = getCardByName(page, 'HBO');
+  await hboCard.scrollIntoViewIfNeeded();
+  await hboCard.locator('button[aria-label="ตัวเลือกเพิ่มเติม"]').click();
+  const editCatItem = page.getByRole('menuitem', { name: 'เปลี่ยนหมวดหมู่' });
+  await editCatItem.waitFor({ state: 'visible', timeout: 4000 });
+  await editCatItem.click();
+  await waitHidden(page.locator('[role="menu"]'), 4000);
+
+  const catSelect = hboCard.locator('select[aria-label="เลือกหมวดหมู่ช่อง"]');
+  await catSelect.selectOption('thai');
+  await hboCard.getByRole('button', { name: 'บันทึก' }).click();
+  await waitHidden(catSelect, 3000);
+
+  await sidebar.locator('button[aria-label="ช่องไทย"]').click();
+  const hboMovedToThai = await isVisibleSafe(getCardByName(page, 'HBO'), 3000);
+  await sidebar.locator('button[aria-label="ทั้งหมด"]').click();
+  record(hboMovedToThai, 'J11.7 Manual category change moves HBO into ช่องไทย category');
+
+  // J11.8 – J11.10: Permanent hide channel -> stays hidden after Sync All -> recover in Settings -> returns after Sync All
+  const discCard = getCardByName(page, 'Discovery Channel');
+  await discCard.scrollIntoViewIfNeeded();
+  await discCard.locator('button[aria-label="ตัวเลือกเพิ่มเติม"]').click();
+  const hideMenuItem = page.getByRole('menuitem', { name: 'ซ่อนช่องนี้ถาวร' });
+  await hideMenuItem.waitFor({ state: 'visible', timeout: 4000 });
+  await hideMenuItem.click();
+  await waitHidden(page.locator('[role="menu"]'), 4000);
+
+  const confirmHideBtn = discCard.getByRole('button', { name: 'ยืนยันซ่อนช่อง' });
+  const hideConfirmVisible = await isVisibleSafe(confirmHideBtn, 3000);
+  await confirmHideBtn.click();
+  await waitHidden(discCard, 4000);
+  const discHiddenNow = (await getCardByName(page, 'Discovery Channel').count()) === 0;
+  record(hideConfirmVisible && discHiddenNow, 'J11.8 Two-step ซ่อนช่องนี้ถาวร removes Discovery Channel from grid');
+
+  // Dismiss any visible toast before Sync All
+  const dismissToastBtn1 = page.locator('button[aria-label="ปิดการแจ้งเตือน"]');
+  if (await dismissToastBtn1.isVisible().catch(() => false)) {
+    await dismissToastBtn1.click().catch(() => {});
+  }
+  await page.locator('header button[aria-label="ซิงค์ทั้งหมด"]').click();
+  await isVisibleSafe(page.locator('[role="status"]').filter({ hasText: 'ซิงค์เสร็จสิ้น' }), 10000);
+  const staysHiddenAfterSync = (await getCardByName(page, 'Discovery Channel').count()) === 0;
+  record(staysHiddenAfterSync, 'J11.9 Discovery Channel stays hidden after Sync All (blocklist persisted)');
+
+  // Recover in SettingsDialog
+  await sidebar.locator('button[aria-label="ตั้งค่า"]').click();
+  const settingsDialog = page.locator('[role="dialog"]', { hasText: 'ตั้งค่าระบบ' });
+  await settingsDialog.waitFor({ state: 'visible', timeout: 4000 });
+  const hiddenSectionListed =
+    (await isVisibleSafe(settingsDialog.getByText('ช่องที่ซ่อนถาวร (1)'), 3000)) &&
+    (await isVisibleSafe(settingsDialog.getByText('Discovery Channel'), 3000));
+
+  await settingsDialog.getByRole('button', { name: 'กู้คืน', exact: true }).click();
+  const hiddenClearedInSettings = await isVisibleSafe(settingsDialog.getByText('ช่องที่ซ่อนถาวร (0)'), 3000);
+  await page.keyboard.press('Escape');
+  await waitHidden(settingsDialog, 4000);
+
+  const dismissToastBtn2 = page.locator('button[aria-label="ปิดการแจ้งเตือน"]');
+  if (await dismissToastBtn2.isVisible().catch(() => false)) {
+    await dismissToastBtn2.click().catch(() => {});
+  }
+  await page.locator('header button[aria-label="ซิงค์ทั้งหมด"]').click();
+  await isVisibleSafe(page.locator('[role="status"]').filter({ hasText: 'ซิงค์เสร็จสิ้น' }), 10000);
+  const discRestoredAfterSync = await isVisibleSafe(getCardByName(page, 'Discovery Channel'), 5000);
+  record(
+    hiddenSectionListed && hiddenClearedInSettings && discRestoredAfterSync,
+    'J11.10 SettingsDialog recovers hidden channel and next Sync All restores Discovery Channel'
+  );
+}
+
+// ══════════════════════════════════════════════════════════════
 //  MAIN RUNNER
 // ══════════════════════════════════════════════════════════════
 
@@ -1443,6 +1649,7 @@ async function main() {
       ['Journey 8', testJourney8SettingsDialog],
       ['Journey 9', testJourney9ExportAndPersistence],
       ['Journey 10', testJourney10Responsive],
+      ['Journey 11', testJourney11UpgradedUiFeatures],
     ];
     for (const [name, fn] of journeys) {
       try {
