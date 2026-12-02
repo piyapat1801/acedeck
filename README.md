@@ -75,17 +75,30 @@ acedeck/
 │   ├── channel-rules.mjs       # Normalization, Categorization, Quality Tags, Junk Filter, Curation Tier
 │   └── channel-rules.d.mts     # TypeScript type definitions สำหรับ shared rules
 ├── server/                     # Node.js / Express Backend API (port 3069)
-│   ├── index.mjs               # REST API, Store persistence (data/store.json), Discover, CORS & Validation
-│   ├── aggregator.mjs          # ดึงและรวมแหล่งสตรีม (M3U, HTML, JSON, Ace Stream API) พร้อม Deduplication
+│   ├── index.mjs               # Express entry point, route wiring, static dist/ serving & re-exports
+│   ├── middleware/             # CORS, Origin/Content-Type CSRF guard, asyncHandler & error handler
+│   ├── routes/                 # REST API routers (store, engine, sources, schedule, discover)
+│   ├── validation.mjs          # SSRF/metadata guard, engine host/URL allowlist & store payload validation
+│   ├── store.mjs               # Store persistence (data/store.json), presets & v2 auto-migration
+│   ├── channel-merge.mjs       # รวมช่องจากหลายแหล่ง (Deduplication) และจับคู่โลโก้อัตโนมัติ
+│   ├── aggregator.mjs          # ดึงและรวมแหล่งสตรีม (M3U, HTML, JSON, Ace Stream API)
 │   ├── prober.mjs              # ทดสอบความเสถียรของ HLS และ Ace Stream (TTFB, speed, peers, auto-stop)
 │   ├── schedule-fetcher.mjs    # ดึงตารางการแข่งขัน 12 ลีกและจับคู่กับช่องในคลัง
 │   ├── fetch-polyfill.mjs      # Fetch helper ที่รองรับ Node 16+ พร้อม timeout
 │   └── verified-presets.json   # รายการแหล่งสตรีมแนะนำเริ่มต้น
 ├── src/                        # React 18 + TypeScript + Vite + Tailwind CSS Frontend
-│   ├── App.tsx                 # Main application shell และ orchestration
+│   ├── App.tsx                 # Main application orchestration shell
 │   ├── types.ts                # Core TypeScript interfaces และ Demo Data generator
+│   ├── api/                    # Typed REST API client (acedeckApi.ts)
 │   ├── state/storeReducer.ts   # Pure state reducer สำหรับจัดการ store และตัวกรอง UI
-│   ├── utils/                  # M3U builder, client-side curation, API helpers
-│   └── components/             # UI Components (Channel Cards, Web Player, Discover, Schedule, Modals, shadcn/ui)
-└── tests/                      # Unit tests, E2E backend test suite และ UI mock harness
+│   ├── hooks/                  # Custom hooks (persistence, engine polling, sync, probe queue, playback, filter, shortcuts, toast)
+│   ├── utils/                  # M3U builder, parser, curation, channel import & filter/sort selectors
+│   └── components/             # UI Components
+│       ├── layout/             # App shell (SidebarNav, TopHeader, KpiStrip, ChannelFilterToolbar, ChannelGrid, ToastBanner)
+│       ├── channel-card/       # Sub-components & stream action hook สำหรับ ChannelCard.tsx
+│       ├── schedule/           # Sub-components & ICT time helpers สำหรับ SchedulePanel.tsx
+│       ├── sources/            # Tab components สำหรับ SourcesModal.tsx
+│       ├── ui/                 # shadcn/ui + Radix UI primitives
+│       └── *.tsx               # Entry components (ChannelCard, SchedulePanel, SourcesModal, DiscoverDialog, HlsPlayerDialog, SettingsDialog)
+└── tests/                      # Unit tests (unit-logic.mjs), E2E backend/UI/live suites และ UI mock harness
 ```
