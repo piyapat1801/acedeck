@@ -293,6 +293,8 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
   const parser = await loadTsModule('src/utils/parser.ts');
   const m3u = await loadTsModule('src/utils/m3u.ts');
   const reducerMod = await loadTsModule('src/state/storeReducer.ts');
+  const channelImport = await loadTsModule('src/utils/channelImport.ts');
+  const channelQuery = await loadTsModule('src/utils/channelQuery.ts');
 
   test('P1-9: parseMatchlistText parses AM/PM accurately and never crashes on invalid dates', () => {
     const evs = parser.parseMatchlistText(`9:00 PM F1 Grand Prix - Formula 1\n12:00 AM Late Match\n2026-99-99 99:99 Bad Date Line`);
@@ -390,6 +392,130 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
     assert.equal(promoted.store.channels.sky.ids[0].isPinned, false);
     assert.equal(promoted.store.channels.sky.ids[1].isPrimary, true);
     assert.ok((promoted.store.channels.sky.curationScore ?? 0) >= 70);
+  });
+
+  test('Refactor-P1: mergePastedChannels & mergeDiscoverItem are immutable, deduplicated, and curated', () => {
+    const cid1 = '1'.repeat(40);
+    const cid2 = '2'.repeat(40);
+    const initial = {};
+    const afterPaste = channelImport.mergePastedChannels(initial, [
+      { cid: cid1, label: 'Sky Sports Premier League HD' },
+      { cid: cid1, label: 'Sky Sports Premier League HD' },
+      { cid: cid2, label: 'Sky Sports Premier League FHD' },
+    ]);
+    // Immutability
+    assert.equal(Object.keys(initial).length, 0);
+    const keys = Object.keys(afterPaste);
+    assert.equal(keys.length, 1);
+    const ch = afterPaste[keys[0]];
+    assert.equal(ch.ids.length, 2);
+    assert.equal(ch.ids[0].isPrimary, true);
+    assert.equal(ch.ids[1].isPrimary, false);
+    assert.ok(ch.tier && typeof ch.curationScore === 'number');
+
+    // Discover HLS + dedup
+    const hlsUrl = 'https://live.example.com/tpbs.m3u8';
+    const d1 = channelImport.mergeDiscoverItem(afterPaste, {
+      cid: '',
+      streamUrl: hlsUrl,
+      protocol: 'hls',
+      name: 'Thai PBS HD',
+      canonicalName: 'Thai PBS',
+      category: 'thai',
+      tier: 'A',
+      curationScore: 75,
+      logoUrl: 'https://img.example.com/tpbs.png',
+      inLibrary: false,
+    });
+    assert.equal(d1.displayName, 'Thai PBS');
+    const hlsKey = Object.keys(d1.channels).find(k => d1.channels[k].canonicalName === 'Thai PBS');
+    assert.ok(hlsKey);
+    assert.equal(d1.channels[hlsKey].ids.length, 1);
+    assert.equal(d1.channels[hlsKey].logoUrl, 'https://img.example.com/tpbs.png');
+
+    // Re-adding same HLS streamUrl does not duplicate ID
+    const d2 = channelImport.mergeDiscoverItem(d1.channels, {
+      cid: '',
+      streamUrl: hlsUrl,
+      protocol: 'hls',
+      name: 'Thai PBS HD',
+      canonicalName: 'Thai PBS',
+      category: 'all',
+      tier: 'A',
+      curationScore: 75,
+      inLibrary: true,
+      channelKey: hlsKey,
+    });
+    assert.equal(d2.channels[hlsKey].ids.length, 1);
+  });
+
+  test('Refactor-P1: channelQuery filters, sorts, counts categories/KPIs, and detects visible HLS', () => {
+    const channels = {
+      sky: {
+        canonicalName: 'Sky Sports Premier League',
+        category: 'football',
+        favorite: false,
+        manualCategory: null,
+        tier: 'S',
+        curationScore: 95,
+        ids: [{ cid: 'a'.repeat(40), protocol: 'acestream', originalName: 'Sky PL', qualityTags: ['HD'], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: { score: 90, rating: 'smooth', peers: 30 } }],
+      },
+      tpbs: {
+        canonicalName: 'Thai PBS',
+        category: 'thai',
+        favorite: true,
+        manualCategory: null,
+        tier: 'B',
+        curationScore: 55,
+        ids: [{ cid: '', streamUrl: 'https://live.example.com/tpbs.m3u8', protocol: 'hls', originalName: 'Thai PBS', qualityTags: ['HD'], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: { score: 75, rating: 'smooth', peers: 0 } }],
+      },
+      deadch: {
+        canonicalName: 'beIN SPORTS 1',
+        category: 'bein',
+        favorite: false,
+        manualCategory: null,
+        tier: 'A',
+        curationScore: 80,
+        ids: [{ cid: 'b'.repeat(40), protocol: 'acestream', originalName: 'beIN 1', qualityTags: ['HD'], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: { score: 10, rating: 'dead', peers: 1 } }],
+      },
+    };
+
+    // Curated (S+A) excludes tier B unless in favorites
+    const curatedAll = channelQuery.filterChannels(channels, {
+      activeCategory: 'all',
+      curationMode: 'curated',
+      searchQuery: '',
+      filterSmooth: false,
+      filterHideDead: true,
+    });
+    assert.deepEqual(Object.keys(curatedAll), ['sky']);
+
+    // Favorites includes tier B favorite even in curated mode
+    const favs = channelQuery.filterChannels(channels, {
+      activeCategory: 'favorites',
+      curationMode: 'curated',
+      searchQuery: '',
+      filterSmooth: false,
+      filterHideDead: false,
+    });
+    assert.deepEqual(Object.keys(favs), ['tpbs']);
+
+    // Sort by name and peers
+    const byName = channelQuery.sortChannelKeys(channels, 'name');
+    assert.deepEqual(byName, ['deadch', 'sky', 'tpbs']);
+    const byPeers = channelQuery.sortChannelKeys(channels, 'peers');
+    assert.equal(byPeers[0], 'sky');
+
+    // Category counts, smooth count, visible HLS detection
+    const counts = channelQuery.computeCategoryCounts(channels, 'curated');
+    assert.equal(counts.all, 2);
+    assert.equal(counts.favorites, 1);
+    assert.equal(counts.football, 1);
+    assert.equal(counts.bein, 1);
+    assert.equal(counts.thai, 0);
+    assert.equal(channelQuery.countSmoothChannels(channels), 2);
+    assert.equal(channelQuery.hasVisibleHlsStream(channels, ['sky', 'tpbs'], 1), false);
+    assert.equal(channelQuery.hasVisibleHlsStream(channels, ['sky', 'tpbs'], 2), true);
   });
 
   console.log(`\nUnit tests: ${passed} passed, ${failed} failed\n`);
