@@ -1,19 +1,42 @@
-// ── AceDeck Server — Live Stream Discovery Route ──
+// ── AceDeck Server — Multi-Layer Live Stream Discovery & Per-Channel Backup Finder Routes ──
 
 import { Router } from 'express';
 import {
   normalizeChannelName,
+  generateChannelKey,
+  getSearchAliases,
   categorizeChannel,
   curateChannel,
 } from '../../shared/channel-rules.mjs';
-import { searchAceStreamPublic } from '../aggregator.mjs';
+import { searchMultiSource } from '../aggregator.mjs';
+import { mergeExtracted } from '../channel-merge.mjs';
 import { asyncHandler } from '../middleware/security.mjs';
-import { loadStore } from '../store.mjs';
-import { hasOwn } from '../validation.mjs';
+import { loadStore, saveStore } from '../store.mjs';
+import { buildEngineUrl, hasOwn } from '../validation.mjs';
 
 export const discoverRouter = Router();
 
-// Live stream discovery (Ace Stream public search API + local library search)
+/** Check whether a discovered candidate stream belongs to a target channel */
+function matchesTargetChannel(candidateCanonical, targetKey, targetCanonical, aliasKeys) {
+  const candKey = generateChannelKey(candidateCanonical);
+  if (candKey === targetKey || aliasKeys.has(candKey)) return true;
+
+  const targetNums = (targetCanonical.match(/\b\d+\b/g) || []).join(',');
+  const candNums = (candidateCanonical.match(/\b\d+\b/g) || []).join(',');
+  if (targetNums && candNums && targetNums !== candNums) return false;
+  if (targetNums && !candNums) return false;
+
+  const targetTokens = targetCanonical
+    .toLowerCase()
+    .split(/[^a-z0-9\u0E00-\u0E7F]+/)
+    .filter(t => t.length >= 2);
+  if (targetTokens.length === 0) return false;
+
+  const candLower = candidateCanonical.toLowerCase();
+  return targetTokens.every(tok => candLower.includes(tok));
+}
+
+// Multi-source live stream discovery (Ace Stream API + search-ace.stream + Local Engine + Local Library)
 discoverRouter.post('/api/discover', asyncHandler(async (req, res) => {
   const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
   if (query.length < 2 || query.length > 80) {
@@ -22,6 +45,7 @@ discoverRouter.post('/api/discover', asyncHandler(async (req, res) => {
 
   const store = loadStore();
   const libraryChannels = store.channels || {};
+  const engineUrl = buildEngineUrl(store.settings.engineHost, store.settings.enginePort);
 
   // Build quick lookup across ALL IDs (primary + backups) -> channelKey
   const libraryByCid = new Map();
@@ -33,7 +57,7 @@ discoverRouter.post('/api/discover', asyncHandler(async (req, res) => {
     }
   }
 
-  const liveRes = await searchAceStreamPublic(query);
+  const liveRes = await searchMultiSource(query, { engineUrl });
   const seenKeys = new Set();
   const seenChannelKeys = new Set();
   const results = [];
@@ -44,7 +68,7 @@ discoverRouter.post('/api/discover', asyncHandler(async (req, res) => {
     if (!cid || seenKeys.has(cid)) continue;
 
     const rawName = item.name || cid;
-    const { canonical, tags: qualityTags } = normalizeChannelName(rawName);
+    const { canonical, tags: qualityTags, regions: regionTags } = normalizeChannelName(rawName);
     const category = categorizeChannel(canonical, item.tags);
     const availability = typeof item.availability === 'number' ? item.availability : null;
 
@@ -55,6 +79,7 @@ discoverRouter.post('/api/discover', asyncHandler(async (req, res) => {
         cid,
         originalName: rawName,
         qualityTags,
+        regionTags,
         tags: Array.isArray(item.tags) ? item.tags : [],
         availability: availability ?? undefined,
         sources: ['discover'],
@@ -82,11 +107,14 @@ discoverRouter.post('/api/discover', asyncHandler(async (req, res) => {
       tier,
       curationScore,
       qualityTags,
+      regionTags: regionTags.length > 0 ? regionTags : undefined,
       availability,
+      bitrateKbps: typeof item.bitrateKbps === 'number' ? item.bitrateKbps : null,
       logoUrl: item.logoUrl || existingChannel?.logoUrl || undefined,
       inLibrary: Boolean(existingKey),
       channelKey: existingKey || undefined,
       origin: 'live',
+      sourceName: item.sourceName || 'Ace Stream API',
     });
   }
 
@@ -136,11 +164,14 @@ discoverRouter.post('/api/discover', asyncHandler(async (req, res) => {
       tier,
       curationScore,
       qualityTags: Array.isArray(primary.qualityTags) ? primary.qualityTags : [],
+      regionTags: Array.isArray(primary.regionTags) && primary.regionTags.length > 0 ? primary.regionTags : undefined,
       availability: typeof primary.availability === 'number' ? primary.availability : null,
+      bitrateKbps: typeof primary.bitrateKbps === 'number' ? primary.bitrateKbps : null,
       logoUrl: ch.logoUrl || undefined,
       inLibrary: true,
       channelKey: chKey,
       origin: 'library',
+      sourceName: 'Library',
     });
   }
 
@@ -156,7 +187,87 @@ discoverRouter.post('/api/discover', asyncHandler(async (req, res) => {
 
   res.json({
     query,
-    results: results.slice(0, 60),
+    results: results.slice(0, 80),
+    sources: liveRes.sources,
     liveError: liveRes.ok ? null : (liveRes.error || 'Live search unavailable'),
+  });
+}));
+
+// Per-channel on-demand "Find More Backups" across all live search backends
+discoverRouter.post('/api/channels/:key/find-backups', asyncHandler(async (req, res) => {
+  const channelKey = String(req.params.key || '').trim();
+  const initialStore = loadStore();
+  if (!channelKey || !hasOwn(initialStore.channels || {}, channelKey)) {
+    return res.status(404).json({ error: 'Channel not found' });
+  }
+
+  const targetChannel = initialStore.channels[channelKey];
+  const engineUrl = buildEngineUrl(initialStore.settings.engineHost, initialStore.settings.enginePort);
+  const aliases = getSearchAliases(targetChannel.canonicalName);
+  const aliasKeys = new Set(aliases.map(a => generateChannelKey(normalizeChannelName(a).canonical)));
+
+  const searchResults = await Promise.all(
+    aliases.map(alias => searchMultiSource(alias, { engineUrl }))
+  );
+
+  // Deduplicate live candidates and keep only those genuinely matching this channel
+  const seenCids = new Set();
+  const matched = [];
+  const sourceStats = new Map();
+
+  for (const sr of searchResults) {
+    for (const src of sr.sources || []) {
+      const prev = sourceStats.get(src.name);
+      if (!prev) {
+        sourceStats.set(src.name, { ...src });
+      } else {
+        prev.count += src.count;
+        if (src.status === 'ok') prev.status = 'ok';
+      }
+    }
+
+    for (const item of sr.items || []) {
+      const cid = typeof item.cid === 'string' ? item.cid.toLowerCase() : '';
+      if (!cid || seenCids.has(cid)) continue;
+
+      const { canonical } = normalizeChannelName(item.name || '');
+      if (!matchesTargetChannel(canonical, channelKey, targetChannel.canonicalName, aliasKeys)) {
+        continue;
+      }
+
+      seenCids.add(cid);
+      matched.push({
+        ...item,
+        cid,
+        sourceId: 'discover-backups',
+      });
+    }
+  }
+
+  const latestStore = loadStore();
+  if (!hasOwn(latestStore.channels || {}, channelKey)) {
+    return res.status(404).json({ error: 'Channel no longer exists' });
+  }
+
+  const beforeCount = latestStore.channels[channelKey].ids.length;
+  const channels = { ...latestStore.channels };
+  if (matched.length > 0) {
+    mergeExtracted(channels, matched, null, { forceChannelKey: channelKey });
+    latestStore.channels = channels;
+    saveStore(latestStore);
+  }
+
+  const updatedChannel = latestStore.channels[channelKey];
+  const added = Math.max(0, updatedChannel.ids.length - beforeCount);
+
+  res.json({
+    ok: true,
+    channelKey,
+    added,
+    matchedCount: matched.length,
+    totalIds: updatedChannel.ids.length,
+    channel: updatedChannel,
+    channels: latestStore.channels,
+    sources: [...sourceStats.values()],
   });
 }));

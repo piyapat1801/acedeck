@@ -6,10 +6,13 @@ export interface TelemetryResult {
   startupMs: number | null;
   avgSpeedKbps: number;
   peakSpeedKbps: number;
+  minSpeedKbps?: number;
   peers: number;
   rebufferCount: number;
   finalStatus: string;
   testedAt: string;
+  segmentChecked?: boolean;
+  resolvedAs?: 'content_id' | 'infohash';
   isMock?: boolean;
 }
 
@@ -22,12 +25,16 @@ export interface StreamID {
   protocol?: 'acestream' | 'hls';   // defaults to 'acestream' for legacy entries
   streamKind?: 'content_id' | 'infohash';
   availability?: number;
+  bitrateKbps?: number;
   originalName: string;
   qualityTags: string[];
+  regionTags?: string[];
   tags?: string[];
   sources: string[];
   isPrimary: boolean;
   isPinned: boolean;
+  lastSeenAt?: string;
+  failCount?: number;
   lastProbe: TelemetryResult | null;
 }
 
@@ -114,11 +121,16 @@ export interface ScheduleEvent {
   origin?: 'auto' | 'manual';
 }
 
+export type PreferredPlayer = 'auto' | 'aceplayer' | 'vlc';
+
 export interface Settings {
   engineHost: string;
   enginePort: number;
   probeDurationSec: number;
   autoPromote: boolean;
+  preferredPlayer?: PreferredPlayer;
+  vlcNetworkCachingMs?: number;
+  autoSyncIntervalHours?: number;
 }
 
 export interface AppStore {
@@ -163,19 +175,30 @@ export interface DiscoverItem {
   originalName?: string;
   canonicalName: string;
   qualityTags?: string[];
+  regionTags?: string[];
   category: CategoryKey;
   tier: CurationTier;
   curationScore: number;
   availability?: number | null;
+  bitrateKbps?: number | null;
   logoUrl?: string;
   inLibrary: boolean;
   channelKey?: string;
   origin?: 'live' | 'library';
+  sourceName?: string;
+}
+
+export interface DiscoverSourceSummary {
+  name: string;
+  status: 'ok' | 'error' | 'skipped';
+  count: number;
+  error?: string;
 }
 
 export interface DiscoverResponse {
   query: string;
   results: DiscoverItem[];
+  sources?: DiscoverSourceSummary[];
   liveError?: string | null;
 }
 

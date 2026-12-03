@@ -1,9 +1,9 @@
 // ── AceDeck Server — Store, Curate & Presets Routes ──
 
 import { Router } from 'express';
-import { curateChannelMap } from '../../shared/channel-rules.mjs';
+import { curateChannelMap, rankStreamIds } from '../../shared/channel-rules.mjs';
 import { linkEventsToChannels } from '../schedule-fetcher.mjs';
-import { loadPresets, loadStore, saveStore } from '../store.mjs';
+import { CURRENT_STORE_VERSION, loadPresets, loadStore, saveStore } from '../store.mjs';
 import { isPlainObject, validateStorePayload } from '../validation.mjs';
 
 export const storeRouter = Router();
@@ -20,7 +20,7 @@ storeRouter.post('/api/store', (req, res) => {
     return res.status(400).json({ ok: false, error: check.error });
   }
   saveStore({
-    storeVersion: 2,
+    storeVersion: CURRENT_STORE_VERSION,
     settings: req.body.settings,
     sources: req.body.sources,
     channels: req.body.channels,
@@ -40,6 +40,11 @@ storeRouter.post('/api/store/curate', (req, res) => {
   const purgeJunk = req.body?.purgeJunk !== false; // default true
   const store = loadStore();
   const { channels, stats } = curateChannelMap(store.channels, { purgeJunk });
+  for (const ch of Object.values(channels)) {
+    if (Array.isArray(ch.ids) && ch.ids.length > 0) {
+      ch.ids = rankStreamIds(ch.ids);
+    }
+  }
   store.channels = channels;
   if (Array.isArray(store.schedule) && store.schedule.length > 0) {
     store.schedule = linkEventsToChannels(store.schedule, store.channels);

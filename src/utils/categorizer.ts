@@ -5,5 +5,9 @@ export {
   normalizeChannelName,
   generateChannelKey,
   categorizeChannel,
+  getSearchAliases,
+  hasPreferredRegion,
+  computeStreamRank,
+  rankStreamIds,
 } from '../../shared/channel-rules.mjs';
-export type { NormalizeResult } from '../../shared/channel-rules.mjs';
+export type { NormalizeResult, StreamRank } from '../../shared/channel-rules.mjs';

@@ -1,4 +1,4 @@
-// ── AceDeck Server — Store Persistence, Presets & v2 Auto-Migration ──
+// ── AceDeck Server — Store Persistence, Presets & v3 Auto-Migration ──
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync, renameSync, copyFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -7,8 +7,10 @@ import {
   normalizeChannelName,
   generateChannelKey,
   categorizeChannel,
-  curateChannel,
+  isValidStreamEntry,
+  rankStreamIds,
 } from '../shared/channel-rules.mjs';
+import { reconcileAndMergeChannels } from './channel-merge.mjs';
 import { hasOwn, isPlainObject } from './validation.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -16,17 +18,30 @@ const DATA_DIR = process.env.ACEDECK_DATA_DIR || join(__dirname, '..', 'data');
 const STORE_PATH = join(DATA_DIR, 'store.json');
 const PRESETS_PATH = join(__dirname, 'verified-presets.json');
 
+export const CURRENT_STORE_VERSION = 3;
+
 const OBSOLETE_PRESET_IDS = new Set([
   'preset-acestream-api-sport',
   'preset-acestream-api-bein',
+  'preset-search-ace-f1',
+  'preset-search-ace-bein',
+  'preset-search-ace-sky',
 ]);
 
 let writeSeq = 0;
 
 export function defaultStore() {
   return {
-    storeVersion: 2,
-    settings: { engineHost: '127.0.0.1', enginePort: 6878, probeDurationSec: 10, autoPromote: true },
+    storeVersion: CURRENT_STORE_VERSION,
+    settings: {
+      engineHost: '127.0.0.1',
+      enginePort: 6878,
+      probeDurationSec: 10,
+      autoPromote: true,
+      preferredPlayer: 'auto',
+      vlcNetworkCachingMs: 5000,
+      autoSyncIntervalHours: 3,
+    },
     sources: [],
     channels: {},
     schedule: [],
@@ -59,7 +74,7 @@ export function migrateStoreIfNeeded(parsed, storePath = null) {
   const rawChannels = isPlainObject(parsed.channels) ? parsed.channels : {};
   const hasEmptyKey = hasOwn(rawChannels, '');
 
-  if (currentVersion >= 2 && !hasEmptyKey) {
+  if (currentVersion >= CURRENT_STORE_VERSION && !hasEmptyKey) {
     return parsed;
   }
 
@@ -74,10 +89,10 @@ export function migrateStoreIfNeeded(parsed, storePath = null) {
   }
 
   // 2. Copy all non-empty channel entries and split any legacy channels[''] bucket
-  const migratedChannels = {};
+  const preMergedChannels = {};
   for (const [k, ch] of Object.entries(rawChannels)) {
     if (k === '' || !isPlainObject(ch)) continue;
-    migratedChannels[k] = {
+    preMergedChannels[k] = {
       ...ch,
       ids: Array.isArray(ch.ids) ? ch.ids.map(id => ({ ...id })) : [],
     };
@@ -87,12 +102,12 @@ export function migrateStoreIfNeeded(parsed, storePath = null) {
     for (const id of rawChannels[''].ids) {
       if (!isPlainObject(id)) continue;
       const rawName = id.originalName || id.cid || id.streamUrl || 'unknown';
-      const { canonical, tags: qualityTags } = normalizeChannelName(rawName);
+      const { canonical, tags: qualityTags, regions: regionTags } = normalizeChannelName(rawName);
       const newKey = generateChannelKey(canonical, id.cid || id.streamUrl || rawName);
       const idTags = Array.isArray(id.tags) ? id.tags : [];
 
-      if (!hasOwn(migratedChannels, newKey)) {
-        migratedChannels[newKey] = {
+      if (!hasOwn(preMergedChannels, newKey)) {
+        preMergedChannels[newKey] = {
           canonicalName: canonical,
           category: categorizeChannel(canonical, idTags),
           favorite: false,
@@ -100,11 +115,12 @@ export function migrateStoreIfNeeded(parsed, storePath = null) {
           ids: [{
             ...id,
             qualityTags: Array.isArray(id.qualityTags) && id.qualityTags.length > 0 ? id.qualityTags : qualityTags,
+            regionTags: regionTags.length > 0 ? regionTags : id.regionTags,
             isPrimary: true,
           }],
         };
       } else {
-        const target = migratedChannels[newKey];
+        const target = preMergedChannels[newKey];
         const dup = target.ids.some(existing =>
           (id.cid && existing.cid === id.cid) ||
           (id.streamUrl && existing.streamUrl === id.streamUrl)
@@ -113,6 +129,7 @@ export function migrateStoreIfNeeded(parsed, storePath = null) {
           target.ids.push({
             ...id,
             qualityTags: Array.isArray(id.qualityTags) && id.qualityTags.length > 0 ? id.qualityTags : qualityTags,
+            regionTags: regionTags.length > 0 ? regionTags : id.regionTags,
             isPrimary: target.ids.length === 0,
           });
         }
@@ -120,14 +137,19 @@ export function migrateStoreIfNeeded(parsed, storePath = null) {
     }
   }
 
-  // 3. Re-categorize every channel (respecting manualCategory) and re-curate
-  for (const [k, ch] of Object.entries(migratedChannels)) {
-    const tags = Array.isArray(ch.ids) ? ch.ids.flatMap(i => (Array.isArray(i.tags) ? i.tags : [])) : [];
-    const category = ch.manualCategory || categorizeChannel(ch.canonicalName, tags);
-    const updated = { ...ch, category };
-    const { tier, curationScore } = curateChannel(updated);
-    migratedChannels[k] = { ...updated, tier, curationScore };
-  }
+  // 3. Reconcile fragmented channels, extract regionTags, re-rank streams & re-curate
+  const { channels: migratedChannels, keyRemap } = reconcileAndMergeChannels(preMergedChannels);
+
+  // Remap any schedule linkedChannels whose keys were merged in step 3
+  const rawSchedule = Array.isArray(parsed.schedule) ? parsed.schedule : [];
+  const hasRemap = Object.keys(keyRemap).length > 0;
+  const migratedSchedule = hasRemap
+    ? rawSchedule.map(ev => {
+        if (!ev || !Array.isArray(ev.linkedChannels)) return ev;
+        const mapped = [...new Set(ev.linkedChannels.map(k => (hasOwn(keyRemap, k) ? keyRemap[k] : k)))];
+        return { ...ev, linkedChannels: mapped };
+      })
+    : rawSchedule;
 
   // 4. Upgrade legacy presets ONLY when store already has at least one preset-* source
   let migratedSources = Array.isArray(parsed.sources) ? [...parsed.sources] : [];
@@ -147,11 +169,11 @@ export function migrateStoreIfNeeded(parsed, storePath = null) {
   const migrated = {
     ...defaultStore(),
     ...parsed,
-    storeVersion: 2,
+    storeVersion: CURRENT_STORE_VERSION,
     settings: { ...defaultStore().settings, ...(isPlainObject(parsed.settings) ? parsed.settings : {}) },
     sources: migratedSources,
     channels: migratedChannels,
-    schedule: Array.isArray(parsed.schedule) ? parsed.schedule : [],
+    schedule: migratedSchedule,
     hiddenChannels: sanitizeHiddenChannels(parsed.hiddenChannels),
   };
 
@@ -159,6 +181,22 @@ export function migrateStoreIfNeeded(parsed, storePath = null) {
     saveStore(migrated, storePath);
   }
   return migrated;
+}
+
+function sanitizeChannelsInMemory(store) {
+  if (!isPlainObject(store) || !isPlainObject(store.channels)) return store;
+  for (const ch of Object.values(store.channels)) {
+    if (!isPlainObject(ch) || !Array.isArray(ch.ids) || ch.ids.length === 0) continue;
+    const validIds = ch.ids.filter(isValidStreamEntry);
+    if (validIds.length !== ch.ids.length) {
+      if (validIds.length > 0 && !validIds.some(id => id.isPrimary)) {
+        ch.ids = validIds.map((id, idx) => ({ ...id, isPrimary: idx === 0 }));
+      } else {
+        ch.ids = validIds;
+      }
+    }
+  }
+  return store;
 }
 
 export function loadStore() {
@@ -181,7 +219,7 @@ export function loadStore() {
       schedule: Array.isArray(parsed.schedule) ? parsed.schedule : [],
       hiddenChannels: sanitizeHiddenChannels(parsed.hiddenChannels),
     };
-    return migrateStoreIfNeeded(base, STORE_PATH);
+    return sanitizeChannelsInMemory(migrateStoreIfNeeded(base, STORE_PATH));
   } catch (err) {
     console.error('[store] Failed to load:', err.message);
     try {
@@ -210,3 +248,5 @@ export function saveStore(store, targetPath = STORE_PATH) {
     throw err;
   }
 }
+
+export { rankStreamIds };

@@ -12,7 +12,7 @@ export function useStreamActions(
   engineOnline: boolean,
   onNotify?: (message: string, tone?: 'info' | 'error') => void,
   onPlayHls?: (title: string, streamUrl: string) => void,
-  onPlayAceOverride?: () => Promise<void> | void
+  onPlayAceOverride?: () => Promise<boolean | void> | void
 ) {
   const [copied, setCopied] = useState(false);
   const [launching, setLaunching] = useState(false);
@@ -65,16 +65,6 @@ export function useStreamActions(
   };
 
   const playStream = async () => {
-    if (isHLS) {
-      if (sid.streamUrl) {
-        if (onPlayHls) {
-          onPlayHls(channelName, sid.streamUrl);
-        } else if (/^https?:\/\//i.test(sid.streamUrl)) {
-          window.open(sid.streamUrl, '_blank', 'noopener,noreferrer');
-        }
-      }
-      return;
-    }
     setPlayErr(null);
     if (onPlayAceOverride) {
       setLaunching(true);
@@ -85,15 +75,29 @@ export function useStreamActions(
       }
       return;
     }
+    if (isHLS) {
+      if (sid.streamUrl) {
+        if (onPlayHls) {
+          onPlayHls(channelName, sid.streamUrl);
+        } else if (/^https?:\/\//i.test(sid.streamUrl)) {
+          window.open(sid.streamUrl, '_blank', 'noopener,noreferrer');
+        }
+      }
+      return;
+    }
     if (engineOnline) {
       setLaunching(true);
       try {
-        const data = await playInEngine(sid.cid, isInfohash ? 'infohash' : 'content_id');
+        const data = await playInEngine(
+          sid.cid,
+          isInfohash ? 'infohash' : 'content_id',
+          settings.preferredPlayer
+        );
         setLaunching(false);
         if (data?.ok) return;
         if (data?.dead) {
           setPlayErr('ออฟไลน์');
-          onNotify?.(`ช่อง ${channelName} ออฟไลน์อยู่ในขณะนี้`, 'error');
+          onNotify?.(`ช่อง ${channelName} ออฟไลน์หรือไม่มี peer อยู่ในขณะนี้`, 'error');
           clearTimeout(errTimerRef.current);
           errTimerRef.current = setTimeout(() => setPlayErr(null), 3500);
           return;

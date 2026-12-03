@@ -3,7 +3,9 @@
 import type {
   AppStore,
   Channel,
+  DiscoverSourceSummary,
   EngineStatus,
+  PreferredPlayer,
   ProbeResult,
   ScheduleEvent,
   Source,
@@ -17,9 +19,51 @@ export type ProbeRequestPayload =
 export interface EnginePlayResponse {
   ok?: boolean;
   dead?: boolean;
+  reason?: string;
   player?: string;
   resolvedAs?: string;
+  peers?: number;
+  speedKbps?: number;
   error?: string;
+}
+
+export interface EngineSettingsInfo {
+  online: boolean;
+  version: string | null;
+  platform: string | null;
+  supported: boolean;
+  currentSettings: Record<string, unknown> | null;
+  recommended: {
+    liveBufferSec: number;
+    vodBufferSec: number;
+    diskCacheGb: number;
+    uploadLimitPct: number;
+    port: number;
+  };
+}
+
+export interface ApplyEngineSettingsResponse {
+  ok: boolean;
+  supported: boolean;
+  applied?: { liveBufferSec: number; vodBufferSec?: number };
+  error?: string;
+}
+
+export interface FindBackupsResponse {
+  ok: boolean;
+  channelKey: string;
+  added: number;
+  matchedCount: number;
+  totalIds: number;
+  channel: Channel;
+  channels: Record<string, Channel>;
+  sources?: DiscoverSourceSummary[];
+}
+
+export interface SyncAllExtendedResponse extends SyncAllResponse {
+  localEngineCount?: number;
+  prunedStreams?: number;
+  prunedChannels?: number;
 }
 
 export interface SyncOneResponse {
@@ -66,19 +110,53 @@ export async function fetchEngineStatus(): Promise<EngineStatus> {
   return res.json();
 }
 
+export async function fetchEngineSettings(): Promise<EngineSettingsInfo> {
+  const res = await fetch('/api/engine/settings');
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+export async function applyEngineSettings(payload: {
+  liveBufferSec: number;
+  vodBufferSec?: number;
+}): Promise<ApplyEngineSettingsResponse> {
+  const res = await fetch('/api/engine/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
 export async function playInEngine(
   cid: string,
-  streamKind: 'content_id' | 'infohash'
+  streamKind: 'content_id' | 'infohash',
+  preferredPlayer?: PreferredPlayer
 ): Promise<EnginePlayResponse | null> {
   const res = await fetch('/api/engine/play', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ cid, streamKind }),
+    body: JSON.stringify({
+      cid,
+      streamKind,
+      ...(preferredPlayer && preferredPlayer !== 'auto' ? { preferredPlayer } : {}),
+    }),
   });
   return res.ok ? res.json() : null;
 }
 
-export async function syncAllSources(): Promise<SyncAllResponse> {
+export async function findChannelBackups(channelKey: string): Promise<FindBackupsResponse> {
+  const res = await fetch(`/api/channels/${encodeURIComponent(channelKey)}/find-backups`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+export async function syncAllSources(): Promise<SyncAllExtendedResponse> {
   const res = await fetch('/api/sources/sync-all', { method: 'POST' });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();

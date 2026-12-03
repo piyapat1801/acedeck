@@ -127,8 +127,10 @@ const App: React.FC = () => {
   const {
     syncing,
     syncingSchedule,
+    findingBackupsKey,
     handleSyncAll,
     handleSyncOne,
+    handleFindMoreBackups,
     handleSyncSchedule,
     handlePurgeJunk,
     handleRestorePresets,
@@ -140,19 +142,48 @@ const App: React.FC = () => {
     testingCid,
     isTesting,
     testSingleId,
+    testChannelBest,
     startBatchTest,
     cancelBatch,
-  } = useProbeQueue({ storeRef, dispatch, notify });
+  } = useProbeQueue({ storeRef, engineRef, dispatch, notify });
 
   const {
     hlsTarget,
     lastPlayedKey,
     closeHlsPlayer,
+    onPlaybackHealthy,
     playChannel,
+    switchToNextBackup,
+    selectChannelBackup,
+    handleHlsFatalError,
     handlePlayDiscoverItem,
     handlePlayHls,
     handleDownloadHlsM3U,
   } = usePlayback({ storeRef, engineRef, dispatch, notify });
+
+  // Non-blocking Auto-Sync on startup when previously-synced enabled sources are stale
+  const autoSyncAttemptedRef = useRef(false);
+  useEffect(() => {
+    if (isLoadingStore || loadError || autoSyncAttemptedRef.current) return;
+    autoSyncAttemptedRef.current = true;
+
+    const intervalHours = storeRef.current.settings.autoSyncIntervalHours ?? 3;
+    if (intervalHours <= 0) return;
+
+    const enabledSources = storeRef.current.sources.filter(s => s.enabled);
+    if (enabledSources.length === 0) return;
+
+    const syncTimestamps = enabledSources
+      .map(s => (s.lastSyncAt ? Date.parse(s.lastSyncAt) : NaN))
+      .filter(ts => Number.isFinite(ts));
+
+    // Only auto-sync if the store has been synced at least once before and is now older than intervalHours
+    if (syncTimestamps.length === 0) return;
+    const newestSyncMs = Math.max(...syncTimestamps);
+    if (Date.now() - newestSyncMs >= intervalHours * 3_600_000) {
+      void handleSyncAll();
+    }
+  }, [isLoadingStore, loadError, handleSyncAll]);
 
   const {
     visibleCount,
@@ -235,6 +266,7 @@ const App: React.FC = () => {
         streamUrl: sid.streamUrl ?? undefined,
         protocol: sid.protocol,
         streamKind: isInfohashStream(sid) ? 'infohash' : 'content_id',
+        escalateBackups: true,
       });
     }
     startBatchTest(items);
@@ -507,6 +539,7 @@ const App: React.FC = () => {
               settings={store.settings}
               engineOnline={engine.online}
               testingCid={testingCid}
+              findingBackupsKey={findingBackupsKey}
               viewMode={viewMode}
               wideGrid={!desktopScheduleOpen}
               liveEventByChannel={liveEventByChannel}
@@ -519,6 +552,9 @@ const App: React.FC = () => {
               onLoadMore={loadMore}
               onToggleFavorite={handleToggleFavorite}
               onTestId={testSingleId}
+              onTestChannelBest={testChannelBest}
+              onFindMoreBackups={handleFindMoreBackups}
+              onSwitchNextBackup={switchToNextBackup}
               onPinPrimary={handlePinPrimary}
               onPromote={handlePromote}
               onUpdateBanner={handleUpdateBanner}
@@ -527,6 +563,7 @@ const App: React.FC = () => {
               onNotify={notify}
               onPlayHls={handlePlayHls}
               onPlayPrimary={playChannel}
+              onPlayBackup={playChannel}
             />
           </div>
 
@@ -625,6 +662,10 @@ const App: React.FC = () => {
             target={hlsTarget}
             onClose={closeHlsPlayer}
             onDownloadM3U={handleDownloadHlsM3U}
+            onSwitchNextBackup={switchToNextBackup}
+            onSelectBackup={selectChannelBackup}
+            onFatalError={handleHlsFatalError}
+            onPlaybackHealthy={onPlaybackHealthy}
           />
         )}
       </Suspense>

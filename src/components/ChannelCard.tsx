@@ -20,6 +20,7 @@ export interface ChannelCardProps {
   settings: Settings;
   engineOnline: boolean;
   testingCid: string | null;
+  findingBackupsKey?: string | null;
   liveEvent?: ScheduleEvent;
   isLastPlayed?: boolean;
   onToggleFavorite: (key: string) => void;
@@ -33,6 +34,9 @@ export interface ChannelCardProps {
       cidIndex?: number;
     }
   ) => void;
+  onTestChannelBest?: (channelKey: string) => void;
+  onFindMoreBackups?: (channelKey: string) => Promise<void> | void;
+  onSwitchNextBackup?: (channelKey: string) => Promise<boolean | void> | void;
   onPinPrimary: (channelKey: string, cidIndex: number) => void;
   onPromote: (channelKey: string, cidIndex: number) => void;
   onUpdateBanner?: (channelKey: string, bannerUrl: string | undefined) => void;
@@ -40,7 +44,8 @@ export interface ChannelCardProps {
   onHideChannel?: (channelKey: string) => void;
   onNotify?: (message: string, tone?: 'info' | 'error') => void;
   onPlayHls?: (title: string, streamUrl: string, channelKey?: string) => void;
-  onPlayPrimary?: (channelKey: string) => Promise<void> | void;
+  onPlayPrimary?: (channelKey: string) => Promise<boolean | void> | void;
+  onPlayBackup?: (channelKey: string, cidIndex: number) => Promise<boolean | void> | void;
 }
 
 const ASSIGNABLE_CATEGORIES = CATEGORIES.filter(
@@ -69,10 +74,14 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
   settings,
   engineOnline,
   testingCid,
+  findingBackupsKey,
   liveEvent,
   isLastPlayed = false,
   onToggleFavorite,
   onTestId,
+  onTestChannelBest,
+  onFindMoreBackups,
+  onSwitchNextBackup,
   onPinPrimary,
   onPromote,
   onUpdateBanner,
@@ -81,6 +90,7 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
   onNotify,
   onPlayHls,
   onPlayPrimary,
+  onPlayBackup,
 }: ChannelCardProps) {
   const [expanded, setExpanded] = useState(false);
   const [imgError, setImgError] = useState(false);
@@ -349,6 +359,8 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
           settings={settings}
           engineOnline={engineOnline}
           isTesting={testingCid === sidKey(primary)}
+          hasBackups={backups.length > 0}
+          isFindingBackups={findingBackupsKey === channelKey}
           onTest={() =>
             onTestId(sidKey(primary), {
               streamUrl: primary.streamUrl ?? undefined,
@@ -358,6 +370,9 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
               cidIndex: primaryIdx,
             })
           }
+          onTestChannelBest={onTestChannelBest ? () => onTestChannelBest(channelKey) : undefined}
+          onFindMoreBackups={onFindMoreBackups ? () => void onFindMoreBackups(channelKey) : undefined}
+          onSwitchNextBackup={onSwitchNextBackup ? () => onSwitchNextBackup(channelKey) : undefined}
           onPin={() => onPinPrimary(channelKey, primaryIdx)}
           onEditLogo={onUpdateBanner ? openLogoEditor : undefined}
           onEditCategory={onSetManualCategory ? openCategoryEditor : undefined}
@@ -406,6 +421,7 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
                     onPromote={() => onPromote(channelKey, idx)}
                     onNotify={onNotify}
                     onPlayHls={onPlayHls ? (title, url) => onPlayHls(title, url, channelKey) : undefined}
+                    onPlayAceOverride={onPlayBackup ? () => onPlayBackup(channelKey, idx) : undefined}
                   />
                 );
               })}

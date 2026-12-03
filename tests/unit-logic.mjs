@@ -10,19 +10,26 @@ import esbuild from 'esbuild';
 import {
   normalizeChannelName,
   generateChannelKey,
+  getSearchAliases,
   categorizeChannel,
   curateChannel,
+  rankStreamIds,
+  isValidStreamEntry,
 } from '../shared/channel-rules.mjs';
 import { parseM3UText, extractFromHTMLText, buildKeywordQueryUrl } from '../server/aggregator.mjs';
+import { calculateScore } from '../server/prober.mjs';
 import { linkEventsToChannels } from '../server/schedule-fetcher.mjs';
 import {
   mergeExtracted,
   crossPollinateLogos,
+  pruneDeadStreams,
+  reconcileAndMergeChannels,
   validateStorePayload,
   isValidHttpUrl,
   isAllowedEngineHost,
   isValidExternalHttpUrl,
   migrateStoreIfNeeded,
+  CURRENT_STORE_VERSION,
 } from '../server/index.mjs';
 import { buildEngineUrl, isAllowedEngineUrl } from '../server/validation.mjs';
 
@@ -155,13 +162,14 @@ async function main() {
       schedule: [],
     };
     const migrated = migrateStoreIfNeeded(legacy, null);
-    assert.equal(migrated.storeVersion, 2);
+    assert.equal(migrated.storeVersion, CURRENT_STORE_VERSION);
     assert.equal(Object.prototype.hasOwnProperty.call(migrated.channels, ''), false);
     assert.equal(migrated.channels['ufc-old'].category, 'combat');
     assert.equal(migrated.channels['manual-pinned'].category, 'thai');
     assert.ok(migrated.sources.some(s => s.id === 'custom-1'));
     assert.equal(migrated.sources.some(s => s.id === 'preset-acestream-api-sport'), false);
     assert.ok(migrated.sources.some(s => s.id === 'preset-acestream-api-combat'));
+    assert.ok(migrated.sources.some(s => s.id === 'preset-community-pinovski-sports'));
   });
 
   // ── P1-13: Curation & Categorizer regex fixes ──
@@ -673,6 +681,310 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
     });
     assert.equal(st.store.schedule[0].title, 'Team A vs Team B (Updated)');
     assert.deepEqual(st.store.schedule[0].linkedChannels, ['hbo']);
+  });
+
+  // ── Source Discovery, Deep Pooling, Strict HD Probing, Auto-Prune & VLC Cache Tests ──
+  test('Deep Normalization & Alias Pooling: strips distributor spam, extracts regions, unifies equivalents', () => {
+    const n1 = normalizeChannelName('⚽ DAZN LaLiga · 720p ** · Enlace 3');
+    assert.equal(n1.canonical, 'DAZN LaLiga');
+    assert.deepEqual(n1.tags, ['720P']);
+
+    const n2 = normalizeChannelName('BeIN Sports 1 [BE] --> New Loop');
+    assert.equal(n2.canonical, 'beIN SPORTS 1');
+    assert.deepEqual(n2.regions, ['BE']);
+
+    const n3 = normalizeChannelName('DAZN F1  dc14 - E');
+    assert.equal(n3.canonical, 'DAZN F1');
+
+    const n4 = normalizeChannelName('DAZN F1 Shickat | shickat.online (VPN) | https://ipfs.io/ipns/abc');
+    assert.equal(n4.canonical, 'DAZN F1');
+
+    const n5 = normalizeChannelName('BT Sport 1 [UK] --> New Loop');
+    assert.equal(n5.canonical, 'TNT Sports 1');
+    assert.deepEqual(n5.regions, ['UK']);
+
+    const n6 = normalizeChannelName('Sky Sport F1 (Italy)');
+    const n7 = normalizeChannelName('Sky Sports F1 HD [UK]');
+    assert.equal(n6.canonical, 'Sky Sports F1');
+    assert.equal(n7.canonical, 'Sky Sports F1');
+    assert.deepEqual(n6.regions, ['IT']);
+    assert.deepEqual(n7.regions, ['UK']);
+
+    const n8 = normalizeChannelName('M+ LaLiga · 1080p ** · Enlace 1');
+    assert.equal(n8.canonical, 'Movistar LaLiga');
+    assert.deepEqual(n8.tags, ['1080P']);
+
+    const n9 = normalizeChannelName('like Gecko) Chrome/156.0.0.0 Safari/537.36" group-title="Sports",DAZN 1 Germany');
+    assert.equal(n9.canonical, 'DAZN 1');
+    assert.deepEqual(n9.regions, ['DE']);
+
+    // Protected brands must NOT lose their official region word
+    assert.equal(normalizeChannelName('Al Jazeera English').canonical, 'Al Jazeera English');
+    assert.equal(normalizeChannelName('USA Network HD').canonical, 'USA Network');
+
+    // Aliases for backup finder
+    const aliases = getSearchAliases('TNT Sports 1');
+    assert.ok(aliases.includes('BT Sport 1'));
+  });
+
+  test('HTML Extractor: extracts real channel names from search-ace.stream & acestreamid.com markup', () => {
+    const cid1 = 'eab7aeef0218ce8b0752e596e4792b69eda4df5e';
+    const cid2 = '016d48fb89bb9505ab3f883db1bfb3a7c0a3eccc';
+    const searchAceHtml = `
+      <tr title="Sky Sports Main Event [UK]">
+        <td class="stream-name px-3 py-4 border-b border-gray-500">Sky Sports Main Event [UK]</td>
+        <td class="content-id-cell px-3 py-4 border-b border-gray-500">
+          <div class="content-actions">
+            <a title="Play channel" href="acestream://${cid1}" target="_blank" class="action_icon"><i></i></a>
+          </div>
+        </td>
+      </tr>`;
+    const items1 = extractFromHTMLText(searchAceHtml);
+    assert.equal(items1.length, 1);
+    assert.equal(items1[0].name, 'Sky Sports Main Event [UK]');
+
+    const aceIdHtml = `
+      <li class="collection-item acestreamidID">
+        <div class="row">
+          <div class="col m3 s12 col_title">
+            <a class="font-small grey-text truncate content" title="Sport TV 1" href="/channel/sport-tv-1">
+              Sport TV 1
+            </a>
+          </div>
+          <div class="col m7 s12 col_id">
+            <div class="content wrap">
+              <a href="acestream://${cid2}"><i class="fa"></i></a>
+            </div>
+          </div>
+        </div>
+      </li>`;
+    const items2 = extractFromHTMLText(aceIdHtml);
+    assert.equal(items2.length, 1);
+    assert.equal(items2[0].name, 'Sport TV 1');
+  });
+
+  test('rankStreamIds: pinned first, smooth > untested > unstable > dead, EN/UK/TH tie-breaker', () => {
+    const ranked = rankStreamIds([
+      { cid: '1'.repeat(40), originalName: 'Sky F1 [TR]', regionTags: ['TR'], qualityTags: ['HD'], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: { score: 85, rating: 'smooth' } },
+      { cid: '2'.repeat(40), originalName: 'Sky F1 [UK]', regionTags: ['UK'], qualityTags: ['FHD'], sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: { score: 82, rating: 'smooth' } },
+      { cid: '3'.repeat(40), originalName: 'Sky F1 Dead', regionTags: ['UK'], qualityTags: [], sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: { score: 0, rating: 'dead' } },
+    ]);
+    // 82 + 8 (UK bonus) = 90 > 85 (TR)
+    assert.equal(ranked[0].cid, '2'.repeat(40));
+    assert.equal(ranked[0].isPrimary, true);
+    assert.equal(ranked[1].cid, '1'.repeat(40));
+    assert.equal(ranked[2].cid, '3'.repeat(40));
+
+    // Untested ACE 1080P must rank above untested flaky HLS US 576P
+    const hybridRanked = rankStreamIds([
+      { cid: '', streamUrl: 'https://example.com/bein.m3u8', protocol: 'hls', originalName: 'beIN Sports USA (576p)', regionTags: ['US'], qualityTags: ['576P'], sources: ['iptv'], isPrimary: true, isPinned: false, lastProbe: null },
+      { cid: '4'.repeat(40), protocol: 'acestream', originalName: 'beIN SPORTS 1080p', regionTags: [], qualityTags: ['1080P'], sources: ['ace'], isPrimary: false, isPinned: false, lastProbe: null },
+    ]);
+    assert.equal(hybridRanked[0].cid, '4'.repeat(40));
+    assert.equal(hybridRanked[0].isPrimary, true);
+  });
+
+  test('Strict HD Prober Guardrails: 150 KB/s or repeated rebuffers cannot score smooth', () => {
+    const slowStream = calculateScore(
+      [
+        { status: 'dl', speed_down: 150, peers: 3 },
+        { status: 'dl', speed_down: 160, peers: 3 },
+        { status: 'dl', speed_down: 140, peers: 3 },
+      ],
+      1800
+    );
+    assert.notEqual(slowStream.rating, 'smooth');
+
+    const hdStream = calculateScore(
+      [
+        { status: 'dl', speed_down: 750, peers: 30 },
+        { status: 'dl', speed_down: 820, peers: 32 },
+        { status: 'dl', speed_down: 780, peers: 35 },
+      ],
+      1500
+    );
+    assert.equal(hdStream.rating, 'smooth');
+    assert.ok(hdStream.score >= 85);
+  });
+
+  test('pruneDeadStreams & reconcileAndMergeChannels: prunes missing dead streams safely & merges fragments', () => {
+    const channels = {
+      'sky-sport-f1': {
+        canonicalName: 'Sky Sport F1',
+        category: 'f1',
+        favorite: false,
+        manualCategory: null,
+        ids: [{ cid: 'a'.repeat(40), originalName: 'Sky Sport F1 [DE]', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, failCount: 2, lastProbe: { score: 0, rating: 'dead' } }],
+      },
+      'sky-sports-f1': {
+        canonicalName: 'Sky Sports F1',
+        category: 'f1',
+        favorite: true,
+        manualCategory: null,
+        ids: [{ cid: 'b'.repeat(40), originalName: 'Sky Sports F1 [UK]', qualityTags: ['FHD'], sources: ['s1'], isPrimary: true, isPinned: false, failCount: 0, lastProbe: { score: 90, rating: 'smooth' } }],
+      },
+    };
+    const { channels: reconciled, keyRemap } = reconcileAndMergeChannels(channels);
+    assert.equal(Object.keys(reconciled).length, 1);
+    assert.equal(reconciled['sky-sports-f1'].ids.length, 2);
+    assert.equal(reconciled['sky-sports-f1'].favorite, true);
+    assert.equal(keyRemap['sky-sport-f1'], 'sky-sports-f1');
+
+    // Prune missing dead CID 'a' while keeping live CID 'b'
+    const pruned = pruneDeadStreams(reconciled, [{ cid: 'b'.repeat(40), sourceId: 's1' }], ['s1']);
+    assert.equal(pruned.prunedStreams, 1);
+    assert.equal(reconciled['sky-sports-f1'].ids.length, 1);
+    assert.equal(reconciled['sky-sports-f1'].ids[0].cid, 'b'.repeat(40));
+  });
+
+  test('VLC network-caching M3U option & reducer failCount tracking', () => {
+    const m3uText = m3u.buildSingleChannelM3U(
+      'Sky Sports F1',
+      { cid: 'a'.repeat(40), protocol: 'acestream', originalName: 'Sky Sports F1', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null },
+      { engineHost: '127.0.0.1', enginePort: 6878, vlcNetworkCachingMs: 8000 }
+    );
+    assert.ok(m3uText.includes('#EXTVLCOPT:network-caching=8000'));
+
+    let st = reducerMod.storeReducer(reducerMod.defaultState, {
+      type: 'SET_CHANNELS',
+      channels: {
+        sky: {
+          canonicalName: 'Sky Sports F1',
+          category: 'f1',
+          favorite: false,
+          manualCategory: null,
+          ids: [{ cid: 'a'.repeat(40), originalName: 'Sky F1', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null }],
+        },
+      },
+    });
+    st = reducerMod.storeReducer(st, { type: 'RECORD_PLAY_FAILURE', channelKey: 'sky', cidIndex: 0, reason: 'no_peers' });
+    assert.equal(st.store.channels.sky.ids[0].failCount, 1);
+    assert.equal(st.store.channels.sky.ids[0].lastProbe.rating, 'dead');
+  });
+
+  test('Playback Audit: isValidStreamEntry & rankStreamIds filter empty StreamID shells', () => {
+    assert.equal(isValidStreamEntry({ cid: 'a'.repeat(40) }), true);
+    assert.equal(isValidStreamEntry({ cid: '', streamUrl: 'https://live.example.com/ok.m3u8', protocol: 'hls' }), true);
+    assert.equal(isValidStreamEntry({ cid: '', streamUrl: 'http://live.example.com/ok.m3u8' }), true);
+    assert.equal(isValidStreamEntry({ cid: '', streamUrl: undefined }), false);
+    assert.equal(isValidStreamEntry({ cid: '   ', streamUrl: '' }), false);
+    assert.equal(isValidStreamEntry({ cid: '', streamUrl: 'javascript:alert(1)' }), false);
+    assert.equal(isValidStreamEntry(null), false);
+
+    const ranked = rankStreamIds([
+      { cid: '', streamUrl: undefined, originalName: 'Broken Shell', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null },
+      { cid: '', streamUrl: 'https://live.example.com/ok.m3u8', protocol: 'hls', originalName: 'Valid HLS', qualityTags: ['720P'], sources: ['iptv'], isPrimary: false, isPinned: false, lastProbe: null },
+      { cid: 'b'.repeat(40), protocol: 'acestream', originalName: 'Valid Ace', qualityTags: ['HD'], sources: ['ace'], isPrimary: false, isPinned: false, lastProbe: null },
+    ]);
+    assert.equal(ranked.length, 2);
+    assert.equal(ranked[0].cid, 'b'.repeat(40));
+    assert.equal(ranked[0].isPrimary, true);
+    assert.equal(ranked[1].streamUrl, 'https://live.example.com/ok.m3u8');
+    assert.equal(ranked[1].isPrimary, false);
+
+    // All-invalid input returns []
+    assert.deepEqual(
+      rankStreamIds([{ cid: '', streamUrl: undefined }, { cid: '  ', streamUrl: '' }]),
+      []
+    );
+  });
+
+  test('Playback Audit: storeReducer UPDATE_STREAM_KIND updates immutably and guards bad indices', () => {
+    const ch = {
+      canonicalName: 'TNT Sports 3',
+      category: 'football',
+      favorite: false,
+      manualCategory: null,
+      ids: [
+        { cid: 'a'.repeat(40), protocol: 'acestream', streamKind: 'content_id', originalName: 'TNT 3 A', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null },
+        { cid: 'b'.repeat(40), protocol: 'acestream', streamKind: 'content_id', originalName: 'TNT 3 B', qualityTags: [], sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: null },
+      ],
+    };
+    const s0 = reducerMod.storeReducer(reducerMod.defaultState, {
+      type: 'SET_CHANNELS',
+      channels: { 'tnt-sports-3': ch },
+    });
+    const s1 = reducerMod.storeReducer(s0, {
+      type: 'UPDATE_STREAM_KIND',
+      channelKey: 'tnt-sports-3',
+      cidIndex: 1,
+      streamKind: 'infohash',
+    });
+    assert.equal(s0.store.channels['tnt-sports-3'].ids[1].streamKind, 'content_id');
+    assert.equal(s1.store.channels['tnt-sports-3'].ids[1].streamKind, 'infohash');
+    assert.equal(s1.store.channels['tnt-sports-3'].ids[0].streamKind, 'content_id');
+
+    // Out-of-bounds or missing channel returns same state safely
+    assert.equal(
+      reducerMod.storeReducer(s1, { type: 'UPDATE_STREAM_KIND', channelKey: 'missing', cidIndex: 0, streamKind: 'infohash' }),
+      s1
+    );
+    assert.equal(
+      reducerMod.storeReducer(s1, { type: 'UPDATE_STREAM_KIND', channelKey: 'tnt-sports-3', cidIndex: 99, streamKind: 'infohash' }),
+      s1
+    );
+  });
+
+  test('Playback Audit: buildStreamUrl returns empty string for invalid/empty Ace entries', () => {
+    const settings = { engineHost: '127.0.0.1', enginePort: 6878 };
+    assert.equal(
+      m3u.buildStreamUrl(
+        { cid: '', protocol: 'acestream', originalName: 'Broken', qualityTags: [], sources: [], isPrimary: true, isPinned: false, lastProbe: null },
+        settings
+      ),
+      ''
+    );
+    assert.equal(
+      m3u.buildStreamUrl(
+        { cid: '', streamUrl: 'https://live.example.com/ok.m3u8', protocol: 'hls', originalName: 'HLS', qualityTags: [], sources: [], isPrimary: true, isPinned: false, lastProbe: null },
+        settings
+      ),
+      'https://live.example.com/ok.m3u8'
+    );
+    assert.equal(
+      m3u.buildStreamUrl(
+        { cid: 'c'.repeat(40), protocol: 'acestream', streamKind: 'infohash', originalName: 'Ace IH', qualityTags: [], sources: [], isPrimary: true, isPinned: false, lastProbe: null },
+        settings
+      ),
+      `http://127.0.0.1:6878/ace/getstream?infohash=${'c'.repeat(40)}`
+    );
+  });
+
+  test('Playback Audit: calculateScore handles prebuf byte progress and error ticks accurately', () => {
+    const errorScore = calculateScore(
+      [
+        { status: 'error', speed_down: 0, peers: 0 },
+        { status: 'error', speed_down: 0, peers: 0 },
+      ],
+      null
+    );
+    assert.equal(errorScore.rating, 'dead');
+    assert.equal(errorScore.finalStatus, 'error');
+    assert.ok(errorScore.score <= 29);
+
+    const idlePrebuf = calculateScore(
+      [
+        { status: 'prebuf', speed_down: 0, peers: 0, downloaded: 0 },
+        { status: 'prebuf', speed_down: 0, peers: 0, downloaded: 0 },
+        { status: 'prebuf', speed_down: 0, peers: 0, downloaded: 0 },
+      ],
+      null
+    );
+    assert.equal(idlePrebuf.rating, 'dead');
+    assert.ok(idlePrebuf.score <= 29);
+
+    const activePrebufThenDl = calculateScore(
+      [
+        { status: 'prebuf', speed_down: 0, peers: 0, downloaded: 0 },
+        { status: 'prebuf', speed_down: 280, peers: 4, downloaded: 600000 },
+        { status: 'dl', speed_down: 680, peers: 18, downloaded: 2000000 },
+        { status: 'dl', speed_down: 740, peers: 20, downloaded: 3000000 },
+        { status: 'dl', speed_down: 760, peers: 22, downloaded: 4000000 },
+      ],
+      2500
+    );
+    assert.equal(activePrebufThenDl.rating, 'smooth');
+    assert.ok(activePrebufThenDl.score >= 70);
   });
 
   console.log(`\nUnit tests: ${passed} passed, ${failed} failed\n`);

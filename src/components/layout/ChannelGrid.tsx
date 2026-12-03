@@ -24,6 +24,7 @@ export interface ChannelGridProps {
   settings: Settings;
   engineOnline: boolean;
   testingCid: string | null;
+  findingBackupsKey?: string | null;
   viewMode: ChannelViewMode;
   wideGrid?: boolean;
   liveEventByChannel: Record<string, ScheduleEvent>;
@@ -45,6 +46,9 @@ export interface ChannelGridProps {
       cidIndex?: number;
     }
   ) => void;
+  onTestChannelBest?: (channelKey: string) => void;
+  onFindMoreBackups?: (channelKey: string) => Promise<void> | void;
+  onSwitchNextBackup?: (channelKey: string) => Promise<boolean | void> | void;
   onPinPrimary: (channelKey: string, cidIndex: number) => void;
   onPromote: (channelKey: string, cidIndex: number) => void;
   onUpdateBanner: (channelKey: string, bannerUrl: string | undefined) => void;
@@ -52,7 +56,8 @@ export interface ChannelGridProps {
   onHideChannel: (channelKey: string) => void;
   onNotify: NotifyFn;
   onPlayHls: (title: string, streamUrl: string, channelKey?: string) => void;
-  onPlayPrimary: (channelKey: string) => void;
+  onPlayPrimary: (channelKey: string) => Promise<boolean | void> | void;
+  onPlayBackup?: (channelKey: string, cidIndex: number) => Promise<boolean | void> | void;
 }
 
 export const ChannelGrid: React.FC<ChannelGridProps> = ({
@@ -67,6 +72,7 @@ export const ChannelGrid: React.FC<ChannelGridProps> = ({
   settings,
   engineOnline,
   testingCid,
+  findingBackupsKey,
   viewMode,
   wideGrid = false,
   liveEventByChannel,
@@ -79,6 +85,9 @@ export const ChannelGrid: React.FC<ChannelGridProps> = ({
   onLoadMore,
   onToggleFavorite,
   onTestId,
+  onTestChannelBest,
+  onFindMoreBackups,
+  onSwitchNextBackup,
   onPinPrimary,
   onPromote,
   onUpdateBanner,
@@ -87,6 +96,7 @@ export const ChannelGrid: React.FC<ChannelGridProps> = ({
   onNotify,
   onPlayHls,
   onPlayPrimary,
+  onPlayBackup,
 }) => {
   const gridColsClass = wideGrid
     ? 'grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3'
@@ -212,10 +222,14 @@ export const ChannelGrid: React.FC<ChannelGridProps> = ({
                   settings={settings}
                   engineOnline={engineOnline}
                   testingCid={testingCid}
+                  findingBackupsKey={findingBackupsKey}
                   liveEvent={liveEventByChannel[key]}
                   isLastPlayed={lastPlayedKey === key}
                   onToggleFavorite={onToggleFavorite}
                   onTestId={onTestId}
+                  onTestChannelBest={onTestChannelBest}
+                  onFindMoreBackups={onFindMoreBackups}
+                  onSwitchNextBackup={onSwitchNextBackup}
                   onPinPrimary={onPinPrimary}
                   onPromote={onPromote}
                   onUpdateBanner={onUpdateBanner}
@@ -224,6 +238,7 @@ export const ChannelGrid: React.FC<ChannelGridProps> = ({
                   onNotify={onNotify}
                   onPlayHls={onPlayHls}
                   onPlayPrimary={onPlayPrimary}
+                  onPlayBackup={onPlayBackup}
                 />
               ))}
             </div>
@@ -237,10 +252,14 @@ export const ChannelGrid: React.FC<ChannelGridProps> = ({
                   settings={settings}
                   engineOnline={engineOnline}
                   testingCid={testingCid}
+                  findingBackupsKey={findingBackupsKey}
                   liveEvent={liveEventByChannel[key]}
                   isLastPlayed={lastPlayedKey === key}
                   onToggleFavorite={onToggleFavorite}
                   onTestId={onTestId}
+                  onTestChannelBest={onTestChannelBest}
+                  onFindMoreBackups={onFindMoreBackups}
+                  onSwitchNextBackup={onSwitchNextBackup}
                   onPinPrimary={onPinPrimary}
                   onPromote={onPromote}
                   onUpdateBanner={onUpdateBanner}
@@ -249,6 +268,7 @@ export const ChannelGrid: React.FC<ChannelGridProps> = ({
                   onNotify={onNotify}
                   onPlayHls={onPlayHls}
                   onPlayPrimary={onPlayPrimary}
+                  onPlayBackup={onPlayBackup}
                 />
               ))}
             </div>

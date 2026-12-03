@@ -57,6 +57,6 @@ export {
   isValidExternalHttpUrl,
   validateStorePayload,
 } from './validation.mjs';
-export { migrateStoreIfNeeded } from './store.mjs';
-export { mergeExtracted, crossPollinateLogos } from './channel-merge.mjs';
+export { migrateStoreIfNeeded, CURRENT_STORE_VERSION } from './store.mjs';
+export { mergeExtracted, crossPollinateLogos, pruneDeadStreams, reconcileAndMergeChannels } from './channel-merge.mjs';
 export { app };

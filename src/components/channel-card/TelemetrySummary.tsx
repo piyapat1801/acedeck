@@ -13,7 +13,7 @@ export const TelemetrySummary: React.FC<TelemetrySummaryProps> = ({ sid, isHLS }
   if (probe && probe.rating !== 'untested') {
     const parts: string[] = [];
     if (!isHLS && probe.peers >= 0) parts.push(`${probe.peers} peers`);
-    if (!isHLS && probe.avgSpeedKbps > 0) parts.push(`${probe.avgSpeedKbps} KB/s`);
+    if (probe.avgSpeedKbps > 0) parts.push(`${probe.avgSpeedKbps} KB/s`);
     if (probe.startupMs !== null) {
       parts.push(isHLS ? `TTFB ${probe.startupMs}ms` : `${(probe.startupMs / 1000).toFixed(1)}s`);
     }

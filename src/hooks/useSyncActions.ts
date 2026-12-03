@@ -1,4 +1,4 @@
-/* ── Source Sync, Schedule Sync, Curate & Presets Actions Hook ── */
+/* ── Source Sync, Per-Channel Backup Finder, Schedule Sync, Curate & Presets Actions Hook ── */
 
 import { useState, useCallback } from 'react';
 import type { Dispatch, MutableRefObject } from 'react';
@@ -8,6 +8,7 @@ import {
   curateStore,
   fetchPresets,
   fetchStore,
+  findChannelBackups,
   syncAllSources,
   syncSchedule,
   syncSingleSource,
@@ -31,8 +32,9 @@ export function useSyncActions({
 }: UseSyncActionsParams) {
   const [syncing, setSyncing] = useState(false);
   const [syncingSchedule, setSyncingSchedule] = useState(false);
+  const [findingBackupsKey, setFindingBackupsKey] = useState<string | null>(null);
 
-  /* ── Sync All ── */
+  /* ── Sync All (with Local Engine enrichment & dead-link auto-prune feedback) ── */
   const handleSyncAll = useCallback(async () => {
     setSyncing(true);
     try {
@@ -48,13 +50,54 @@ export function useSyncActions({
         if (Array.isArray(storeRes.sources)) dispatch({ type: 'SET_SOURCES', sources: storeRes.sources });
       }
       const okCount = data.results.filter(r => r.status === 'ok').length;
-      notify(`ซิงค์เสร็จสิ้น (${okCount}/${data.results.length} แหล่งข้อมูล)`, 'info');
+      const extras: string[] = [];
+      if (typeof data.localEngineCount === 'number' && data.localEngineCount > 0) {
+        extras.push(`+${data.localEngineCount} จาก Engine`);
+      }
+      if (typeof data.prunedStreams === 'number' && data.prunedStreams > 0) {
+        extras.push(`ล้างลิงก์ตาย ${data.prunedStreams}`);
+      }
+      const suffix = extras.length > 0 ? ` · ${extras.join(' · ')}` : '';
+      notify(`ซิงค์เสร็จสิ้น (${okCount}/${data.results.length} แหล่งข้อมูล${suffix})`, 'info');
     } catch {
       notify('ซิงค์แหล่งข้อมูลไม่สำเร็จ กรุณาลองใหม่', 'error');
     } finally {
       setSyncing(false);
     }
   }, [dispatch, flushStoreNow, notify, skipNextSave]);
+
+  /* ── Per-Channel On-Demand "Find More Backups" ── */
+  const handleFindMoreBackups = useCallback(
+    async (channelKey: string) => {
+      if (findingBackupsKey) return;
+      setFindingBackupsKey(channelKey);
+      const channelName =
+        Object.prototype.hasOwnProperty.call(storeRef.current.channels, channelKey)
+          ? storeRef.current.channels[channelKey]?.canonicalName || channelKey
+          : channelKey;
+      try {
+        await flushStoreNow();
+        const data = await findChannelBackups(channelKey);
+        if (data?.channels) {
+          skipNextSave();
+          dispatch({ type: 'SET_CHANNELS', channels: data.channels });
+        }
+        if (data.added > 0) {
+          notify(
+            `พบลิงก์สำรองเพิ่ม +${data.added} ลิงก์สำหรับ ${channelName} (รวม ${data.totalIds} ลิงก์)`,
+            'info'
+          );
+        } else {
+          notify(`ยังไม่พบลิงก์สำรองใหม่เพิ่มเติมสำหรับ ${channelName}`, 'info');
+        }
+      } catch {
+        notify(`ค้นหาลิงก์สำรองให้ ${channelName} ไม่สำเร็จ`, 'error');
+      } finally {
+        setFindingBackupsKey(prev => (prev === channelKey ? null : prev));
+      }
+    },
+    [dispatch, findingBackupsKey, flushStoreNow, notify, skipNextSave, storeRef]
+  );
 
   /* ── Sync Live Sports Schedule ── */
   const handleSyncSchedule = useCallback(async () => {
@@ -147,8 +190,10 @@ export function useSyncActions({
   return {
     syncing,
     syncingSchedule,
+    findingBackupsKey,
     handleSyncAll,
     handleSyncOne,
+    handleFindMoreBackups,
     handleSyncSchedule,
     handlePurgeJunk,
     handleRestorePresets,

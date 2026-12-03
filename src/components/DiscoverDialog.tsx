@@ -12,7 +12,7 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import type { CategoryKey, DiscoverItem, DiscoverResponse } from '@/types';
+import type { CategoryKey, DiscoverItem, DiscoverResponse, DiscoverSourceSummary } from '@/types';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
@@ -90,11 +90,14 @@ function normalizeDiscoverItem(raw: Partial<DiscoverItem>): DiscoverItem {
     canonicalName,
     originalName: typeof raw.originalName === 'string' && raw.originalName.trim() ? raw.originalName.trim() : undefined,
     qualityTags: Array.isArray(raw.qualityTags) ? raw.qualityTags.filter((t): t is string => typeof t === 'string') : undefined,
+    regionTags: Array.isArray(raw.regionTags) ? raw.regionTags.filter((t): t is string => typeof t === 'string') : undefined,
     origin: raw.origin === 'live' || raw.origin === 'library' ? raw.origin : undefined,
+    sourceName: typeof raw.sourceName === 'string' && raw.sourceName.trim() ? raw.sourceName.trim() : undefined,
     category: (raw.category || 'international') as CategoryKey,
     tier: raw.tier || 'B',
     curationScore: typeof raw.curationScore === 'number' ? raw.curationScore : 0,
     availability: typeof raw.availability === 'number' ? raw.availability : null,
+    bitrateKbps: typeof raw.bitrateKbps === 'number' ? raw.bitrateKbps : null,
     logoUrl: raw.logoUrl,
     inLibrary: Boolean(raw.inLibrary),
     channelKey: raw.channelKey || undefined,
@@ -113,6 +116,7 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
   const [activeQuery, setActiveQuery] = useState('');
   const [searchState, setSearchState] = useState<SearchState>('idle');
   const [results, setResults] = useState<DiscoverItem[]>([]);
+  const [sourceSummaries, setSourceSummaries] = useState<DiscoverSourceSummary[]>([]);
   const [originFilter, setOriginFilter] = useState<OriginFilter>('all');
   const [liveError, setLiveError] = useState<string | null>(null);
   const [requestError, setRequestError] = useState<string | null>(null);
@@ -177,6 +181,7 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
           : [];
 
         setResults(normalized);
+        setSourceSummaries(Array.isArray(data.sources) ? data.sources : []);
         setLiveError(data.liveError ? String(data.liveError) : null);
         setRequestError(null);
         setSearchState(normalized.length > 0 ? 'results' : 'empty');
@@ -220,6 +225,7 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
       setQuery('');
       setActiveQuery('');
       setResults([]);
+      setSourceSummaries([]);
       setSearchState('idle');
     }
 
@@ -444,6 +450,28 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
                   )}
                 </div>
 
+                {/* Multi-Backend Source Summary Chips */}
+                {sourceSummaries.some(s => s.status === 'ok') && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    {sourceSummaries
+                      .filter(s => s.status !== 'skipped')
+                      .map(src => (
+                        <Badge
+                          key={src.name}
+                          variant="outline"
+                          className={cn(
+                            'font-mono text-[10px] tabular-nums',
+                            src.status === 'ok'
+                              ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
+                              : 'border-amber-500/25 bg-amber-500/10 text-amber-300'
+                          )}
+                        >
+                          {src.name}: {src.status === 'ok' ? src.count : 'err'}
+                        </Badge>
+                      ))}
+                  </div>
+                )}
+
                 {/* Origin Filter Pills (Live Public Network vs Local Library) */}
                 {(liveCount > 0 || libraryCount > 0) && (
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -505,12 +533,24 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
                               {isHls ? 'HLS' : 'ACE'}
                             </Badge>
 
+                            {(item.regionTags || []).slice(0, 2).map(reg => (
+                              <Badge
+                                key={reg}
+                                variant="outline"
+                                className="border-blue-500/30 bg-blue-500/10 font-mono text-[11px] text-blue-300"
+                              >
+                                {reg}
+                              </Badge>
+                            ))}
+
                             {item.origin === 'live' && (
                               <Badge
                                 variant="outline"
                                 className="border-blue-500/30 bg-blue-500/10 text-[11px] text-blue-300"
                               >
-                                เครือข่ายสด
+                                {item.sourceName && item.sourceName !== 'Ace Stream API'
+                                  ? item.sourceName
+                                  : 'เครือข่ายสด'}
                               </Badge>
                             )}
 

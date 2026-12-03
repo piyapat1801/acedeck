@@ -27,9 +27,29 @@ export function useStorePersistence({
   const isHydrated = useRef(false);
   const skipNextSaveRef = useRef(false);
   const saveTimer = useRef<ReturnType<typeof setTimeout>>();
+  const inFlightSaveRef = useRef<Promise<Response> | null>(null);
 
   const skipNextSave = useCallback(() => {
     skipNextSaveRef.current = true;
+  }, []);
+
+  const runSerializedSave = useCallback(async (payload: AppStore): Promise<Response> => {
+    while (inFlightSaveRef.current) {
+      try {
+        await inFlightSaveRef.current;
+      } catch {
+        // Prior save error handled by its caller; continue with latest payload
+      }
+    }
+    const req = postStore(payload);
+    inFlightSaveRef.current = req;
+    try {
+      return await req;
+    } finally {
+      if (inFlightSaveRef.current === req) {
+        inFlightSaveRef.current = null;
+      }
+    }
   }, []);
 
   /* ── Load store on mount ── */
@@ -60,15 +80,21 @@ export function useStorePersistence({
       clearTimeout(saveTimer.current);
       saveTimer.current = undefined;
       try {
-        const res = await postStore(storeRef.current);
+        const res = await runSerializedSave(storeRef.current);
         if (!res.ok) {
           notify('บันทึกข้อมูลไม่สำเร็จ (ข้อมูลไม่ถูกต้อง)', 'error');
         }
       } catch {
         notify('บันทึกข้อมูลลงเซิร์ฟเวอร์ไม่สำเร็จ', 'error');
       }
+    } else if (inFlightSaveRef.current) {
+      try {
+        await inFlightSaveRef.current;
+      } catch {
+        // Error notification handled by the in-flight caller
+      }
     }
-  }, [notify, storeRef]);
+  }, [notify, runSerializedSave, storeRef]);
 
   /* ── Debounced auto-save on client-originated store mutations ── */
   useEffect(() => {
@@ -80,7 +106,7 @@ export function useStorePersistence({
     clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => {
       saveTimer.current = undefined;
-      postStore(storeRef.current)
+      runSerializedSave(storeRef.current)
         .then(res => {
           if (!res.ok) {
             notify('บันทึกข้อมูลไม่สำเร็จ (ข้อมูลไม่ถูกต้อง)', 'error');
@@ -88,7 +114,7 @@ export function useStorePersistence({
         })
         .catch(() => notify('บันทึกข้อมูลอัตโนมัติไม่สำเร็จ', 'error'));
     }, 1000);
-  }, [store, notify, storeRef]);
+  }, [store, notify, runSerializedSave, storeRef]);
 
   useEffect(() => {
     return () => {
@@ -112,7 +138,7 @@ export function useStorePersistence({
       dispatch({ type: 'UPDATE_SETTINGS', settings: nextSettings });
 
       try {
-        const res = await postStore(nextStore);
+        const res = await runSerializedSave(nextStore);
         if (!res.ok) {
           notify('บันทึกข้อมูลไม่สำเร็จ (ข้อมูลไม่ถูกต้อง)', 'error');
           return;
@@ -125,7 +151,7 @@ export function useStorePersistence({
 
       await pollEngineStatus(nextSettings.engineHost, nextSettings.enginePort);
     },
-    [dispatch, notify, pollEngineStatus, storeRef]
+    [dispatch, notify, pollEngineStatus, runSerializedSave, storeRef]
   );
 
   return {

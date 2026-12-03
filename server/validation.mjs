@@ -66,7 +66,7 @@ export function validateStorePayload(body) {
   if (!isPlainObject(body)) return { ok: false, error: 'Store payload must be an object' };
   if (!isPlainObject(body.settings)) return { ok: false, error: 'Missing or invalid settings object' };
 
-  const { engineHost, enginePort, probeDurationSec } = body.settings;
+  const { engineHost, enginePort, probeDurationSec, preferredPlayer, vlcNetworkCachingMs, autoSyncIntervalHours } = body.settings;
   if (typeof engineHost !== 'string' || !isAllowedEngineHost(engineHost)) {
     return { ok: false, error: 'Invalid settings.engineHost (must be loopback or RFC1918 LAN IP)' };
   }
@@ -78,6 +78,21 @@ export function validateStorePayload(body) {
     const dur = Number(probeDurationSec);
     if (!Number.isFinite(dur) || dur < 1 || dur > 60) {
       return { ok: false, error: 'Invalid settings.probeDurationSec (must be 1-60)' };
+    }
+  }
+  if (preferredPlayer !== undefined && !['auto', 'aceplayer', 'vlc'].includes(preferredPlayer)) {
+    return { ok: false, error: 'Invalid settings.preferredPlayer (must be auto, aceplayer, or vlc)' };
+  }
+  if (vlcNetworkCachingMs !== undefined) {
+    const cacheMs = Number(vlcNetworkCachingMs);
+    if (!Number.isFinite(cacheMs) || cacheMs < 500 || cacheMs > 30000) {
+      return { ok: false, error: 'Invalid settings.vlcNetworkCachingMs (must be 500-30000)' };
+    }
+  }
+  if (autoSyncIntervalHours !== undefined) {
+    const hours = Number(autoSyncIntervalHours);
+    if (!Number.isFinite(hours) || hours < 0 || hours > 72) {
+      return { ok: false, error: 'Invalid settings.autoSyncIntervalHours (must be 0-72)' };
     }
   }
   if (!Array.isArray(body.sources)) return { ok: false, error: 'Missing or invalid sources array' };

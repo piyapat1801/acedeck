@@ -1,15 +1,17 @@
-/* ── Stream Playback, Built-in HLS Target & Ace Stream Auto-Failover Hook ── */
+/* ── Stream Playback, Built-in HLS Target, Hybrid Auto-Failover & Quick Backup Switching Hook ── */
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import type { Dispatch, MutableRefObject } from 'react';
-import type { AppStore, DiscoverItem, EngineStatus, StreamID } from '@/types';
+import type { AppStore, Channel, DiscoverItem, EngineStatus, StreamID } from '@/types';
 import type { Action } from '@/state/storeReducer';
-import type { HlsPlayerTarget } from '@/components/HlsPlayerDialog';
+import type { HlsBackupOption, HlsPlayerTarget } from '@/components/HlsPlayerDialog';
 import { buildSingleChannelM3U, downloadM3U, isHLSStream, isInfohashStream } from '@/utils/m3u';
+import { computeStreamRank } from '@/utils/categorizer';
 import { playInEngine } from '@/api/acedeckApi';
 import type { NotifyFn } from './useToast';
 
 const HTTP_URL_RE = /^https?:\/\//i;
+const MAX_FAILOVER_ATTEMPTS = 6;
 
 interface UsePlaybackParams {
   storeRef: MutableRefObject<AppStore>;
@@ -18,112 +20,388 @@ interface UsePlaybackParams {
   notify: NotifyFn;
 }
 
+function buildHlsBackupOptions(ch: Channel, failedIndices?: Set<number>): HlsBackupOption[] {
+  return ch.ids.map((sid, idx) => ({
+    cidIndex: idx,
+    label: sid.originalName || ch.canonicalName,
+    protocol: isHLSStream(sid) ? 'hls' : 'acestream',
+    streamUrl: sid.streamUrl ?? null,
+    regionTags: sid.regionTags,
+    qualityTags: sid.qualityTags,
+    rating: failedIndices?.has(idx) ? 'dead' : sid.lastProbe?.rating,
+    score: sid.lastProbe?.score,
+  }));
+}
+
 export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlaybackParams) {
   const [hlsTarget, setHlsTarget] = useState<HlsPlayerTarget | null>(null);
+  const hlsTargetRef = useRef<HlsPlayerTarget | null>(null);
   const [lastPlayedKey, setLastPlayedKey] = useState<string | null>(null);
+  // Tracks already-failed HLS/backup indices during the current playback session to prevent failover loops
+  const triedFailoverRef = useRef<{ channelKey: string; tried: Set<number> }>({
+    channelKey: '',
+    tried: new Set(),
+  });
+  const playRequestIdRef = useRef(0);
 
-  const closeHlsPlayer = useCallback(() => {
-    setHlsTarget(null);
+  const updateHlsTarget = useCallback((next: HlsPlayerTarget | null) => {
+    hlsTargetRef.current = next;
+    setHlsTarget(next);
   }, []);
 
-  /* ── Play HLS directly in built-in player ── */
+  const closeHlsPlayer = useCallback(() => {
+    playRequestIdRef.current += 1;
+    updateHlsTarget(null);
+  }, [updateHlsTarget]);
+
+  /* ── Deferred PROMOTE for HLS streams once real video playback is confirmed ── */
+  const onPlaybackHealthy = useCallback(
+    (channelKey: string, cidIndex: number) => {
+      if (!Object.prototype.hasOwnProperty.call(storeRef.current.channels, channelKey)) return;
+      const ch = storeRef.current.channels[channelKey];
+      if (!ch || cidIndex < 0 || cidIndex >= ch.ids.length) return;
+      const targetSid = ch.ids[cidIndex];
+      if (!targetSid || targetSid.isPrimary) return;
+      dispatch({ type: 'PROMOTE', channelKey, cidIndex });
+    },
+    [dispatch, storeRef]
+  );
+
+  /* ── Play HLS directly in built-in player (attaches channel backups if available) ── */
   const handlePlayHls = useCallback(
     (title: string, streamUrl: string, channelKey?: string) => {
+      playRequestIdRef.current += 1;
       if (HTTP_URL_RE.test(streamUrl)) {
-        if (channelKey) setLastPlayedKey(channelKey);
-        setHlsTarget({ title, streamUrl });
+        let backups: HlsBackupOption[] | undefined;
+        let activeCidIndex: number | undefined;
+        if (channelKey && Object.prototype.hasOwnProperty.call(storeRef.current.channels, channelKey)) {
+          const ch = storeRef.current.channels[channelKey];
+          if (ch) {
+            backups = buildHlsBackupOptions(ch);
+            const matchIdx = ch.ids.findIndex(id => id.streamUrl === streamUrl);
+            activeCidIndex = matchIdx !== -1 ? matchIdx : 0;
+          }
+          setLastPlayedKey(channelKey);
+          triedFailoverRef.current = {
+            channelKey,
+            tried: new Set(activeCidIndex !== undefined ? [activeCidIndex] : []),
+          };
+        } else {
+          triedFailoverRef.current = { channelKey: '', tried: new Set() };
+        }
+        updateHlsTarget({ title, streamUrl, channelKey, activeCidIndex, backups });
       } else {
         notify('ลิงก์สตรีม HLS ไม่ถูกต้อง', 'error');
       }
     },
-    [notify]
+    [notify, storeRef, updateHlsTarget]
   );
 
-  /* ── Download single HLS M3U (from HlsPlayerDialog) ── */
+  /* ── Download single HLS M3U (with VLC network-caching option) ── */
   const handleDownloadHlsM3U = useCallback(
     (title: string, streamUrl: string) => {
       if (!HTTP_URL_RE.test(streamUrl)) {
         notify('ลิงก์สตรีม HLS ไม่ถูกต้อง', 'error');
         return;
       }
+      const tempSid: StreamID = {
+        cid: '',
+        streamUrl,
+        protocol: 'hls',
+        originalName: title,
+        qualityTags: [],
+        sources: [],
+        isPrimary: true,
+        isPinned: false,
+        lastProbe: null,
+      };
       const safeTitle = title.replace(/[\r\n]+/g, ' ').trim() || 'AceDeck Stream';
-      const m3u = `#EXTM3U\n#EXTINF:-1,${safeTitle}\n${streamUrl}\n`;
+      const m3u = buildSingleChannelM3U(safeTitle, tempSid, storeRef.current.settings);
       downloadM3U(m3u, `${safeTitle.replace(/[^a-zA-Z0-9]/g, '_') || 'stream'}.m3u`);
       notify(`ดาวน์โหลดไฟล์ .m3u สำหรับ ${safeTitle} แล้ว`, 'info');
     },
-    [notify]
+    [notify, storeRef]
   );
 
-  /* ── Play channel (Built-in HLS Player + Smart Auto-Failover up to 3 attempts) ── */
+  /* ── Play channel (Built-in HLS Player + Pre-flight Verified Hybrid Auto-Failover Ace ↔ HLS) ── */
   const playChannel = useCallback(
-    async (channelKey: string) => {
-      const currentStore = storeRef.current;
-      if (!Object.prototype.hasOwnProperty.call(currentStore.channels, channelKey)) return;
-      const ch = currentStore.channels[channelKey];
-      if (!ch || !ch.ids.length) return;
-      const primaryIdxRaw = ch.ids.findIndex(id => id.isPrimary);
-      const primaryIdx = primaryIdxRaw !== -1 ? primaryIdxRaw : 0;
-      const primary = ch.ids[primaryIdx];
-      if (!primary) return;
+    async (
+      channelKey: string,
+      startAtIndex?: number,
+      opts?: { isFailover?: boolean }
+    ): Promise<boolean> => {
+      const reqId = opts?.isFailover ? playRequestIdRef.current : ++playRequestIdRef.current;
 
+      const currentStore = storeRef.current;
+      if (!Object.prototype.hasOwnProperty.call(currentStore.channels, channelKey)) return false;
+      const ch = currentStore.channels[channelKey];
+      if (!ch || !ch.ids.length) return false;
+
+      const primaryIdxRaw = ch.ids.findIndex(id => id.isPrimary);
+      const originalPrimaryIdx = primaryIdxRaw !== -1 ? primaryIdxRaw : 0;
+      const primaryIdx =
+        typeof startAtIndex === 'number' && startAtIndex >= 0 && startAtIndex < ch.ids.length
+          ? startAtIndex
+          : originalPrimaryIdx;
+      const primary = ch.ids[primaryIdx];
+      if (!primary) return false;
+
+      const preferredPlayer = currentStore.settings.preferredPlayer;
+      const nowMs = Date.now();
+      const engineOnline = engineRef.current.online;
+
+      // Maintain per-session failover tracker inside playChannel
+      if (
+        (!opts?.isFailover && startAtIndex === undefined) ||
+        triedFailoverRef.current.channelKey !== channelKey
+      ) {
+        triedFailoverRef.current = { channelKey, tried: new Set() };
+      }
+      triedFailoverRef.current.tried.add(primaryIdx);
+
+      const excludeTried = Boolean(opts?.isFailover || startAtIndex !== undefined);
+      const isKnownDeadHlsPrimary =
+        isHLSStream(primary) &&
+        startAtIndex === undefined &&
+        !opts?.isFailover &&
+        primary.lastProbe?.rating === 'dead';
+
+      const hasValidNonDeadBackup = ch.ids.some((id, idx) => {
+        if (idx === primaryIdx) return false;
+        if (excludeTried && triedFailoverRef.current.tried.has(idx)) return false;
+        if (id.lastProbe?.rating === 'dead') return false;
+        if (isHLSStream(id)) return Boolean(id.streamUrl && HTTP_URL_RE.test(id.streamUrl));
+        return engineOnline && Boolean(id.cid);
+      });
+
+      // If starting on HLS, open directly in built-in HLS player unless it is a known-dead primary with valid backups
       if (isHLSStream(primary)) {
-        if (primary.streamUrl && HTTP_URL_RE.test(primary.streamUrl)) {
+        if (
+          primary.streamUrl &&
+          HTTP_URL_RE.test(primary.streamUrl) &&
+          !(isKnownDeadHlsPrimary && hasValidNonDeadBackup)
+        ) {
+          if (playRequestIdRef.current !== reqId) return true;
           setLastPlayedKey(channelKey);
-          setHlsTarget({ title: ch.canonicalName, streamUrl: primary.streamUrl });
-        } else {
-          notify(`ไม่พบลิงก์สตรีม HLS ที่ถูกต้องสำหรับช่อง ${ch.canonicalName}`, 'error');
+          updateHlsTarget({
+            title: ch.canonicalName,
+            streamUrl: primary.streamUrl,
+            channelKey,
+            activeCidIndex: primaryIdx,
+            backups: buildHlsBackupOptions(ch),
+          });
+          return true;
         }
-        return;
+        // Known-dead HLS primary with backup, or invalid HLS URL -> fall through to hybrid candidate loop
       }
 
-      if (engineRef.current.online) {
-        const backups = ch.ids
-          .map((sid, idx) => ({ sid, idx }))
-          .filter(({ sid, idx }) => idx !== primaryIdx && !isHLSStream(sid) && sid.lastProbe?.rating !== 'dead')
-          .sort((a, b) => (b.sid.lastProbe?.score ?? -1) - (a.sid.lastProbe?.score ?? -1));
+      // Build Hybrid candidate list: primary (if valid/not skipped) + ranked non-dead backups,
+      // ensuring the best non-dead HLS backup is never truncated behind 6+ Ace CIDs
+      const includePrimary = isHLSStream(primary)
+        ? Boolean(primary.streamUrl && HTTP_URL_RE.test(primary.streamUrl)) &&
+          !(isKnownDeadHlsPrimary && hasValidNonDeadBackup)
+        : Boolean(primary.cid);
 
-        const candidates = [{ sid: primary, idx: primaryIdx }, ...backups].slice(0, 3);
+      const rankedBackups = ch.ids
+        .map((sid, idx) => ({ sid, idx, rank: computeStreamRank(sid, nowMs) }))
+        .filter(({ sid, idx }) => {
+          if (idx === primaryIdx) return false;
+          if (excludeTried && triedFailoverRef.current.tried.has(idx)) return false;
+          if (sid.lastProbe?.rating === 'dead') return false;
+          if (isHLSStream(sid)) return Boolean(sid.streamUrl && HTTP_URL_RE.test(sid.streamUrl));
+          return engineOnline && Boolean(sid.cid);
+        })
+        .sort((a, b) => {
+          if (b.rank.healthBucket !== a.rank.healthBucket) return b.rank.healthBucket - a.rank.healthBucket;
+          return b.rank.subScore - a.rank.subScore;
+        });
+
+      const maxBackupSlots = Math.max(0, MAX_FAILOVER_ATTEMPTS - (includePrimary ? 1 : 0));
+      let selectedBackups = rankedBackups.slice(0, maxBackupSlots);
+      const bestHlsBackup = rankedBackups.find(b => isHLSStream(b.sid));
+      if (bestHlsBackup && maxBackupSlots > 0 && !selectedBackups.some(b => isHLSStream(b.sid))) {
+        selectedBackups = [...selectedBackups.slice(0, maxBackupSlots - 1), bestHlsBackup];
+      }
+
+      const candidates = [
+        ...(includePrimary ? [{ sid: primary, idx: primaryIdx }] : []),
+        ...selectedBackups.map(({ sid, idx }) => ({ sid, idx })),
+      ];
+
+      if (engineOnline || (isHLSStream(primary) && candidates.length > 0)) {
         let sawDead = false;
+        const failedIndicesInRun = new Set<number>(
+          opts?.isFailover
+            ? Array.from(triedFailoverRef.current.tried).filter(i => i !== primaryIdx)
+            : []
+        );
 
         for (let attemptIdx = 0; attemptIdx < candidates.length; attemptIdx++) {
+          if (playRequestIdRef.current !== reqId) return true;
           const candidate = candidates[attemptIdx];
+
+          // Hybrid failover to HLS backup (deferred PROMOTE happens only on onPlaybackHealthy)
+          if (isHLSStream(candidate.sid)) {
+            if (candidate.sid.streamUrl && HTTP_URL_RE.test(candidate.sid.streamUrl)) {
+              setLastPlayedKey(channelKey);
+              if (attemptIdx > 0 || isKnownDeadHlsPrimary) {
+                notify(`ลิงก์หลักไม่พร้อมใช้งาน — สลับไปเปิดลิงก์ HLS สำรองสำหรับ ${ch.canonicalName}`, 'info');
+              }
+              updateHlsTarget({
+                title: ch.canonicalName,
+                streamUrl: candidate.sid.streamUrl,
+                channelKey,
+                activeCidIndex: candidate.idx,
+                backups: buildHlsBackupOptions(ch, failedIndicesInRun),
+              });
+              return true;
+            }
+            continue;
+          }
+
+          if (!engineOnline) continue;
+
           try {
             const data = await playInEngine(
               candidate.sid.cid,
-              isInfohashStream(candidate.sid) ? 'infohash' : 'content_id'
+              isInfohashStream(candidate.sid) ? 'infohash' : 'content_id',
+              preferredPlayer
             );
+            if (playRequestIdRef.current !== reqId) return true;
+
             if (data?.ok) {
-              setLastPlayedKey(channelKey);
-              if (attemptIdx > 0) {
-                dispatch({ type: 'PROMOTE', channelKey, cidIndex: candidate.idx });
-                notify(`เปิดช่อง ${ch.canonicalName} ด้วยลิงก์สำรองสำเร็จ`, 'info');
-              } else {
-                notify(`กำลังเปิดช่อง ${ch.canonicalName}`, 'info');
+              if (data.resolvedAs === 'infohash' && !isInfohashStream(candidate.sid)) {
+                dispatch({
+                  type: 'UPDATE_STREAM_KIND',
+                  channelKey,
+                  cidIndex: candidate.idx,
+                  streamKind: 'infohash',
+                });
               }
-              return;
+              setLastPlayedKey(channelKey);
+              updateHlsTarget(null);
+              const metaNote =
+                typeof data.peers === 'number' && data.peers > 0
+                  ? ` (${data.peers} peers)`
+                  : '';
+              if (attemptIdx > 0 || candidate.idx !== originalPrimaryIdx) {
+                dispatch({ type: 'PROMOTE', channelKey, cidIndex: candidate.idx });
+                notify(`เปิดช่อง ${ch.canonicalName} ด้วยลิงก์สำรองสำเร็จ${metaNote}`, 'info');
+              } else {
+                notify(`กำลังเปิดช่อง ${ch.canonicalName}${metaNote}`, 'info');
+              }
+              return true;
             }
+
             if (data?.dead) {
               sawDead = true;
+              failedIndicesInRun.add(candidate.idx);
+              triedFailoverRef.current.tried.add(candidate.idx);
+              dispatch({
+                type: 'RECORD_PLAY_FAILURE',
+                channelKey,
+                cidIndex: candidate.idx,
+                reason: data.reason || 'offline',
+              });
               if (attemptIdx + 1 < candidates.length) {
+                const nextIsHls = isHLSStream(candidates[attemptIdx + 1].sid);
                 notify(
-                  `ลิงก์หลักออฟไลน์ — กำลังลองลิงก์สำรอง (${attemptIdx + 2}/${candidates.length})...`,
+                  nextIsHls
+                    ? `ลิงก์ Ace Stream ไม่มี peer/ออฟไลน์ — กำลังสลับไปลอง HLS สำรอง...`
+                    : `ลิงก์ไม่มี peer/ออฟไลน์ — กำลังลองลิงก์สำรอง (${attemptIdx + 2}/${candidates.length})...`,
                   'info'
                 );
                 continue;
               }
-              notify(`ช่อง ${ch.canonicalName} ออฟไลน์ทุกลิงก์ในขณะนี้`, 'error');
-              return;
+              notify(`ช่อง ${ch.canonicalName} ออฟไลน์หรือไม่มี peer ทุกลิงก์ในขณะนี้`, 'error');
+              return false;
             }
+
+            // Non-dead engine failure (e.g. HTTP 500 or { ok: false, error: 'No players available' })
+            const nextHlsCandidate = candidates
+              .slice(attemptIdx + 1)
+              .find(c => isHLSStream(c.sid) && c.sid.streamUrl && HTTP_URL_RE.test(c.sid.streamUrl));
+            if (nextHlsCandidate) {
+              notify(`เปิดผ่าน Engine ไม่สำเร็จ — กำลังสลับไปลอง HLS สำรองสำหรับ ${ch.canonicalName}...`, 'info');
+              setLastPlayedKey(channelKey);
+              updateHlsTarget({
+                title: ch.canonicalName,
+                streamUrl: nextHlsCandidate.sid.streamUrl!,
+                channelKey,
+                activeCidIndex: nextHlsCandidate.idx,
+                backups: buildHlsBackupOptions(ch, failedIndicesInRun),
+              });
+              return true;
+            }
+
+            notify(
+              data?.error
+                ? `ไม่สามารถเปิดช่อง ${ch.canonicalName} ผ่าน Engine ได้ (${data.error})`
+                : `ไม่สามารถเปิดช่อง ${ch.canonicalName} ผ่าน Engine ได้`,
+              'error'
+            );
+            return false;
           } catch {
+            if (playRequestIdRef.current !== reqId) return true;
+            const nextHlsCandidate = candidates
+              .slice(attemptIdx + 1)
+              .find(c => isHLSStream(c.sid) && c.sid.streamUrl && HTTP_URL_RE.test(c.sid.streamUrl));
+            if (nextHlsCandidate) {
+              notify(`เชื่อมต่อ Engine ไม่สำเร็จ — กำลังสลับไปลอง HLS สำรองสำหรับ ${ch.canonicalName}...`, 'info');
+              setLastPlayedKey(channelKey);
+              updateHlsTarget({
+                title: ch.canonicalName,
+                streamUrl: nextHlsCandidate.sid.streamUrl!,
+                channelKey,
+                activeCidIndex: nextHlsCandidate.idx,
+                backups: buildHlsBackupOptions(ch, failedIndicesInRun),
+              });
+              return true;
+            }
             notify('เชื่อมต่อ Ace Stream Engine ไม่สำเร็จ', 'error');
-            break;
+            return false;
           }
         }
 
-        if (sawDead) {
-          notify(`ช่อง ${ch.canonicalName} ออฟไลน์ทุกลิงก์ในขณะนี้`, 'error');
-          return;
+        if (sawDead || candidates.length === 0) {
+          notify(`ช่อง ${ch.canonicalName} ออฟไลน์หรือไม่มี peer ทุกลิงก์ในขณะนี้`, 'error');
+          return false;
         }
+        return false;
+      }
+
+      // Engine offline fallback: if primary is already known dead and a valid HLS backup exists, use it!
+      if (primary.lastProbe?.rating === 'dead') {
+        const hlsBackupIdx = ch.ids.findIndex(
+          (id, idx) =>
+            idx !== primaryIdx &&
+            isHLSStream(id) &&
+            id.lastProbe?.rating !== 'dead' &&
+            Boolean(id.streamUrl && HTTP_URL_RE.test(id.streamUrl))
+        );
+        if (hlsBackupIdx !== -1) {
+          const hlsSid = ch.ids[hlsBackupIdx];
+          setLastPlayedKey(channelKey);
+          updateHlsTarget({
+            title: ch.canonicalName,
+            streamUrl: hlsSid.streamUrl!,
+            channelKey,
+            activeCidIndex: hlsBackupIdx,
+            backups: buildHlsBackupOptions(ch),
+          });
+          notify(`สลับไปเปิดลิงก์ HLS สำรองสำหรับ ${ch.canonicalName}`, 'info');
+          return true;
+        }
+      }
+
+      if (isHLSStream(primary)) {
+        notify(`ไม่พบลิงก์สตรีม HLS ที่ถูกต้องสำหรับช่อง ${ch.canonicalName}`, 'error');
+        return false;
+      }
+
+      if (!primary.cid) {
+        notify(`ไม่พบ Content ID ที่ถูกต้องสำหรับช่อง ${ch.canonicalName}`, 'error');
+        return false;
       }
 
       setLastPlayedKey(channelKey);
@@ -135,8 +413,140 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
         window.open(`acestream://${primary.cid}`, '_blank', 'noopener,noreferrer');
         notify(`กำลังเปิดช่อง ${ch.canonicalName}`, 'info');
       }
+      return true;
     },
-    [dispatch, engineRef, notify, storeRef]
+    [dispatch, engineRef, notify, storeRef, updateHlsTarget]
+  );
+
+  /* ── Quick Switch to Next Backup (1-click escape from stuttering stream) ── */
+  const switchToNextBackup = useCallback(
+    async (channelKey: string): Promise<boolean> => {
+      const currentStore = storeRef.current;
+      if (!Object.prototype.hasOwnProperty.call(currentStore.channels, channelKey)) return false;
+      const ch = currentStore.channels[channelKey];
+      if (!ch || ch.ids.length <= 1) {
+        notify('ช่องนี้ยังไม่มีลิงก์สำรองอื่น — กด "หาลิงก์สำรองเพิ่ม" ในเมนู ⋯ ได้เลย', 'info');
+        return false;
+      }
+
+      const primaryIdxRaw = ch.ids.findIndex(id => id.isPrimary);
+      const fallbackPrimaryIdx = primaryIdxRaw !== -1 ? primaryIdxRaw : 0;
+      const activeTarget = hlsTargetRef.current;
+      const currentIdx =
+        activeTarget?.channelKey === channelKey &&
+        typeof activeTarget.activeCidIndex === 'number' &&
+        activeTarget.activeCidIndex >= 0 &&
+        activeTarget.activeCidIndex < ch.ids.length
+          ? activeTarget.activeCidIndex
+          : fallbackPrimaryIdx;
+
+      const isValidCandidate = (cand: StreamID) =>
+        isHLSStream(cand) ? Boolean(cand.streamUrl && HTTP_URL_RE.test(cand.streamUrl)) : Boolean(cand.cid);
+      const isPlayableNow = (cand: StreamID) =>
+        isValidCandidate(cand) && (isHLSStream(cand) || engineRef.current.online);
+
+      // Prefer next non-dead stream that is playable right now, then any non-dead valid stream, then any valid stream
+      let nextIdx = -1;
+      for (let offset = 1; offset < ch.ids.length; offset++) {
+        const candidateIdx = (currentIdx + offset) % ch.ids.length;
+        const cand = ch.ids[candidateIdx];
+        if (cand.lastProbe?.rating !== 'dead' && isPlayableNow(cand)) {
+          nextIdx = candidateIdx;
+          break;
+        }
+      }
+      if (nextIdx === -1) {
+        for (let offset = 1; offset < ch.ids.length; offset++) {
+          const candidateIdx = (currentIdx + offset) % ch.ids.length;
+          const cand = ch.ids[candidateIdx];
+          if (cand.lastProbe?.rating !== 'dead' && isValidCandidate(cand)) {
+            nextIdx = candidateIdx;
+            break;
+          }
+        }
+      }
+      if (nextIdx === -1) {
+        for (let offset = 1; offset < ch.ids.length; offset++) {
+          const candidateIdx = (currentIdx + offset) % ch.ids.length;
+          if (isValidCandidate(ch.ids[candidateIdx])) {
+            nextIdx = candidateIdx;
+            break;
+          }
+        }
+      }
+      if (nextIdx === -1) {
+        nextIdx = (currentIdx + 1) % ch.ids.length;
+      }
+
+      triedFailoverRef.current = { channelKey, tried: new Set([currentIdx, nextIdx]) };
+      notify(`สลับไปลิงก์สำรอง #${nextIdx + 1} ของ ${ch.canonicalName}...`, 'info');
+      return await playChannel(channelKey, nextIdx);
+    },
+    [engineRef, notify, playChannel, storeRef]
+  );
+
+  /* ── Select a Specific Backup from inside HlsPlayerDialog ── */
+  const selectChannelBackup = useCallback(
+    async (channelKey: string, cidIndex: number): Promise<boolean> => {
+      triedFailoverRef.current = { channelKey, tried: new Set([cidIndex]) };
+      return await playChannel(channelKey, cidIndex);
+    },
+    [playChannel]
+  );
+
+  /* ── Auto-Failover when Built-in HLS Player hits a Fatal Error (HLS -> Next HLS / Ace Stream) ── */
+  const handleHlsFatalError = useCallback(
+    async (channelKey: string, failedCidIndex: number): Promise<boolean> => {
+      const reqId = playRequestIdRef.current;
+      const currentStore = storeRef.current;
+      if (!Object.prototype.hasOwnProperty.call(currentStore.channels, channelKey)) return false;
+      const ch = currentStore.channels[channelKey];
+      if (!ch || ch.ids.length <= 1) return false;
+
+      dispatch({
+        type: 'RECORD_PLAY_FAILURE',
+        channelKey,
+        cidIndex: failedCidIndex,
+        reason: 'hls-fatal',
+      });
+
+      if (triedFailoverRef.current.channelKey !== channelKey) {
+        triedFailoverRef.current = { channelKey, tried: new Set([failedCidIndex]) };
+      } else {
+        triedFailoverRef.current.tried.add(failedCidIndex);
+      }
+
+      const nowMs = Date.now();
+      const engineOnline = engineRef.current.online;
+      const nextCandidates = ch.ids
+        .map((sid, idx) => ({ sid, idx, rank: computeStreamRank(sid, nowMs) }))
+        .filter(({ sid, idx }) => {
+          if (idx === failedCidIndex || triedFailoverRef.current.tried.has(idx)) return false;
+          if (sid.lastProbe?.rating === 'dead') return false;
+          if (isHLSStream(sid)) return Boolean(sid.streamUrl && HTTP_URL_RE.test(sid.streamUrl));
+          return engineOnline && Boolean(sid.cid);
+        })
+        .sort((a, b) => {
+          if (b.rank.healthBucket !== a.rank.healthBucket) return b.rank.healthBucket - a.rank.healthBucket;
+          return b.rank.subScore - a.rank.subScore;
+        });
+
+      if (nextCandidates.length === 0) return false;
+
+      const next = nextCandidates[0];
+      const nextIsHls = isHLSStream(next.sid);
+      notify(
+        nextIsHls
+          ? `ลิงก์ HLS เดิมเสีย — กำลังสลับไปลิงก์ HLS สำรองของ ${ch.canonicalName}...`
+          : `ลิงก์ HLS เสีย — กำลังสลับไปเปิดลิงก์ Ace Stream สำรองของ ${ch.canonicalName}...`,
+        'info'
+      );
+
+      const switched = await playChannel(channelKey, next.idx, { isFailover: true });
+      if (playRequestIdRef.current !== reqId) return true;
+      return switched;
+    },
+    [dispatch, engineRef, notify, playChannel, storeRef]
   );
 
   /* ── Discover: Play Item directly (returns Promise<void> for per-item loading spinner) ── */
@@ -147,7 +557,7 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
 
       if (isHls) {
         if (item.streamUrl && HTTP_URL_RE.test(item.streamUrl)) {
-          setHlsTarget({ title: displayName, streamUrl: item.streamUrl });
+          updateHlsTarget({ title: displayName, streamUrl: item.streamUrl });
         } else {
           notify('ไม่พบลิงก์สตรีม HLS ที่ถูกต้อง', 'error');
         }
@@ -160,10 +570,14 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
 
       if (engineRef.current.online) {
         try {
-          const data = await playInEngine(item.cid, streamKind);
+          const data = await playInEngine(
+            item.cid,
+            streamKind,
+            storeRef.current.settings.preferredPlayer
+          );
           if (data?.ok) return;
           if (data?.dead) {
-            notify(`ช่อง ${displayName} ออฟไลน์อยู่ในขณะนี้`, 'error');
+            notify(`ช่อง ${displayName} ออฟไลน์หรือไม่มี peer อยู่ในขณะนี้`, 'error');
             return;
           }
           notify(`ไม่สามารถเปิดช่อง ${displayName} ผ่าน Engine ได้`, 'error');
@@ -193,14 +607,18 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
         window.open(`acestream://${item.cid}`, '_blank', 'noopener,noreferrer');
       }
     },
-    [engineRef, notify, storeRef]
+    [engineRef, notify, storeRef, updateHlsTarget]
   );
 
   return {
     hlsTarget,
     lastPlayedKey,
     closeHlsPlayer,
+    onPlaybackHealthy,
     playChannel,
+    switchToNextBackup,
+    selectChannelBackup,
+    handleHlsFatalError,
     handlePlayDiscoverItem,
     handlePlayHls,
     handleDownloadHlsM3U,

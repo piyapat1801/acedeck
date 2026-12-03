@@ -1,4 +1,4 @@
-/* ── Unified M3U Playlist Builder & Download Helper ── */
+/* ── Unified M3U Playlist Builder & Download Helper (with VLC Network Caching) ── */
 
 import type { Channel, Settings, StreamID } from '../types';
 
@@ -15,31 +15,42 @@ export function buildStreamUrl(sid: StreamID, settings: Pick<Settings, 'engineHo
   if (isHLSStream(sid)) {
     return sid.streamUrl || '';
   }
+  if (!sid.cid) {
+    return '';
+  }
   const param = isInfohashStream(sid) ? 'infohash' : 'id';
   return `http://${settings.engineHost}:${settings.enginePort}/ace/getstream?${param}=${sid.cid}`;
+}
+
+function getVlcCachingOptLine(settings: Partial<Pick<Settings, 'vlcNetworkCachingMs'>>): string {
+  const raw = settings?.vlcNetworkCachingMs;
+  const ms = typeof raw === 'number' && Number.isFinite(raw) ? Math.max(500, Math.min(30000, Math.round(raw))) : 5000;
+  return `#EXTVLCOPT:network-caching=${ms}`;
 }
 
 export function buildSingleChannelM3U(
   channelName: string,
   sid: StreamID,
-  settings: Pick<Settings, 'engineHost' | 'enginePort'>
+  settings: Pick<Settings, 'engineHost' | 'enginePort'> & Partial<Pick<Settings, 'vlcNetworkCachingMs'>>
 ): string {
   const url = buildStreamUrl(sid, settings);
   if (!url) return '';
-  return `#EXTM3U\n#EXTINF:-1,${channelName}\n${url}\n`;
+  const safeName = String(channelName || 'AceDeck Stream').replace(/[\r\n]+/g, ' ').trim();
+  return `#EXTM3U\n#EXTINF:-1,${safeName}\n${getVlcCachingOptLine(settings)}\n${url}\n`;
 }
 
 export function buildSmoothM3U(
   channels: Record<string, Channel>,
-  settings: Pick<Settings, 'engineHost' | 'enginePort'>
+  settings: Pick<Settings, 'engineHost' | 'enginePort'> & Partial<Pick<Settings, 'vlcNetworkCachingMs'>>
 ): string {
+  const vlcOpt = getVlcCachingOptLine(settings);
   let m3u = '#EXTM3U\n';
   for (const ch of Object.values(channels)) {
     const primary = ch.ids.find(id => id.isPrimary) || ch.ids[0];
     if (!primary || primary.lastProbe?.rating !== 'smooth') continue;
     const url = buildStreamUrl(primary, settings);
     if (!url) continue;
-    m3u += `#EXTINF:-1,${ch.canonicalName}\n${url}\n`;
+    m3u += `#EXTINF:-1,${ch.canonicalName}\n${vlcOpt}\n${url}\n`;
   }
   return m3u;
 }
