@@ -1,6 +1,6 @@
 /* ── Primary Stream Block (Status, Telemetry & Action Bar) ── */
 
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Play,
   Activity,
@@ -41,6 +41,7 @@ export interface PrimaryStreamBlockProps {
   isTesting: boolean;
   hasBackups?: boolean;
   isFindingBackups?: boolean;
+  isAnyFindingBackups?: boolean;
   onTest: () => void;
   onTestChannelBest?: () => void;
   onFindMoreBackups?: () => void;
@@ -63,6 +64,7 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
   isTesting,
   hasBackups = false,
   isFindingBackups = false,
+  isAnyFindingBackups = false,
   onTest,
   onTestChannelBest,
   onFindMoreBackups,
@@ -84,6 +86,18 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
     onPlayHls ? (title, url) => onPlayHls(title, url, channelKey) : undefined,
     onPlayAceOverride
   );
+
+  const [switchingBackup, setSwitchingBackup] = useState(false);
+
+  const handleSwitchNextBackup = async () => {
+    if (!onSwitchNextBackup || switchingBackup) return;
+    setSwitchingBackup(true);
+    try {
+      await onSwitchNextBackup();
+    } finally {
+      setSwitchingBackup(false);
+    }
+  };
 
   const probe = sid.lastProbe;
   const isDead = probe?.rating === 'dead';
@@ -119,6 +133,12 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
             ปักหมุด
           </Badge>
         )}
+        {isFindingBackups && (
+          <Badge variant="secondary" className="text-[11px]">
+            <Loader2 className="h-3 w-3 animate-spin text-primary" />
+            <span>กำลังหาลิงก์สำรอง...</span>
+          </Badge>
+        )}
         {playErr && <span className="text-xs font-medium text-red-400">{playErr}</span>}
       </div>
 
@@ -131,7 +151,7 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
           variant={isDead ? 'outline' : 'contrast'}
           size="sm"
           onClick={playStream}
-          disabled={launching}
+          disabled={launching || switchingBackup}
           className={cn(
             'h-9 flex-1 sm:h-8 sm:flex-none sm:px-3.5',
             isDead && 'text-muted-foreground hover:text-foreground'
@@ -176,13 +196,17 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
           <Button
             variant="outline"
             size="icon-sm"
-            onClick={() => void onSwitchNextBackup()}
-            disabled={launching}
+            onClick={() => void handleSwitchNextBackup()}
+            disabled={launching || switchingBackup}
             aria-label="สลับลิงก์สำรองถัดไป"
-            title="กระตุก? สลับไปลิงก์สำรองถัดไปทันที"
+            title={switchingBackup ? 'กำลังสลับลิงก์สำรอง...' : 'กระตุก? สลับไปลิงก์สำรองถัดไปทันที'}
             className="h-9 w-9 sm:h-8 sm:w-8"
           >
-            <SkipForward className="h-3.5 w-3.5" />
+            {switchingBackup ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <SkipForward className="h-3.5 w-3.5" />
+            )}
           </Button>
         )}
 
@@ -205,7 +229,10 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
               </DropdownMenuItem>
             )}
             {onFindMoreBackups && (
-              <DropdownMenuItem onClick={onFindMoreBackups} disabled={isFindingBackups}>
+              <DropdownMenuItem
+                onClick={onFindMoreBackups}
+                disabled={isFindingBackups || isAnyFindingBackups}
+              >
                 {isFindingBackups ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
                 ) : (

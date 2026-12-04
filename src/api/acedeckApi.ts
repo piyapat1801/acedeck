@@ -80,6 +80,7 @@ export interface SyncOneResponse {
 
 export interface ScheduleSyncResponse {
   events?: ScheduleEvent[];
+  feedResults?: { league: string; status: string; count: number; error?: string }[];
 }
 
 export interface CurateStoreResponse {
@@ -143,7 +144,11 @@ export async function playInEngine(
       ...(preferredPlayer && preferredPlayer !== 'auto' ? { preferredPlayer } : {}),
     }),
   });
-  return res.ok ? res.json() : null;
+  try {
+    return (await res.json()) as EnginePlayResponse;
+  } catch {
+    return null;
+  }
 }
 
 export async function findChannelBackups(channelKey: string): Promise<FindBackupsResponse> {

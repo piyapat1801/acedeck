@@ -148,6 +148,7 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
     onUpdateBanner?.(channelKey, trimmed || undefined);
     setBannerError('');
     setEditingBanner(false);
+    onNotify?.(trimmed ? 'อัปเดตโลโก้ช่องแล้ว' : 'ลบโลโก้ช่องแล้ว', 'info');
   };
 
   const clearBanner = () => {
@@ -155,6 +156,7 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
     setBannerError('');
     onUpdateBanner?.(channelKey, undefined);
     setEditingBanner(false);
+    onNotify?.('ลบโลโก้ช่องแล้ว', 'info');
   };
 
   const saveCategory = () => {
@@ -361,6 +363,7 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
           isTesting={testingCid === sidKey(primary)}
           hasBackups={backups.length > 0}
           isFindingBackups={findingBackupsKey === channelKey}
+          isAnyFindingBackups={Boolean(findingBackupsKey)}
           onTest={() =>
             onTestId(sidKey(primary), {
               streamUrl: primary.streamUrl ?? undefined,
@@ -373,7 +376,10 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
           onTestChannelBest={onTestChannelBest ? () => onTestChannelBest(channelKey) : undefined}
           onFindMoreBackups={onFindMoreBackups ? () => void onFindMoreBackups(channelKey) : undefined}
           onSwitchNextBackup={onSwitchNextBackup ? () => onSwitchNextBackup(channelKey) : undefined}
-          onPin={() => onPinPrimary(channelKey, primaryIdx)}
+          onPin={() => {
+            onPinPrimary(channelKey, primaryIdx);
+            onNotify?.(primary.isPinned ? 'ยกเลิกปักหมุดหลักแล้ว' : 'ปักหมุดเป็นลิงก์หลักแล้ว', 'info');
+          }}
           onEditLogo={onUpdateBanner ? openLogoEditor : undefined}
           onEditCategory={onSetManualCategory ? openCategoryEditor : undefined}
           onRequestHide={onHideChannel ? requestHide : undefined}
@@ -418,7 +424,10 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
                         cidIndex: idx,
                       })
                     }
-                    onPromote={() => onPromote(channelKey, idx)}
+                    onPromote={() => {
+                      onPromote(channelKey, idx);
+                      onNotify?.('ตั้งลิงก์สำรองเป็นลิงก์หลักแล้ว', 'info');
+                    }}
                     onNotify={onNotify}
                     onPlayHls={onPlayHls ? (title, url) => onPlayHls(title, url, channelKey) : undefined}
                     onPlayAceOverride={onPlayBackup ? () => onPlayBackup(channelKey, idx) : undefined}

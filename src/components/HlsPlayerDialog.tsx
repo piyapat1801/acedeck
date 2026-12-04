@@ -81,6 +81,8 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
   const [retryNonce, setRetryNonce] = useState(0);
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState(false);
+  const [switchingBackup, setSwitchingBackup] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout>>();
   const networkRecoveryTimesRef = useRef<number[]>([]);
   const sawVideoTrackRef = useRef(false);
@@ -110,6 +112,7 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
 
   useEffect(() => {
     setCopied(false);
+    setCopyError(false);
     setStatus('loading');
     setResolution(null);
     setErrorMsg('');
@@ -477,9 +480,17 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
     const text = target.streamUrl;
 
     const markCopied = () => {
+      setCopyError(false);
       setCopied(true);
       clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
+    };
+
+    const markCopyFailed = () => {
+      setCopied(false);
+      setCopyError(true);
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopyError(false), 2000);
     };
 
     const fallbackCopy = () => {
@@ -490,11 +501,15 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
         ta.style.opacity = '0';
         document.body.appendChild(ta);
         ta.select();
-        document.execCommand('copy');
+        const ok = document.execCommand('copy');
         document.body.removeChild(ta);
-        markCopied();
+        if (ok) {
+          markCopied();
+        } else {
+          markCopyFailed();
+        }
       } catch {
-        // Clipboard unavailable.
+        markCopyFailed();
       }
     };
 
@@ -502,6 +517,26 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
       navigator.clipboard.writeText(text).then(markCopied).catch(fallbackCopy);
     } else {
       fallbackCopy();
+    }
+  };
+
+  const handleSwitchNextBackup = async () => {
+    if (!onSwitchNextBackup || !target?.channelKey || switchingBackup) return;
+    setSwitchingBackup(true);
+    try {
+      await onSwitchNextBackup(target.channelKey);
+    } finally {
+      setSwitchingBackup(false);
+    }
+  };
+
+  const handleSelectBackup = async (cidIndex: number) => {
+    if (!onSelectBackup || !target?.channelKey || switchingBackup) return;
+    setSwitchingBackup(true);
+    try {
+      await onSelectBackup(target.channelKey, cidIndex);
+    } finally {
+      setSwitchingBackup(false);
     }
   };
 
@@ -583,10 +618,15 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
                     type="button"
                     variant="contrast"
                     size="sm"
-                    onClick={() => void onSwitchNextBackup(target.channelKey!)}
+                    onClick={() => void handleSwitchNextBackup()}
+                    disabled={switchingBackup}
                   >
-                    <SkipForward className="h-3.5 w-3.5" />
-                    <span>สลับสำรองถัดไป</span>
+                    {switchingBackup ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <SkipForward className="h-3.5 w-3.5" />
+                    )}
+                    <span>{switchingBackup ? 'กำลังสลับ...' : 'สลับสำรองถัดไป'}</span>
                   </Button>
                 )}
                 <Button type="button" variant="outline" size="sm" onClick={handleRetry}>
@@ -636,9 +676,10 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
                   <button
                     key={`${opt.cidIndex}-${opt.protocol}`}
                     type="button"
-                    onClick={() => void onSelectBackup(target.channelKey!, opt.cidIndex)}
+                    disabled={switchingBackup}
+                    onClick={() => void handleSelectBackup(opt.cidIndex)}
                     className={cn(
-                      'inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                      'inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50',
                       isActive
                         ? 'border-primary/60 bg-primary/15 text-foreground'
                         : opt.rating === 'dead'
@@ -674,20 +715,27 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => void onSwitchNextBackup(target.channelKey!)}
+                  onClick={() => void handleSwitchNextBackup()}
+                  disabled={switchingBackup}
                 >
-                  <SkipForward className="h-3.5 w-3.5" />
-                  <span>สลับสำรองถัดไป</span>
+                  {switchingBackup ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <SkipForward className="h-3.5 w-3.5" />
+                  )}
+                  <span>{switchingBackup ? 'กำลังสลับ...' : 'สลับสำรองถัดไป'}</span>
                 </Button>
               )}
 
               <Button type="button" variant="outline" size="sm" onClick={handleCopyUrl}>
                 {copied ? (
                   <Check className="h-3.5 w-3.5 text-emerald-400" />
+                ) : copyError ? (
+                  <AlertCircle className="h-3.5 w-3.5 text-red-400" />
                 ) : (
                   <Copy className="h-3.5 w-3.5" />
                 )}
-                <span>{copied ? 'คัดลอกแล้ว' : 'คัดลอก URL'}</span>
+                <span>{copied ? 'คัดลอกแล้ว' : copyError ? 'คัดลอกไม่สำเร็จ' : 'คัดลอก URL'}</span>
               </Button>
 
               {isSafeHttpUrl && (

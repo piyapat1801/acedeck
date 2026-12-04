@@ -124,7 +124,7 @@ export function useStorePersistence({
 
   /* ── Settings Save -> Immediate Store Persist & Engine Re-Poll ── */
   const handleSaveSettings = useCallback(
-    async (nextSettings: Settings) => {
+    async (nextSettings: Settings): Promise<boolean> => {
       if (saveTimer.current) {
         clearTimeout(saveTimer.current);
         saveTimer.current = undefined;
@@ -133,23 +133,25 @@ export function useStorePersistence({
         ...storeRef.current,
         settings: { ...storeRef.current.settings, ...nextSettings },
       };
-      storeRef.current = nextStore;
-      skipNextSaveRef.current = true;
-      dispatch({ type: 'UPDATE_SETTINGS', settings: nextSettings });
 
       try {
         const res = await runSerializedSave(nextStore);
         if (!res.ok) {
           notify('บันทึกข้อมูลไม่สำเร็จ (ข้อมูลไม่ถูกต้อง)', 'error');
-          return;
+          return false;
         }
-        notify('บันทึกการตั้งค่าแล้ว', 'info');
       } catch {
         notify('บันทึกข้อมูลลงเซิร์ฟเวอร์ไม่สำเร็จ', 'error');
-        return;
+        return false;
       }
 
+      storeRef.current = nextStore;
+      skipNextSaveRef.current = true;
+      dispatch({ type: 'UPDATE_SETTINGS', settings: nextSettings });
+      notify('บันทึกการตั้งค่าแล้ว', 'info');
+
       await pollEngineStatus(nextSettings.engineHost, nextSettings.enginePort);
+      return true;
     },
     [dispatch, notify, pollEngineStatus, runSerializedSave, storeRef]
   );

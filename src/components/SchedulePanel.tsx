@@ -31,7 +31,7 @@ interface SchedulePanelProps {
   onUpdateEvent: (event: ScheduleEvent) => void;
   onRemoveEvent: (id: string) => void;
   onBulkAddEvents: (events: ScheduleEvent[]) => void;
-  onPlayChannel: (channelKey: string) => void;
+  onPlayChannel: (channelKey: string) => Promise<boolean | void> | void;
   onDiscoverQuery?: (query: string) => void;
 }
 

@@ -147,7 +147,11 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
       setFormError('รูปแบบวันที่หรือเวลาไม่ถูกต้อง');
       return;
     }
-    const hours = parseFloat(duration) || 2;
+    const hours = parseFloat(duration);
+    if (!Number.isFinite(hours) || hours <= 0) {
+      setFormError('กรุณาระบุระยะเวลาที่มากกว่า 0 ชั่วโมง');
+      return;
+    }
     const endTime = new Date(startObj.getTime() + hours * 3600000).toISOString();
 
     if (editingEvent && onUpdate) {
@@ -187,7 +191,7 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
           <DialogDescription>เวลาทั้งหมดบันทึกตามเวลาประเทศไทย (ICT +7)</DialogDescription>
         </DialogHeader>
 
-        <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
+        <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
           <div className="space-y-4 overflow-y-auto px-5 py-4">
             <div className="space-y-1.5">
               <Label htmlFor="ev-title">ชื่อรายการ *</Label>
@@ -237,11 +241,27 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div className="space-y-1.5">
                 <Label htmlFor="ev-date">วันที่</Label>
-                <Input id="ev-date" type="date" value={date} onChange={e => setDate(e.target.value)} />
+                <Input
+                  id="ev-date"
+                  type="date"
+                  value={date}
+                  onChange={e => {
+                    setDate(e.target.value);
+                    if (formError) setFormError('');
+                  }}
+                />
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="ev-time">เวลา (ICT)</Label>
-                <Input id="ev-time" type="time" value={time} onChange={e => setTime(e.target.value)} />
+                <Input
+                  id="ev-time"
+                  type="time"
+                  value={time}
+                  onChange={e => {
+                    setTime(e.target.value);
+                    if (formError) setFormError('');
+                  }}
+                />
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="ev-dur">ระยะเวลา (ชม.)</Label>
@@ -251,7 +271,10 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
                   min="0.5"
                   step="0.5"
                   value={duration}
-                  onChange={e => setDuration(e.target.value)}
+                  onChange={e => {
+                    setDuration(e.target.value);
+                    if (formError) setFormError('');
+                  }}
                 />
               </div>
             </div>

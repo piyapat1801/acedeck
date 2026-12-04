@@ -3,18 +3,23 @@
 import React, { useState, useMemo } from 'react';
 import { Download, Upload } from 'lucide-react';
 import type { AppStore } from '@/types';
+import type { NotifyFn } from '@/hooks/useToast';
 import { Button } from '@/components/ui/button';
+
+const HTTP_URL_RE = /^https?:\/\/\S+$/i;
 
 export interface BackupExportTabProps {
   store: AppStore;
   onImportStore: (store: AppStore) => void;
   onExportM3U: () => void;
+  onNotify?: NotifyFn;
 }
 
 export const BackupExportTab: React.FC<BackupExportTabProps> = ({
   store,
   onImportStore,
   onExportM3U,
+  onNotify,
 }) => {
   const [importError, setImportError] = useState('');
   const [importSuccess, setImportSuccess] = useState('');
@@ -27,6 +32,7 @@ export const BackupExportTab: React.FC<BackupExportTabProps> = ({
     a.download = `acedeck-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(a.href);
+    onNotify?.('ดาวน์โหลดไฟล์สำรอง (.json) แล้ว', 'info');
   };
 
   const importJSON = () => {
@@ -59,6 +65,22 @@ export const BackupExportTab: React.FC<BackupExportTabProps> = ({
             setImportSuccess('');
             setImportError(
               'ค่าการตั้งค่า Engine ไม่ถูกต้อง — engineHost ต้องเป็นชื่อโฮสต์หรือ IP และ enginePort ต้องเป็นจำนวนเต็ม 1–65535'
+            );
+            return;
+          }
+
+          const hasInvalidSource = data.sources.some(
+            (s: unknown) =>
+              !s ||
+              typeof s !== 'object' ||
+              typeof (s as { url?: unknown }).url !== 'string' ||
+              !HTTP_URL_RE.test((s as { url: string }).url.trim())
+          );
+          if (hasInvalidSource) {
+            setPendingImport(null);
+            setImportSuccess('');
+            setImportError(
+              'ข้อมูลแหล่งข้อมูลไม่ถูกต้อง — URL ทุกแหล่งต้องขึ้นต้นด้วย http:// หรือ https://'
             );
             return;
           }

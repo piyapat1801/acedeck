@@ -133,9 +133,15 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
       const reqId = opts?.isFailover ? playRequestIdRef.current : ++playRequestIdRef.current;
 
       const currentStore = storeRef.current;
-      if (!Object.prototype.hasOwnProperty.call(currentStore.channels, channelKey)) return false;
+      if (!Object.prototype.hasOwnProperty.call(currentStore.channels, channelKey)) {
+        notify('ไม่พบข้อมูลสตรีมของช่องนี้', 'error');
+        return false;
+      }
       const ch = currentStore.channels[channelKey];
-      if (!ch || !ch.ids.length) return false;
+      if (!ch || !ch.ids.length) {
+        notify('ไม่พบข้อมูลสตรีมของช่องนี้', 'error');
+        return false;
+      }
 
       const primaryIdxRaw = ch.ids.findIndex(id => id.isPrimary);
       const originalPrimaryIdx = primaryIdxRaw !== -1 ? primaryIdxRaw : 0;
@@ -411,7 +417,7 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
         notify(`ดาวน์โหลดไฟล์ .m3u สำหรับช่อง ${ch.canonicalName} แล้ว`, 'info');
       } else {
         window.open(`acestream://${primary.cid}`, '_blank', 'noopener,noreferrer');
-        notify(`กำลังเปิดช่อง ${ch.canonicalName}`, 'info');
+        notify(`กำลังเปิดช่อง ${ch.canonicalName} (acestream://)`, 'info');
       }
       return true;
     },
@@ -564,7 +570,10 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
         return;
       }
 
-      if (!item.cid) return;
+      if (!item.cid) {
+        notify('ไม่พบ Content ID ที่ถูกต้องสำหรับช่องนี้', 'error');
+        return;
+      }
       const streamKind = item.streamKind || 'content_id';
       const isInfohash = streamKind === 'infohash';
 
@@ -575,12 +584,24 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
             streamKind,
             storeRef.current.settings.preferredPlayer
           );
-          if (data?.ok) return;
+          if (data?.ok) {
+            const metaNote =
+              typeof data.peers === 'number' && data.peers > 0
+                ? ` (${data.peers} peers)`
+                : '';
+            notify(`กำลังเปิดช่อง ${displayName}${metaNote}`, 'info');
+            return;
+          }
           if (data?.dead) {
             notify(`ช่อง ${displayName} ออฟไลน์หรือไม่มี peer อยู่ในขณะนี้`, 'error');
             return;
           }
-          notify(`ไม่สามารถเปิดช่อง ${displayName} ผ่าน Engine ได้`, 'error');
+          notify(
+            data?.error
+              ? `ไม่สามารถเปิดช่อง ${displayName} ผ่าน Engine ได้ (${data.error})`
+              : `ไม่สามารถเปิดช่อง ${displayName} ผ่าน Engine ได้`,
+            'error'
+          );
           return;
         } catch {
           notify('เชื่อมต่อ Ace Stream Engine ไม่สำเร็จ', 'error');
@@ -603,8 +624,10 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
         };
         const m3u = buildSingleChannelM3U(displayName, tempSid, storeRef.current.settings);
         downloadM3U(m3u, `${displayName.replace(/[^a-zA-Z0-9]/g, '_') || 'stream'}.m3u`);
+        notify(`ดาวน์โหลดไฟล์ .m3u สำหรับ ${displayName} แล้ว`, 'info');
       } else {
         window.open(`acestream://${item.cid}`, '_blank', 'noopener,noreferrer');
+        notify(`กำลังเปิดช่อง ${displayName} (acestream://)`, 'info');
       }
     },
     [engineRef, notify, storeRef, updateHlsTarget]

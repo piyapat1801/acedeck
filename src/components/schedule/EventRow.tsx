@@ -1,7 +1,7 @@
 /* ── EventRow (Flat, Hairline Divided, Edit/Link, Discover & Two-Step Safe Delete) ── */
 
 import React, { useState } from 'react';
-import { Play, Trash2, Clock, Check, X, Pencil, Compass, Link2 } from 'lucide-react';
+import { Play, Loader2, Trash2, Clock, Check, X, Pencil, Compass, Link2 } from 'lucide-react';
 import type { ScheduleEvent, Channel } from '@/types';
 import { isEventLive, formatRelativeTime } from '@/utils/parser';
 import { Button } from '@/components/ui/button';
@@ -17,7 +17,7 @@ export interface EventRowProps {
   onEdit?: () => void;
   onDiscover?: (query: string) => void;
   onRemove: () => void;
-  onPlayChannel: (key: string) => void;
+  onPlayChannel: (key: string) => Promise<boolean | void> | void;
 }
 
 const LEAGUE_DISCOVER_QUERY: Record<string, string> = {
@@ -57,6 +57,17 @@ export const EventRow: React.FC<EventRowProps> = ({
   onPlayChannel,
 }) => {
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [launchingKey, setLaunchingKey] = useState<string | null>(null);
+
+  const handleChannelClick = async (key: string) => {
+    if (launchingKey !== null) return;
+    setLaunchingKey(key);
+    try {
+      await onPlayChannel(key);
+    } finally {
+      setLaunchingKey(null);
+    }
+  };
 
   const live = isEventLive(event, nowMs);
   const finished = event.status === 'finished';
@@ -185,15 +196,20 @@ export const EventRow: React.FC<EventRowProps> = ({
               <button
                 key={key}
                 type="button"
-                onClick={() => onPlayChannel(key)}
+                disabled={launchingKey !== null}
+                onClick={() => void handleChannelClick(key)}
                 title={
                   engineOnline
                     ? `เล่นช่อง ${ch.canonicalName}`
                     : `เปิดช่อง ${ch.canonicalName}`
                 }
-                className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-xs leading-normal text-foreground transition-colors hover:border-zinc-600 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-xs leading-normal text-foreground transition-colors hover:border-zinc-600 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
               >
-                <Play className="h-3 w-3 shrink-0 fill-current text-primary" />
+                {launchingKey === key ? (
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin text-primary" />
+                ) : (
+                  <Play className="h-3 w-3 shrink-0 fill-current text-primary" />
+                )}
                 <span className="max-w-[140px] truncate py-0.5">{ch.canonicalName}</span>
                 {typeof score === 'number' && (
                   <span

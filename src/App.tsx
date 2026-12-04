@@ -269,8 +269,12 @@ const App: React.FC = () => {
         escalateBackups: true,
       });
     }
+    if (items.length === 0) {
+      notify('ไม่พบสตรีมที่สามารถทดสอบได้ในมุมมองนี้', 'error');
+      return;
+    }
     startBatchTest(items);
-  }, [sortedKeys, visibleCount, filteredChannels, engine.online, startBatchTest]);
+  }, [sortedKeys, visibleCount, filteredChannels, engine.online, notify, startBatchTest]);
 
   /* ── Memoized ChannelCard & Shell Callbacks ── */
   const handleToggleFavorite = useCallback((channelKey: string) => {
@@ -326,10 +330,58 @@ const App: React.FC = () => {
     notify('กู้คืนช่องที่ซ่อนทั้งหมดแล้ว กดซิงค์เพื่อดึงช่องกลับมา', 'info');
   }, [notify]);
 
+  const handleAddEvent = useCallback(
+    (event: ScheduleEvent) => {
+      dispatch({ type: 'ADD_EVENT', event });
+      notify('เพิ่มรายการแข่งขันแล้ว', 'info');
+    },
+    [notify]
+  );
+
   const handleUpdateEvent = useCallback(
     (event: ScheduleEvent) => {
       dispatch({ type: 'UPDATE_EVENT', event });
       notify('บันทึกรายการแข่งขันแล้ว', 'info');
+    },
+    [notify]
+  );
+
+  const handleRemoveEvent = useCallback(
+    (id: string) => {
+      dispatch({ type: 'REMOVE_EVENT', id });
+      notify('ลบรายการแข่งขันแล้ว', 'info');
+    },
+    [notify]
+  );
+
+  const handleBulkAddEvents = useCallback(
+    (events: ScheduleEvent[]) => {
+      dispatch({ type: 'BULK_EVENTS', events });
+      notify(`นำเข้า ${events.length} รายการแข่งขันแล้ว`, 'info');
+    },
+    [notify]
+  );
+
+  const handleAddSource = useCallback(
+    (source: AppStore['sources'][number]) => {
+      dispatch({ type: 'ADD_SOURCE', source });
+      notify(`เพิ่มแหล่งข้อมูล "${source.name}" แล้ว`, 'info');
+    },
+    [notify]
+  );
+
+  const handleRemoveSource = useCallback(
+    (id: string) => {
+      dispatch({ type: 'REMOVE_SOURCE', id });
+      notify('ลบแหล่งข้อมูลแล้ว', 'info');
+    },
+    [notify]
+  );
+
+  const handleImportStore = useCallback(
+    (data: AppStore) => {
+      dispatch({ type: 'SET_STORE', store: data });
+      notify('นำเข้าข้อมูลสำรองเรียบร้อยแล้ว', 'info');
     },
     [notify]
   );
@@ -369,7 +421,7 @@ const App: React.FC = () => {
     if (window.innerWidth < 1280) {
       dispatch({ type: 'SHOW_SCHEDULE', show: true });
     } else {
-      setDesktopScheduleOpen(true);
+      setDesktopScheduleOpen(o => !o);
     }
   }, []);
 
@@ -576,10 +628,10 @@ const App: React.FC = () => {
                 engineOnline={engine.online}
                 syncingSchedule={syncingSchedule}
                 onSyncSchedule={handleSyncSchedule}
-                onAddEvent={ev => dispatch({ type: 'ADD_EVENT', event: ev })}
+                onAddEvent={handleAddEvent}
                 onUpdateEvent={handleUpdateEvent}
-                onRemoveEvent={id => dispatch({ type: 'REMOVE_EVENT', id })}
-                onBulkAddEvents={events => dispatch({ type: 'BULK_EVENTS', events })}
+                onRemoveEvent={handleRemoveEvent}
+                onBulkAddEvents={handleBulkAddEvents}
                 onPlayChannel={playChannel}
                 onDiscoverQuery={handleOpenDiscoverWithQuery}
               />
@@ -603,10 +655,10 @@ const App: React.FC = () => {
             showTimezoneInHeader
             onCloseSheet={() => dispatch({ type: 'SHOW_SCHEDULE', show: false })}
             onSyncSchedule={handleSyncSchedule}
-            onAddEvent={ev => dispatch({ type: 'ADD_EVENT', event: ev })}
+            onAddEvent={handleAddEvent}
             onUpdateEvent={handleUpdateEvent}
-            onRemoveEvent={id => dispatch({ type: 'REMOVE_EVENT', id })}
-            onBulkAddEvents={events => dispatch({ type: 'BULK_EVENTS', events })}
+            onRemoveEvent={handleRemoveEvent}
+            onBulkAddEvents={handleBulkAddEvents}
             onPlayChannel={playChannel}
             onDiscoverQuery={handleOpenDiscoverWithQuery}
           />
@@ -620,16 +672,17 @@ const App: React.FC = () => {
         store={store}
         syncing={syncing}
         onClose={() => dispatch({ type: 'SHOW_SOURCES', show: false })}
-        onAddSource={src => dispatch({ type: 'ADD_SOURCE', source: src })}
-        onRemoveSource={id => dispatch({ type: 'REMOVE_SOURCE', id })}
+        onAddSource={handleAddSource}
+        onRemoveSource={handleRemoveSource}
         onToggleSource={id => dispatch({ type: 'TOGGLE_SOURCE', id })}
         onSyncAll={handleSyncAll}
         onSyncOne={handleSyncOne}
         onImportPaste={handleImportPaste}
-        onImportStore={data => dispatch({ type: 'SET_STORE', store: data })}
+        onImportStore={handleImportStore}
         onExportM3U={exportM3U}
         onRestorePresets={handleRestorePresets}
         onPurgeJunk={handlePurgeJunk}
+        onNotify={notify}
       />
 
       {/* ── Settings Dialog ── */}

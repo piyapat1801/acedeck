@@ -28,7 +28,7 @@ interface SettingsDialogProps {
   hiddenChannels?: Record<string, string>;
   onUnhideChannel?: (channelKey: string) => void;
   onUnhideAllChannels?: () => void;
-  onSave: (settings: Settings) => void;
+  onSave: (settings: Settings) => Promise<boolean | void> | boolean | void;
   onLoadDemo: () => void;
 }
 
@@ -57,11 +57,13 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [autoSyncHours, setAutoSyncHours] = useState(settings.autoSyncIntervalHours ?? 3);
   const [error, setError] = useState('');
   const [confirmDemo, setConfirmDemo] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   const [engineInfo, setEngineInfo] = useState<EngineSettingsInfo | null>(null);
   const [loadingEngineInfo, setLoadingEngineInfo] = useState(false);
   const [applyingBuffer, setApplyingBuffer] = useState(false);
   const [bufferStatusMsg, setBufferStatusMsg] = useState<string | null>(null);
+  const [bufferStatusTone, setBufferStatusTone] = useState<'success' | 'error'>('success');
 
   // Sync draft whenever dialog opens so Escape/Cancel cleanly discards unsaved edits
   useEffect(() => {
@@ -75,7 +77,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       setAutoSyncHours(settings.autoSyncIntervalHours ?? 3);
       setError('');
       setConfirmDemo(false);
+      setSaving(false);
       setBufferStatusMsg(null);
+      setBufferStatusTone('success');
     }
   }, [open, settings]);
 
@@ -105,21 +109,25 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     try {
       const res = await applyEngineSettings({ liveBufferSec: 25, vodBufferSec: 15 });
       if (res.ok) {
+        setBufferStatusTone('success');
         setBufferStatusMsg('ตั้งค่า Live Buffer 25 วินาทีบน Engine สำเร็จแล้ว');
       } else {
+        setBufferStatusTone('error');
         setBufferStatusMsg(
           res.error || 'เวอร์ชัน Engine นี้ต้องตั้งค่า Live Buffer ด้วยตนเองใน System Tray'
         );
       }
     } catch {
+      setBufferStatusTone('error');
       setBufferStatusMsg('ไม่สามารถส่งคำสั่งตั้งค่าไปยัง Engine ได้');
     } finally {
       setApplyingBuffer(false);
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     const trimmedHost = host.trim();
     if (!trimmedHost || !VALID_HOST_RE.test(trimmedHost)) {
       setError('กรุณาระบุ Host ที่ถูกต้อง (เช่น 127.0.0.1 หรือ localhost)');
@@ -131,20 +139,32 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       return;
     }
 
-    onSave({
-      engineHost: trimmedHost,
-      enginePort: parsedPort,
-      probeDurationSec: probeDuration,
-      autoPromote,
-      preferredPlayer,
-      vlcNetworkCachingMs: vlcCachingMs,
-      autoSyncIntervalHours: autoSyncHours,
-    });
-    onOpenChange(false);
+    setSaving(true);
+    setError('');
+    try {
+      const res = await onSave({
+        engineHost: trimmedHost,
+        enginePort: parsedPort,
+        probeDurationSec: probeDuration,
+        autoPromote,
+        preferredPlayer,
+        vlcNetworkCachingMs: vlcCachingMs,
+        autoSyncIntervalHours: autoSyncHours,
+      });
+      if (res === false) {
+        setError('ไม่สามารถบันทึกการตั้งค่าลงเซิร์ฟเวอร์ได้ กรุณาลองใหม่');
+      } else {
+        onOpenChange(false);
+      }
+    } catch {
+      setError('ไม่สามารถบันทึกการตั้งค่าลงเซิร์ฟเวอร์ได้ กรุณาลองใหม่');
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={next => { if (!saving) onOpenChange(next); }}>
       <DialogContent className="max-w-md">
         <DialogHeader>
           <DialogTitle>ตั้งค่าระบบ</DialogTitle>
@@ -312,7 +332,14 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 )}
 
                 {bufferStatusMsg && (
-                  <p className="text-xs leading-relaxed text-emerald-300">{bufferStatusMsg}</p>
+                  <p
+                    className={cn(
+                      'text-xs leading-relaxed',
+                      bufferStatusTone === 'success' ? 'text-emerald-300' : 'text-amber-300'
+                    )}
+                  >
+                    {bufferStatusMsg}
+                  </p>
                 )}
               </div>
             </div>
@@ -462,10 +489,26 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           </div>
 
           <DialogFooter>
-            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={saving}
+              onClick={() => {
+                if (!saving) onOpenChange(false);
+              }}
+            >
               ยกเลิก
             </Button>
-            <Button type="submit">บันทึกการตั้งค่า</Button>
+            <Button type="submit" disabled={saving}>
+              {saving ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>กำลังบันทึก...</span>
+                </>
+              ) : (
+                'บันทึกการตั้งค่า'
+              )}
+            </Button>
           </DialogFooter>
         </form>
       </DialogContent>

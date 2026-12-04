@@ -32,6 +32,10 @@ export function useStreamActions(
   const copyValue = isHLS ? (sid.streamUrl ?? '') : sid.cid;
 
   const copyId = () => {
+    if (!copyValue) {
+      onNotify?.('ไม่มีลิงก์หรือ ID ให้คัดลอก', 'error');
+      return;
+    }
     const finish = () => {
       setCopied(true);
       clearTimeout(copyTimerRef.current);
@@ -46,10 +50,16 @@ export function useStreamActions(
         ta.style.opacity = '0';
         document.body.appendChild(ta);
         ta.select();
-        document.execCommand('copy');
+        const ok = document.execCommand('copy');
         document.body.removeChild(ta);
-        finish();
-      } catch {}
+        if (ok) {
+          finish();
+        } else {
+          onNotify?.('ไม่สามารถคัดลอกอัตโนมัติได้', 'error');
+        }
+      } catch {
+        onNotify?.('ไม่สามารถคัดลอกอัตโนมัติได้', 'error');
+      }
     };
     if (navigator.clipboard?.writeText) {
       navigator.clipboard.writeText(copyValue).then(finish).catch(fallbackCopy);
@@ -59,9 +69,21 @@ export function useStreamActions(
   };
 
   const downloadVlcPlaylist = () => {
+    if (!sid.cid && !sid.streamUrl) {
+      onNotify?.('ไม่พบลิงก์สตรีมสำหรับดาวน์โหลด .m3u', 'error');
+      return;
+    }
     const m3u = buildSingleChannelM3U(sid.originalName || channelName, sid, settings);
-    const safeName = (sid.originalName || channelName).replace(/[^a-zA-Z0-9]/g, '_');
+    if (!m3u) {
+      onNotify?.('ไม่พบลิงก์สตรีมสำหรับดาวน์โหลด .m3u', 'error');
+      return;
+    }
+    const safeName =
+      (sid.originalName || channelName)
+        .replace(/[^a-zA-Z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'stream';
     downloadM3U(m3u, `${safeName}${isHLS ? '_hls' : ''}.m3u`);
+    onNotify?.(`ดาวน์โหลดไฟล์ .m3u สำหรับ ${channelName} แล้ว`, 'info');
   };
 
   const playStream = async () => {
@@ -76,13 +98,22 @@ export function useStreamActions(
       return;
     }
     if (isHLS) {
-      if (sid.streamUrl) {
-        if (onPlayHls) {
-          onPlayHls(channelName, sid.streamUrl);
-        } else if (/^https?:\/\//i.test(sid.streamUrl)) {
-          window.open(sid.streamUrl, '_blank', 'noopener,noreferrer');
-        }
+      if (!sid.streamUrl) {
+        onNotify?.('ไม่พบลิงก์สตรีม HLS ที่ถูกต้อง', 'error');
+        return;
       }
+      if (onPlayHls) {
+        onPlayHls(channelName, sid.streamUrl);
+      } else if (/^https?:\/\//i.test(sid.streamUrl)) {
+        window.open(sid.streamUrl, '_blank', 'noopener,noreferrer');
+        onNotify?.(`กำลังเปิดช่อง ${channelName}`, 'info');
+      } else {
+        onNotify?.('ไม่พบลิงก์สตรีม HLS ที่ถูกต้อง', 'error');
+      }
+      return;
+    }
+    if (!sid.cid) {
+      onNotify?.('ไม่พบ Content ID ที่ถูกต้องสำหรับช่องนี้', 'error');
       return;
     }
     if (engineOnline) {
@@ -94,7 +125,12 @@ export function useStreamActions(
           settings.preferredPlayer
         );
         setLaunching(false);
-        if (data?.ok) return;
+        if (data?.ok) {
+          const metaNote =
+            typeof data.peers === 'number' && data.peers > 0 ? ` (${data.peers} peers)` : '';
+          onNotify?.(`กำลังเปิดช่อง ${channelName}${metaNote}`, 'info');
+          return;
+        }
         if (data?.dead) {
           setPlayErr('ออฟไลน์');
           onNotify?.(`ช่อง ${channelName} ออฟไลน์หรือไม่มี peer อยู่ในขณะนี้`, 'error');
@@ -102,14 +138,24 @@ export function useStreamActions(
           errTimerRef.current = setTimeout(() => setPlayErr(null), 3500);
           return;
         }
+        onNotify?.(
+          data?.error
+            ? `ไม่สามารถเปิดช่อง ${channelName} ผ่าน Engine ได้ (${data.error})`
+            : `ไม่สามารถเปิดช่อง ${channelName} ผ่าน Engine ได้`,
+          'error'
+        );
+        return;
       } catch {
         setLaunching(false);
+        onNotify?.('เชื่อมต่อ Ace Stream Engine ไม่สำเร็จ', 'error');
+        return;
       }
     }
     if (isInfohash) {
       downloadVlcPlaylist();
     } else {
       window.open(`acestream://${sid.cid}`, '_blank', 'noopener,noreferrer');
+      onNotify?.(`กำลังเปิดช่อง ${channelName} (acestream://)`, 'info');
     }
   };
 

@@ -1,6 +1,6 @@
 /* ── Source Sync, Per-Channel Backup Finder, Schedule Sync, Curate & Presets Actions Hook ── */
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import type { Dispatch, MutableRefObject } from 'react';
 import type { AppStore } from '@/types';
 import type { Action } from '@/state/storeReducer';
@@ -33,9 +33,17 @@ export function useSyncActions({
   const [syncing, setSyncing] = useState(false);
   const [syncingSchedule, setSyncingSchedule] = useState(false);
   const [findingBackupsKey, setFindingBackupsKey] = useState<string | null>(null);
+  const syncingRef = useRef(false);
+  const syncingOneRef = useRef(false);
+  const findingBackupsRef = useRef<string | null>(null);
 
   /* ── Sync All (with Local Engine enrichment & dead-link auto-prune feedback) ── */
   const handleSyncAll = useCallback(async () => {
+    if (syncingRef.current || syncingOneRef.current) {
+      notify('กำลังซิงค์ข้อมูลอยู่ กรุณารอสักครู่', 'info');
+      return;
+    }
+    syncingRef.current = true;
     setSyncing(true);
     try {
       await flushStoreNow();
@@ -50,18 +58,23 @@ export function useSyncActions({
         if (Array.isArray(storeRes.sources)) dispatch({ type: 'SET_SOURCES', sources: storeRes.sources });
       }
       const okCount = data.results.filter(r => r.status === 'ok').length;
-      const extras: string[] = [];
-      if (typeof data.localEngineCount === 'number' && data.localEngineCount > 0) {
-        extras.push(`+${data.localEngineCount} จาก Engine`);
+      if (okCount === 0 && data.results.length > 0) {
+        notify(`ซิงค์แหล่งข้อมูลไม่สำเร็จ (0/${data.results.length} แหล่งข้อมูลล้มเหลว)`, 'error');
+      } else {
+        const extras: string[] = [];
+        if (typeof data.localEngineCount === 'number' && data.localEngineCount > 0) {
+          extras.push(`+${data.localEngineCount} จาก Engine`);
+        }
+        if (typeof data.prunedStreams === 'number' && data.prunedStreams > 0) {
+          extras.push(`ล้างลิงก์ตาย ${data.prunedStreams}`);
+        }
+        const suffix = extras.length > 0 ? ` · ${extras.join(' · ')}` : '';
+        notify(`ซิงค์เสร็จสิ้น (${okCount}/${data.results.length} แหล่งข้อมูล${suffix})`, 'info');
       }
-      if (typeof data.prunedStreams === 'number' && data.prunedStreams > 0) {
-        extras.push(`ล้างลิงก์ตาย ${data.prunedStreams}`);
-      }
-      const suffix = extras.length > 0 ? ` · ${extras.join(' · ')}` : '';
-      notify(`ซิงค์เสร็จสิ้น (${okCount}/${data.results.length} แหล่งข้อมูล${suffix})`, 'info');
     } catch {
       notify('ซิงค์แหล่งข้อมูลไม่สำเร็จ กรุณาลองใหม่', 'error');
     } finally {
+      syncingRef.current = false;
       setSyncing(false);
     }
   }, [dispatch, flushStoreNow, notify, skipNextSave]);
@@ -69,12 +82,17 @@ export function useSyncActions({
   /* ── Per-Channel On-Demand "Find More Backups" ── */
   const handleFindMoreBackups = useCallback(
     async (channelKey: string) => {
-      if (findingBackupsKey) return;
+      if (findingBackupsRef.current) {
+        notify('กำลังค้นหาลิงก์สำรองของช่องอื่นอยู่ กรุณารอสักครู่', 'info');
+        return;
+      }
+      findingBackupsRef.current = channelKey;
       setFindingBackupsKey(channelKey);
       const channelName =
         Object.prototype.hasOwnProperty.call(storeRef.current.channels, channelKey)
           ? storeRef.current.channels[channelKey]?.canonicalName || channelKey
           : channelKey;
+      notify(`กำลังค้นหาลิงก์สำรองเพิ่มเติมสำหรับ ${channelName}...`, 'info');
       try {
         await flushStoreNow();
         const data = await findChannelBackups(channelKey);
@@ -93,10 +111,13 @@ export function useSyncActions({
       } catch {
         notify(`ค้นหาลิงก์สำรองให้ ${channelName} ไม่สำเร็จ`, 'error');
       } finally {
+        if (findingBackupsRef.current === channelKey) {
+          findingBackupsRef.current = null;
+        }
         setFindingBackupsKey(prev => (prev === channelKey ? null : prev));
       }
     },
-    [dispatch, findingBackupsKey, flushStoreNow, notify, skipNextSave, storeRef]
+    [dispatch, flushStoreNow, notify, skipNextSave, storeRef]
   );
 
   /* ── Sync Live Sports Schedule ── */
@@ -105,9 +126,20 @@ export function useSyncActions({
     try {
       await flushStoreNow();
       const data = await syncSchedule();
-      if (Array.isArray(data.events)) {
-        skipNextSave();
-        dispatch({ type: 'SET_SCHEDULE', schedule: data.events });
+      if (!Array.isArray(data.events)) {
+        notify('รูปแบบข้อมูลตารางแข่งไม่ถูกต้อง', 'error');
+        return;
+      }
+      skipNextSave();
+      dispatch({ type: 'SET_SCHEDULE', schedule: data.events });
+      if (
+        Array.isArray(data.feedResults) &&
+        data.feedResults.length > 0 &&
+        data.feedResults.every(f => f.status !== 'ok') &&
+        data.events.length === 0
+      ) {
+        notify('ดึงตารางแข่งไม่สำเร็จ (ไม่สามารถเชื่อมต่อแหล่งตารางแข่งได้)', 'error');
+      } else {
         notify(`อัปเดตตารางแข่งแล้ว (${data.events.length} รายการ)`, 'info');
       }
     } catch {
@@ -138,6 +170,11 @@ export function useSyncActions({
   /* ── Sync One ── */
   const handleSyncOne = useCallback(
     async (sourceId: string) => {
+      if (syncingRef.current || syncingOneRef.current) {
+        notify('กำลังซิงค์ข้อมูลอยู่ กรุณารอสักครู่', 'info');
+        return;
+      }
+      syncingOneRef.current = true;
       try {
         await flushStoreNow();
         const data = await syncSingleSource(sourceId);
@@ -154,6 +191,8 @@ export function useSyncActions({
         }
       } catch {
         notify('ซิงค์แหล่งข้อมูลไม่สำเร็จ', 'error');
+      } finally {
+        syncingOneRef.current = false;
       }
     },
     [dispatch, flushStoreNow, notify, skipNextSave]

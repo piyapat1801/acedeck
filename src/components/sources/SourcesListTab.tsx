@@ -138,7 +138,7 @@ export const SourcesListTab: React.FC<SourcesListTabProps> = ({
             </Button>
           )}
 
-          <Button size="sm" onClick={onSyncAll} disabled={syncing || enabledCount === 0}>
+          <Button size="sm" onClick={onSyncAll} disabled={syncing || Boolean(syncingId) || enabledCount === 0}>
             <RefreshCw className={cn('h-3.5 w-3.5', syncing && 'animate-spin')} />
             <span>{syncing ? 'กำลังซิงค์...' : 'ซิงค์ทั้งหมด'}</span>
           </Button>
@@ -234,7 +234,7 @@ export const SourcesListTab: React.FC<SourcesListTabProps> = ({
                   variant="ghost"
                   size="icon-sm"
                   onClick={() => handleSyncSingle(src.id)}
-                  disabled={isRowSyncing || syncing}
+                  disabled={Boolean(syncingId) || syncing}
                   aria-label={`ซิงค์ ${src.name}`}
                   title="ซิงค์แหล่งนี้"
                 >

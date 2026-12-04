@@ -987,6 +987,55 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
     assert.ok(activePrebufThenDl.score >= 70);
   });
 
+  test('M4 Audit: buildSingleChannelM3U sanitizes names and guards empty streams; reducer PIN_PRIMARY & banner updates', () => {
+    const emptyM3u = m3u.buildSingleChannelM3U(
+      'Broken Channel',
+      { cid: '', protocol: 'acestream', originalName: 'Broken', qualityTags: [], sources: [], isPrimary: true, isPinned: false, lastProbe: null },
+      { engineHost: '127.0.0.1', enginePort: 6878 }
+    );
+    assert.equal(emptyM3u, '');
+
+    const sanitizedM3u = m3u.buildSingleChannelM3U(
+      'Sky\r\nSports  ',
+      { cid: 'd'.repeat(40), protocol: 'acestream', originalName: 'Sky', qualityTags: [], sources: [], isPrimary: true, isPinned: false, lastProbe: null },
+      { engineHost: '127.0.0.1', enginePort: 6878, vlcNetworkCachingMs: 5000 }
+    );
+    assert.ok(sanitizedM3u.includes('#EXTINF:-1,Sky Sports\n'));
+
+    const baseCh = {
+      canonicalName: 'beIN SPORTS 1',
+      category: 'bein',
+      favorite: false,
+      manualCategory: null,
+      ids: [
+        { cid: 'a'.repeat(40), protocol: 'acestream', originalName: 'beIN A', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null },
+        { cid: 'b'.repeat(40), protocol: 'acestream', originalName: 'beIN B', qualityTags: [], sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: null },
+      ],
+    };
+    let st = reducerMod.storeReducer(reducerMod.defaultState, {
+      type: 'SET_CHANNELS',
+      channels: { bein1: baseCh },
+    });
+    st = reducerMod.storeReducer(st, { type: 'PIN_PRIMARY', channelKey: 'bein1', cidIndex: 0 });
+    assert.equal(st.store.channels.bein1.ids[0].isPrimary, true);
+    assert.equal(st.store.channels.bein1.ids[0].isPinned, true);
+    assert.equal(st.store.channels.bein1.ids[1].isPinned, false);
+
+    // Toggle pin off on same index
+    st = reducerMod.storeReducer(st, { type: 'PIN_PRIMARY', channelKey: 'bein1', cidIndex: 0 });
+    assert.equal(st.store.channels.bein1.ids[0].isPinned, false);
+
+    st = reducerMod.storeReducer(st, { type: 'UPDATE_CHANNEL_BANNER', channelKey: 'bein1', bannerUrl: 'https://img.example.com/bein.png' });
+    assert.equal(st.store.channels.bein1.bannerUrl, 'https://img.example.com/bein.png');
+    st = reducerMod.storeReducer(st, { type: 'UPDATE_CHANNEL_BANNER', channelKey: 'bein1', bannerUrl: undefined });
+    assert.equal(st.store.channels.bein1.bannerUrl, undefined);
+
+    const prevDuration = st.store.settings.probeDurationSec;
+    const stSettings = reducerMod.storeReducer(st, { type: 'UPDATE_SETTINGS', settings: { probeDurationSec: 14 } });
+    assert.equal(st.store.settings.probeDurationSec, prevDuration);
+    assert.equal(stSettings.store.settings.probeDurationSec, 14);
+  });
+
   console.log(`\nUnit tests: ${passed} passed, ${failed} failed\n`);
   if (failed > 0) process.exit(1);
 }
