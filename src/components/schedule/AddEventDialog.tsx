@@ -155,6 +155,8 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
     const endTime = new Date(startObj.getTime() + hours * 3600000).toISOString();
 
     if (editingEvent && onUpdate) {
+      const isAutoEvent =
+        editingEvent.origin === 'auto' || String(editingEvent.id || '').startsWith('auto-');
       onUpdate({
         ...editingEvent,
         title: title.trim(),
@@ -163,7 +165,10 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
         startTime: startObj.toISOString(),
         endTime,
         linkedChannels: linked,
-        origin: 'manual',
+        confirmedChannels: linked,
+        manualLinks: true,
+        channelMatchQuality: 'manual',
+        origin: isAutoEvent ? 'auto' : 'manual',
       });
       return;
     }
@@ -176,6 +181,9 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
       startTime: startObj.toISOString(),
       endTime,
       linkedChannels: linked,
+      confirmedChannels: linked,
+      manualLinks: true,
+      channelMatchQuality: 'manual',
       source: 'manual',
       origin: 'manual',
     });

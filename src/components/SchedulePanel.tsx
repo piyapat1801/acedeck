@@ -14,7 +14,7 @@ import {
   DropdownMenuItem,
 } from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
-import { formatDateGroupICT } from './schedule/timeFormat';
+import { formatDateGroupICT, formatTimeICT } from './schedule/timeFormat';
 import { EventRow } from './schedule/EventRow';
 import { AddEventDialog } from './schedule/AddEventDialog';
 import { PasteMatchlistDialog } from './schedule/PasteMatchlistDialog';
@@ -24,6 +24,7 @@ interface SchedulePanelProps {
   channels: Record<string, Channel>;
   engineOnline: boolean;
   syncingSchedule: boolean;
+  lastScheduleSyncAt?: string | null;
   showTimezoneInHeader?: boolean;
   nestedBackCloseRef?: React.MutableRefObject<(() => boolean) | null>;
   onCloseSheet?: () => void;
@@ -57,6 +58,7 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
   channels,
   engineOnline,
   syncingSchedule,
+  lastScheduleSyncAt,
   showTimezoneInHeader = false,
   nestedBackCloseRef,
   onCloseSheet,
@@ -182,7 +184,11 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
             onClick={onSyncSchedule}
             disabled={syncingSchedule}
             aria-label="ซิงค์ตารางแข่ง"
-            title="ซิงค์ตารางแข่ง (7 วัน)"
+            title={
+              lastScheduleSyncAt
+                ? `ซิงค์ตารางแข่ง (อัปเดตล่าสุด ${formatTimeICT(lastScheduleSyncAt)} ICT)`
+                : 'ซิงค์ตารางแข่ง (7 วัน)'
+            }
           >
             <RefreshCw className={cn('h-3.5 w-3.5', syncingSchedule && 'animate-spin')} />
           </Button>

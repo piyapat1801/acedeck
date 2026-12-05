@@ -2,7 +2,7 @@
 
 import { Router } from 'express';
 import { asyncHandler } from '../middleware/security.mjs';
-import { fetchAllSchedules, linkEventsToChannels } from '../schedule-fetcher.mjs';
+import { fetchAllSchedules, mergeSyncedSchedule } from '../schedule-fetcher.mjs';
 import { loadStore, saveStore } from '../store.mjs';
 
 export const scheduleRouter = Router();
@@ -13,17 +13,11 @@ scheduleRouter.post('/api/schedule/sync', asyncHandler(async (req, res) => {
   const { events: autoEvents, feedResults } = await fetchAllSchedules(initialStore.channels);
 
   const latestStore = loadStore();
-  const linkedAutoEvents = linkEventsToChannels(autoEvents, latestStore.channels);
-
-  // Preserve manual events (never wipe user-created items)
-  const manualEvents = (latestStore.schedule || []).filter(
-    ev => ev.origin !== 'auto' && !String(ev.id || '').startsWith('auto-')
-  );
-  const merged = [...manualEvents, ...linkedAutoEvents].sort(
-    (a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime()
-  );
+  const merged = mergeSyncedSchedule(latestStore.schedule, autoEvents, latestStore.channels);
+  const syncedAt = new Date().toISOString();
 
   latestStore.schedule = merged;
+  latestStore.lastScheduleSyncAt = syncedAt;
   saveStore(latestStore);
-  res.json({ events: merged, feedResults });
+  res.json({ events: merged, feedResults, lastScheduleSyncAt: syncedAt });
 }));

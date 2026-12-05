@@ -19,6 +19,8 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
+import { AceDeckPlayer, isNativeAndroid } from '@/native/platform';
+import type { InstalledPlayersInfo } from '@/native/platform';
 
 interface SettingsDialogProps {
   open: boolean;
@@ -64,6 +66,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [applyingBuffer, setApplyingBuffer] = useState(false);
   const [bufferStatusMsg, setBufferStatusMsg] = useState<string | null>(null);
   const [bufferStatusTone, setBufferStatusTone] = useState<'success' | 'error'>('success');
+  const [installedPlayers, setInstalledPlayers] = useState<InstalledPlayersInfo | null>(null);
+  const nativeAndroid = isNativeAndroid();
 
   // Sync draft whenever dialog opens so Escape/Cancel cleanly discards unsaved edits
   useEffect(() => {
@@ -102,6 +106,21 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       active = false;
     };
   }, [open, engine.online]);
+
+  useEffect(() => {
+    if (!open || !nativeAndroid) return;
+    let active = true;
+    AceDeckPlayer.checkInstalledPlayers()
+      .then(info => {
+        if (active) setInstalledPlayers(info);
+      })
+      .catch(() => {
+        if (active) setInstalledPlayers(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, nativeAndroid]);
 
   const handleApplyRecommendedBuffer = async () => {
     setApplyingBuffer(true);
@@ -251,9 +270,19 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     onChange={e => setPreferredPlayer(e.target.value as PreferredPlayer)}
                     className="h-9 w-full rounded-md border border-input bg-card px-2.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
-                    <option value="auto">อัตโนมัติ (ค่าเริ่มต้น Engine)</option>
-                    <option value="aceplayer">Ace Player HD</option>
-                    <option value="vlc">VLC Media Player</option>
+                    {nativeAndroid ? (
+                      <>
+                        <option value="vlc">VLC Media Player (แนะนำ — ไม่ติด Pro)</option>
+                        <option value="auto">อัตโนมัติ (ใช้ VLC เป็นหลัก)</option>
+                        <option value="aceplayer">Ace Stream Player (อาจติดสิทธิ์ Pro)</option>
+                      </>
+                    ) : (
+                      <>
+                        <option value="auto">อัตโนมัติ (ค่าเริ่มต้น Engine)</option>
+                        <option value="aceplayer">Ace Player HD</option>
+                        <option value="vlc">VLC Media Player</option>
+                      </>
+                    )}
                   </select>
                 </div>
 
@@ -273,6 +302,24 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   </select>
                 </div>
               </div>
+
+              {nativeAndroid && (
+                <div className="rounded-md border border-border bg-background/60 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+                  <div className="flex flex-wrap items-center gap-2 font-medium text-foreground">
+                    <span>แอปบนแท็บเล็ต:</span>
+                    <span className={installedPlayers?.vlc ? 'text-emerald-400' : 'text-amber-400'}>
+                      {installedPlayers?.vlc ? 'VLC พร้อมใช้งาน' : 'ยังไม่พบ VLC'}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className={installedPlayers?.aceStream ? 'text-emerald-400' : 'text-amber-400'}>
+                      {installedPlayers?.aceStream ? 'พบ Ace Stream Engine' : 'ยังไม่พบ Ace Stream'}
+                    </span>
+                  </div>
+                  <p className="mt-1">
+                    หาก Ace Stream Engine บนแท็บเล็ตติดสิทธิ์ Premium สามารถเปลี่ยน Host ด้านบนเป็น IP ของ PC ใน Wi-Fi เดียวกัน (เช่น <span className="font-mono text-foreground">192.168.1.x</span> พอร์ต <span className="font-mono text-foreground">6878</span>) เพื่อส่งสตรีมเข้า VLC บนแท็บเล็ตได้ไม่จำกัด
+                  </p>
+                </div>
+              )}
 
               <div className="space-y-1.5">
                 <Label htmlFor="settings-autosync">ซิงค์แหล่งข้อมูลอัตโนมัติเมื่อเปิดแอป</Label>

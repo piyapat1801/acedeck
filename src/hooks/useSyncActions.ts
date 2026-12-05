@@ -35,6 +35,7 @@ export function useSyncActions({
   const [findingBackupsKey, setFindingBackupsKey] = useState<string | null>(null);
   const syncingRef = useRef(false);
   const syncingOneRef = useRef(false);
+  const syncingScheduleRef = useRef(false);
   const findingBackupsRef = useRef<string | null>(null);
 
   /* ── Sync All (with Local Engine enrichment & dead-link auto-prune feedback) ── */
@@ -70,6 +71,28 @@ export function useSyncActions({
         }
         const suffix = extras.length > 0 ? ` · ${extras.join(' · ')}` : '';
         notify(`ซิงค์เสร็จสิ้น (${okCount}/${data.results.length} แหล่งข้อมูล${suffix})`, 'info');
+      }
+
+      // Also refresh live sports schedule silently against the newly synced channel library
+      if (!syncingScheduleRef.current) {
+        syncingScheduleRef.current = true;
+        setSyncingSchedule(true);
+        try {
+          const schedData = await syncSchedule();
+          if (Array.isArray(schedData.events)) {
+            skipNextSave();
+            dispatch({
+              type: 'SET_SCHEDULE',
+              schedule: schedData.events,
+              lastScheduleSyncAt: schedData.lastScheduleSyncAt,
+            });
+          }
+        } catch {
+          // Keep source sync outcome intact even if schedule APIs are temporarily unreachable
+        } finally {
+          syncingScheduleRef.current = false;
+          setSyncingSchedule(false);
+        }
       }
     } catch {
       notify('ซิงค์แหล่งข้อมูลไม่สำเร็จ กรุณาลองใหม่', 'error');
@@ -121,33 +144,49 @@ export function useSyncActions({
   );
 
   /* ── Sync Live Sports Schedule ── */
-  const handleSyncSchedule = useCallback(async () => {
-    setSyncingSchedule(true);
-    try {
-      await flushStoreNow();
-      const data = await syncSchedule();
-      if (!Array.isArray(data.events)) {
-        notify('รูปแบบข้อมูลตารางแข่งไม่ถูกต้อง', 'error');
+  const handleSyncSchedule = useCallback(
+    async (options?: { silent?: boolean }) => {
+      const silent = Boolean(options?.silent);
+      if (syncingScheduleRef.current) {
+        if (!silent) notify('กำลังอัปเดตตารางแข่งอยู่ กรุณารอสักครู่', 'info');
         return;
       }
-      skipNextSave();
-      dispatch({ type: 'SET_SCHEDULE', schedule: data.events });
-      if (
-        Array.isArray(data.feedResults) &&
-        data.feedResults.length > 0 &&
-        data.feedResults.every(f => f.status !== 'ok') &&
-        data.events.length === 0
-      ) {
-        notify('ดึงตารางแข่งไม่สำเร็จ (ไม่สามารถเชื่อมต่อแหล่งตารางแข่งได้)', 'error');
-      } else {
-        notify(`อัปเดตตารางแข่งแล้ว (${data.events.length} รายการ)`, 'info');
+      syncingScheduleRef.current = true;
+      setSyncingSchedule(true);
+      try {
+        await flushStoreNow();
+        const data = await syncSchedule();
+        if (!Array.isArray(data.events)) {
+          if (!silent) notify('รูปแบบข้อมูลตารางแข่งไม่ถูกต้อง', 'error');
+          return;
+        }
+        skipNextSave();
+        dispatch({
+          type: 'SET_SCHEDULE',
+          schedule: data.events,
+          lastScheduleSyncAt: data.lastScheduleSyncAt,
+        });
+        if (!silent) {
+          if (
+            Array.isArray(data.feedResults) &&
+            data.feedResults.length > 0 &&
+            data.feedResults.every(f => f.status !== 'ok') &&
+            data.events.length === 0
+          ) {
+            notify('ดึงตารางแข่งไม่สำเร็จ (ไม่สามารถเชื่อมต่อแหล่งตารางแข่งได้)', 'error');
+          } else {
+            notify(`อัปเดตตารางแข่งแล้ว (${data.events.length} รายการ)`, 'info');
+          }
+        }
+      } catch {
+        if (!silent) notify('ดึงตารางแข่งไม่สำเร็จ กรุณาลองใหม่', 'error');
+      } finally {
+        syncingScheduleRef.current = false;
+        setSyncingSchedule(false);
       }
-    } catch {
-      notify('ดึงตารางแข่งไม่สำเร็จ กรุณาลองใหม่', 'error');
-    } finally {
-      setSyncingSchedule(false);
-    }
-  }, [dispatch, flushStoreNow, notify, skipNextSave]);
+    },
+    [dispatch, flushStoreNow, notify, skipNextSave]
+  );
 
   /* ── Purge Junk Channels from Store ── */
   const handlePurgeJunk = useCallback(async () => {

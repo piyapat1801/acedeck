@@ -188,6 +188,73 @@ const App: React.FC = () => {
     }
   }, [isLoadingStore, loadError, handleSyncAll]);
 
+  // Non-blocking Schedule Auto-Sync on startup & adaptive live refresh (2.5m when live/imminent, 15m idle)
+  const scheduleStartupSyncRef = useRef(false);
+  const lastScheduleAutoAttemptRef = useRef(0);
+
+  const shouldRefreshScheduleNow = useCallback((now: number, minIntervalMs: number) => {
+    const cur = storeRef.current;
+    const hasAutoHistory =
+      Boolean(cur.lastScheduleSyncAt) ||
+      cur.schedule.some(ev => ev.origin === 'auto' || String(ev.id || '').startsWith('auto-'));
+    if (!hasAutoHistory) return false;
+
+    const lastSyncedMs = cur.lastScheduleSyncAt ? Date.parse(cur.lastScheduleSyncAt) : NaN;
+    const lastAttemptMs = lastScheduleAutoAttemptRef.current;
+    const newestMs = Math.max(Number.isFinite(lastSyncedMs) ? lastSyncedMs : 0, lastAttemptMs);
+    return now - newestMs >= minIntervalMs;
+  }, []);
+
+  const hasActiveOrImminentMatch = useCallback((now: number) => {
+    const imminentWindowMs = 20 * 60 * 1000;
+    return storeRef.current.schedule.some(ev => {
+      if (isEventLive(ev, now)) return true;
+      if (ev.status === 'live') return true; // stale live snapshot needing fresh FT/score update
+      if (ev.status === 'finished') return false;
+      const startMs = Date.parse(ev.startTime);
+      return Number.isFinite(startMs) && startMs >= now - 10 * 60 * 1000 && startMs <= now + imminentWindowMs;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (isLoadingStore || loadError || scheduleStartupSyncRef.current) return;
+    scheduleStartupSyncRef.current = true;
+
+    const now = Date.now();
+    const active = hasActiveOrImminentMatch(now);
+    const startupThresholdMs = active ? 2 * 60 * 1000 : 5 * 60 * 1000;
+    if (shouldRefreshScheduleNow(now, startupThresholdMs)) {
+      lastScheduleAutoAttemptRef.current = now;
+      void handleSyncSchedule({ silent: true });
+    }
+  }, [isLoadingStore, loadError, hasActiveOrImminentMatch, shouldRefreshScheduleNow, handleSyncSchedule]);
+
+  useEffect(() => {
+    if (isLoadingStore || loadError) return;
+
+    const maybeRefresh = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      const intervalMs = hasActiveOrImminentMatch(now) ? 150_000 : 900_000;
+      if (shouldRefreshScheduleNow(now, intervalMs)) {
+        lastScheduleAutoAttemptRef.current = now;
+        void handleSyncSchedule({ silent: true });
+      }
+    };
+
+    const timerId = setInterval(maybeRefresh, 60_000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        maybeRefresh();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(timerId);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isLoadingStore, loadError, hasActiveOrImminentMatch, shouldRefreshScheduleNow, handleSyncSchedule]);
+
   const {
     visibleCount,
     loadMore,
@@ -522,13 +589,30 @@ const App: React.FC = () => {
     }
   }, []);
 
+  const handleManualSyncSchedule = useCallback(() => {
+    void handleSyncSchedule();
+  }, [handleSyncSchedule]);
+
   const { liveMatchesCount, liveEventByChannel } = useMemo(() => {
     let count = 0;
     const byChannel: Record<string, ScheduleEvent> = {};
     for (const ev of store.schedule) {
       if (!isEventLive(ev, nowMs)) continue;
       count++;
-      for (const chKey of ev.linkedChannels || []) {
+      // Only attach red LIVE banners to ChannelCards for confirmed or user-linked channels,
+      // never for unconfirmed league-fallback guesses.
+      const isManualEvent =
+        ev.manualLinks === true ||
+        ev.channelMatchQuality === 'manual' ||
+        ev.origin === 'manual' ||
+        ev.source === 'manual' ||
+        ev.source === 'paste';
+      const bannerKeys = isManualEvent
+        ? ev.linkedChannels || []
+        : Array.isArray(ev.confirmedChannels)
+          ? ev.confirmedChannels
+          : [];
+      for (const chKey of bannerKeys) {
         if (chKey && !Object.prototype.hasOwnProperty.call(byChannel, chKey)) {
           byChannel[chKey] = ev;
         }
@@ -724,8 +808,9 @@ const App: React.FC = () => {
                 channels={store.channels}
                 engineOnline={engine.online}
                 syncingSchedule={syncingSchedule}
+                lastScheduleSyncAt={store.lastScheduleSyncAt}
                 nestedBackCloseRef={scheduleNestedBackRef}
-                onSyncSchedule={handleSyncSchedule}
+                onSyncSchedule={handleManualSyncSchedule}
                 onAddEvent={handleAddEvent}
                 onUpdateEvent={handleUpdateEvent}
                 onRemoveEvent={handleRemoveEvent}
@@ -750,10 +835,11 @@ const App: React.FC = () => {
             channels={store.channels}
             engineOnline={engine.online}
             syncingSchedule={syncingSchedule}
+            lastScheduleSyncAt={store.lastScheduleSyncAt}
             showTimezoneInHeader
             nestedBackCloseRef={scheduleNestedBackRef}
             onCloseSheet={() => dispatch({ type: 'SHOW_SCHEDULE', show: false })}
-            onSyncSchedule={handleSyncSchedule}
+            onSyncSchedule={handleManualSyncSchedule}
             onAddEvent={handleAddEvent}
             onUpdateEvent={handleUpdateEvent}
             onRemoveEvent={handleRemoveEvent}

@@ -41,7 +41,7 @@ export type Action =
   | { type: 'UPDATE_STREAM_KIND'; channelKey: string; cidIndex: number; streamKind: 'content_id' | 'infohash' }
   | { type: 'RECORD_PLAY_FAILURE'; channelKey: string; cidIndex: number; reason?: string }
   | { type: 'SET_CHANNELS'; channels: Record<string, Channel>; unhidePresent?: boolean }
-  | { type: 'SET_SCHEDULE'; schedule: ScheduleEvent[] }
+  | { type: 'SET_SCHEDULE'; schedule: ScheduleEvent[]; lastScheduleSyncAt?: string }
   | { type: 'TOGGLE_FAVORITE'; channelKey: string }
   | { type: 'PIN_PRIMARY'; channelKey: string; cidIndex: number }
   | { type: 'PROMOTE'; channelKey: string; cidIndex: number }
@@ -131,6 +131,9 @@ export function storeReducer(state: AppState, action: Action): AppState {
       return { ...state, curationMode: action.mode };
     case 'SET_SCHEDULE':
       s.store.schedule = action.schedule;
+      if (action.lastScheduleSyncAt) {
+        s.store.lastScheduleSyncAt = action.lastScheduleSyncAt;
+      }
       return s;
     case 'SET_SEARCH':
       return { ...state, searchQuery: action.query };

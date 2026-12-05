@@ -289,7 +289,8 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
             const data = await playInEngine(
               candidate.sid.cid,
               isInfohashStream(candidate.sid) ? 'infohash' : 'content_id',
-              preferredPlayer
+              preferredPlayer,
+              ch.canonicalName
             );
             if (playRequestIdRef.current !== reqId) return true;
 
@@ -304,15 +305,16 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
               }
               setLastPlayedKey(channelKey);
               updateHlsTarget(null);
+              const playerNote = data.player ? ` ใน ${data.player}` : '';
               const metaNote =
                 typeof data.peers === 'number' && data.peers > 0
                   ? ` (${data.peers} peers)`
                   : '';
               if (attemptIdx > 0 || candidate.idx !== originalPrimaryIdx) {
                 dispatch({ type: 'PROMOTE', channelKey, cidIndex: candidate.idx });
-                notify(`เปิดช่อง ${ch.canonicalName} ด้วยลิงก์สำรองสำเร็จ${metaNote}`, 'info');
+                notify(`เปิดช่อง ${ch.canonicalName}${playerNote} ด้วยลิงก์สำรองสำเร็จ${metaNote}`, 'info');
               } else {
-                notify(`กำลังเปิดช่อง ${ch.canonicalName}${metaNote}`, 'info');
+                notify(`กำลังเปิดช่อง ${ch.canonicalName}${playerNote}${metaNote}`, 'info');
               }
               return true;
             }
@@ -430,16 +432,23 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
 
       setLastPlayedKey(channelKey);
       if (isNativeAndroid()) {
-        const res = await AceDeckPlayer.openAceStream({ cid: primary.cid }).catch(() => ({
-          ok: false,
-          error: 'ไม่สามารถเรียกแอป Ace Stream ได้',
-        }));
-        if (res.ok) {
-          notify(`กำลังเปิดช่อง ${ch.canonicalName} ใน Ace Stream`, 'info');
-          return true;
+        if (preferredPlayer === 'aceplayer') {
+          const res = await AceDeckPlayer.openAceStream({ cid: primary.cid }).catch(() => ({
+            ok: false,
+            error: 'ไม่สามารถเรียกแอป Ace Stream ได้',
+          }));
+          if (res.ok) {
+            notify(`กำลังเปิดช่อง ${ch.canonicalName} ใน Ace Stream`, 'info');
+            return true;
+          }
+          notify(
+            res.error || 'กรุณาติดตั้งและเปิดแอป Ace Stream Engine บนแท็บเล็ตก่อนเปิดช่องนี้',
+            'error'
+          );
+          return false;
         }
         notify(
-          res.error || 'กรุณาติดตั้งและเปิดแอป Ace Stream Engine บนแท็บเล็ตก่อนเปิดช่องนี้',
+          'Ace Stream Engine ออฟไลน์ — แตะปุ่ม "Engine ออฟไลน์" มุมซ้ายล่าง หรือตั้ง Host เป็น IP ของ PC เพื่อเล่นผ่าน VLC โดยไม่ติด Pro',
           'error'
         );
         return false;
@@ -615,14 +624,16 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
           const data = await playInEngine(
             item.cid,
             streamKind,
-            storeRef.current.settings.preferredPlayer
+            storeRef.current.settings.preferredPlayer,
+            displayName
           );
           if (data?.ok) {
+            const playerNote = data.player ? ` ใน ${data.player}` : '';
             const metaNote =
               typeof data.peers === 'number' && data.peers > 0
                 ? ` (${data.peers} peers)`
                 : '';
-            notify(`กำลังเปิดช่อง ${displayName}${metaNote}`, 'info');
+            notify(`กำลังเปิดช่อง ${displayName}${playerNote}${metaNote}`, 'info');
             return;
           }
           if (data?.dead) {
@@ -643,18 +654,25 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
       }
 
       if (isNativeAndroid()) {
-        const res = await AceDeckPlayer.openAceStream({ cid: item.cid }).catch(() => ({
-          ok: false,
-          error: 'ไม่สามารถเรียกแอป Ace Stream ได้',
-        }));
-        if (res.ok) {
-          notify(`กำลังเปิดช่อง ${displayName} ใน Ace Stream`, 'info');
-        } else {
-          notify(
-            res.error || 'กรุณาติดตั้งและเปิดแอป Ace Stream Engine บนแท็บเล็ตก่อนเปิดช่องนี้',
-            'error'
-          );
+        if (storeRef.current.settings.preferredPlayer === 'aceplayer') {
+          const res = await AceDeckPlayer.openAceStream({ cid: item.cid }).catch(() => ({
+            ok: false,
+            error: 'ไม่สามารถเรียกแอป Ace Stream ได้',
+          }));
+          if (res.ok) {
+            notify(`กำลังเปิดช่อง ${displayName} ใน Ace Stream`, 'info');
+          } else {
+            notify(
+              res.error || 'กรุณาติดตั้งและเปิดแอป Ace Stream Engine บนแท็บเล็ตก่อนเปิดช่องนี้',
+              'error'
+            );
+          }
+          return;
         }
+        notify(
+          'Ace Stream Engine ออฟไลน์ — แตะปุ่ม "Engine ออฟไลน์" มุมซ้ายล่าง หรือตั้ง Host เป็น IP ของ PC เพื่อเล่นผ่าน VLC โดยไม่ติด Pro',
+          'error'
+        );
         return;
       }
       if (isInfohash) {

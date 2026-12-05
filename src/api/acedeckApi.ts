@@ -91,6 +91,7 @@ export interface SyncOneResponse {
 export interface ScheduleSyncResponse {
   events?: ScheduleEvent[];
   feedResults?: { league: string; status: string; count: number; error?: string }[];
+  lastScheduleSyncAt?: string;
 }
 
 export interface CurateStoreResponse {
@@ -158,10 +159,11 @@ export async function applyEngineSettings(payload: {
 export async function playInEngine(
   cid: string,
   streamKind: 'content_id' | 'infohash',
-  preferredPlayer?: PreferredPlayer
+  preferredPlayer?: PreferredPlayer,
+  title?: string
 ): Promise<EnginePlayResponse | null> {
   if (isNativePlatform()) {
-    return (await getStandaloneBackend()).standalonePlayInEngine(cid, streamKind, preferredPlayer);
+    return (await getStandaloneBackend()).standalonePlayInEngine(cid, streamKind, preferredPlayer, title);
   }
   const res = await fetch('/api/engine/play', {
     method: 'POST',

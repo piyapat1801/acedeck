@@ -20,6 +20,7 @@ export function generateChannelKey(canonical: string, fallbackSeed?: string): st
 export function categorizeChannel(name: string, tags?: string[]): CategoryKey;
 export function hasPreferredRegion(sid: StreamID, preferredRegions?: Set<string>): boolean;
 export function isValidStreamEntry(sid: unknown): boolean;
+export function isEventTitledChannel(name: string): boolean;
 export function computeStreamRank(sid: StreamID, nowMs?: number, preferredRegions?: Set<string>): StreamRank;
 export function rankStreamIds(ids: StreamID[], options?: { nowMs?: number; preferredRegions?: Set<string> }): StreamID[];
 export function curateChannel(channel: Channel): { tier: CurationTier; curationScore: number };

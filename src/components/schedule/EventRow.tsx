@@ -3,7 +3,7 @@
 import React, { useState } from 'react';
 import { Play, Loader2, Trash2, Clock, Check, X, Pencil, Compass, Link2 } from 'lucide-react';
 import type { ScheduleEvent, Channel } from '@/types';
-import { isEventLive, formatRelativeTime } from '@/utils/parser';
+import { isEventLive, isEventFinished, formatRelativeTime } from '@/utils/parser';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
@@ -70,11 +70,25 @@ export const EventRow: React.FC<EventRowProps> = ({
   };
 
   const live = isEventLive(event, nowMs);
-  const finished = event.status === 'finished';
+  const finished = !live && isEventFinished(event, nowMs);
   const upcoming = !live && !finished && new Date(event.startTime).getTime() > nowMs;
   const validLinked = (event.linkedChannels || []).filter(k =>
     Object.prototype.hasOwnProperty.call(channels, k)
   );
+  const isManualEvent =
+    event.manualLinks === true ||
+    event.channelMatchQuality === 'manual' ||
+    event.origin === 'manual' ||
+    event.source === 'manual' ||
+    event.source === 'paste';
+  const confirmedSet = new Set(
+    isManualEvent
+      ? validLinked
+      : Array.isArray(event.confirmedChannels)
+        ? event.confirmedChannels
+        : []
+  );
+  const hasAnyConfirmed = validLinked.some(k => confirmedSet.has(k));
   const leagueOrCompetition = event.league || event.competition?.trim() || '';
   const discoverQuery = buildEventDiscoverQuery(event);
 
@@ -96,7 +110,7 @@ export const EventRow: React.FC<EventRowProps> = ({
             </Badge>
           ) : finished ? (
             <Badge variant="outline" className="px-1.5 py-0 font-mono text-[11px]">
-              {event.clockText || 'FT'}
+              {event.status === 'finished' ? (event.clockText || 'FT') : 'FT'}
             </Badge>
           ) : null}
           <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
@@ -185,59 +199,77 @@ export const EventRow: React.FC<EventRowProps> = ({
 
       {/* Linked Channels or Quick Link / Discover Actions */}
       {validLinked.length > 0 ? (
-        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-          {validLinked.map(key => {
-            const ch = channels[key];
-            if (!ch) return null;
-            const primary = ch.ids.find(i => i.isPrimary) || ch.ids[0];
-            const rating = primary?.lastProbe?.rating;
-            const score = primary?.lastProbe?.score;
-            return (
-              <button
-                key={key}
-                type="button"
-                disabled={launchingKey !== null}
-                onClick={() => void handleChannelClick(key)}
-                title={
-                  engineOnline
-                    ? `เล่นช่อง ${ch.canonicalName}`
-                    : `เปิดช่อง ${ch.canonicalName}`
-                }
-                className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-xs leading-normal text-foreground transition-colors hover:border-zinc-600 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                {launchingKey === key ? (
-                  <Loader2 className="h-3 w-3 shrink-0 animate-spin text-primary" />
-                ) : (
-                  <Play className="h-3 w-3 shrink-0 fill-current text-primary" />
-                )}
-                <span className="max-w-[140px] truncate py-0.5">{ch.canonicalName}</span>
-                {typeof score === 'number' && (
-                  <span
-                    className={cn(
-                      'font-mono text-[11px] tabular-nums',
-                      rating === 'smooth' && 'text-emerald-400',
-                      rating === 'unstable' && 'text-amber-400',
-                      rating === 'dead' && 'text-red-400',
-                      (!rating || rating === 'untested') && 'text-muted-foreground'
-                    )}
-                  >
-                    {score}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-          {onDiscover && discoverQuery.length >= 2 && (
-            <button
-              type="button"
-              onClick={() => onDiscover(discoverQuery)}
-              aria-label={`ค้นหาช่องสดสำหรับ ${event.title}`}
-              title={`ค้นหาช่องสด "${discoverQuery}"`}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-dashed border-border text-muted-foreground transition-colors hover:border-zinc-500 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <Compass className="h-3.5 w-3.5" />
-            </button>
+        <div className="mt-2.5 space-y-1.5">
+          {!hasAnyConfirmed && !isManualEvent && (
+            <div className="text-[10px] font-medium tracking-wide text-muted-foreground/80">
+              ช่องแนะนำตามลีก (ยังไม่ยืนยันช่องรายคู่)
+            </div>
           )}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {validLinked.map(key => {
+              const ch = channels[key];
+              if (!ch) return null;
+              const primary = ch.ids.find(i => i.isPrimary) || ch.ids[0];
+              const rating = primary?.lastProbe?.rating;
+              const score = primary?.lastProbe?.score;
+              const isConfirmed = confirmedSet.has(key);
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  disabled={launchingKey !== null}
+                  onClick={() => void handleChannelClick(key)}
+                  title={
+                    isConfirmed
+                      ? `${engineOnline ? 'เล่นช่อง' : 'เปิดช่อง'} ${ch.canonicalName} (${isManualEvent ? 'เชื่อมเอง' : 'ตรงรายการ'})`
+                      : `ช่องแนะนำตามลีก · ${engineOnline ? 'เล่นช่อง' : 'เปิดช่อง'} ${ch.canonicalName}`
+                  }
+                  className={cn(
+                    'inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-1 text-xs leading-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60',
+                    isConfirmed
+                      ? 'border-border bg-background text-foreground hover:border-zinc-600 hover:bg-accent'
+                      : 'border-dashed border-border/75 bg-background/50 text-muted-foreground hover:border-zinc-500 hover:bg-accent/70 hover:text-foreground'
+                  )}
+                >
+                  {launchingKey === key ? (
+                    <Loader2 className="h-3 w-3 shrink-0 animate-spin text-primary" />
+                  ) : (
+                    <Play
+                      className={cn(
+                        'h-3 w-3 shrink-0 fill-current',
+                        isConfirmed ? 'text-primary' : 'text-muted-foreground'
+                      )}
+                    />
+                  )}
+                  <span className="max-w-[140px] truncate py-0.5">{ch.canonicalName}</span>
+                  {typeof score === 'number' && (
+                    <span
+                      className={cn(
+                        'font-mono text-[11px] tabular-nums',
+                        rating === 'smooth' && 'text-emerald-400',
+                        rating === 'unstable' && 'text-amber-400',
+                        rating === 'dead' && 'text-red-400',
+                        (!rating || rating === 'untested') && 'text-muted-foreground'
+                      )}
+                    >
+                      {score}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+            {onDiscover && discoverQuery.length >= 2 && (
+              <button
+                type="button"
+                onClick={() => onDiscover(discoverQuery)}
+                aria-label={`ค้นหาช่องสดสำหรับ ${event.title}`}
+                title={`ค้นหาช่องสด "${discoverQuery}"`}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-dashed border-border text-muted-foreground transition-colors hover:border-zinc-500 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <Compass className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
         </div>
       ) : (onEdit || onDiscover) && !finished ? (
         <div className="mt-2 flex flex-wrap items-center gap-1.5">

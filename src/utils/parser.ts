@@ -161,20 +161,56 @@ export function formatRelativeTime(isoStr: string, nowMs = Date.now()): string {
   return `อีก ${days} วัน`;
 }
 
+const LIVE_OVERTIME_GRACE_MS = 45 * 60 * 1000;
+const DEFAULT_EVENT_DURATION_MS = 2.5 * 60 * 60 * 1000;
+const UPCOMING_STALE_GRACE_MS = 5 * 60 * 1000;
+
 /** Check if an event's time window overlaps `nowMs` */
 export function isOnAir(event: ScheduleEvent, nowMs = Date.now()): boolean {
   const start = new Date(event.startTime).getTime();
   if (Number.isNaN(start)) return false;
-  const end = event.endTime ? new Date(event.endTime).getTime() : start + 2 * 60 * 60 * 1000;
+  const end = event.endTime ? new Date(event.endTime).getTime() : start + DEFAULT_EVENT_DURATION_MS;
   if (Number.isNaN(end)) return false;
   return start <= nowMs && nowMs < end;
 }
 
-/** Canonical live check — respects explicit `finished` / `upcoming` statuses */
+/** Canonical live check — respects explicit 'finished', expires stale 'live' past endTime + grace,
+ *  and promotes stale 'upcoming' once past kickoff + 5m before endTime. */
 export function isEventLive(event: ScheduleEvent, nowMs = Date.now()): boolean {
-  if (event.status === 'live') return true;
-  if (event.status === 'finished' || event.status === 'upcoming') return false;
+  if (event.status === 'finished') return false;
+
+  const start = new Date(event.startTime).getTime();
+  const end = event.endTime
+    ? new Date(event.endTime).getTime()
+    : Number.isNaN(start)
+      ? NaN
+      : start + DEFAULT_EVENT_DURATION_MS;
+
+  if (event.status === 'live') {
+    if (!Number.isNaN(end) && nowMs > end + LIVE_OVERTIME_GRACE_MS) {
+      return false;
+    }
+    return true;
+  }
+
+  if (event.status === 'upcoming') {
+    if (!Number.isNaN(start) && !Number.isNaN(end)) {
+      return nowMs >= start + UPCOMING_STALE_GRACE_MS && nowMs < end;
+    }
+    return false;
+  }
+
   return isOnAir(event, nowMs);
+}
+
+/** Detect finished events including stale snapshots well past their broadcast window */
+export function isEventFinished(event: ScheduleEvent, nowMs = Date.now()): boolean {
+  if (event.status === 'finished') return true;
+  const start = new Date(event.startTime).getTime();
+  if (Number.isNaN(start)) return false;
+  const end = event.endTime ? new Date(event.endTime).getTime() : start + DEFAULT_EVENT_DURATION_MS;
+  if (Number.isNaN(end)) return false;
+  return nowMs > end + LIVE_OVERTIME_GRACE_MS;
 }
 
 /** Current calendar date (YYYY-MM-DD) in ICT (Asia/Bangkok, UTC+7) */

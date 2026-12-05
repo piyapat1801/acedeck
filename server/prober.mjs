@@ -12,12 +12,23 @@ const BLOCKED_METADATA_HOSTS = new Set([
   'metadata.goog',
 ]);
 
-function isSameOrigin(urlStr, baseOrigin) {
-  if (typeof urlStr !== 'string' || !baseOrigin) return false;
+function resolveEngineCallbackUrl(rawUrl, engineUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return null;
   try {
-    return new URL(urlStr).origin === baseOrigin;
+    const u = new URL(rawUrl);
+    const eng = new URL(engineUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (u.origin === eng.origin) return u.toString();
+    const isLoopback = u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '::1';
+    if (isLoopback && (u.port || '80') === (eng.port || '80')) {
+      u.protocol = eng.protocol;
+      u.hostname = eng.hostname;
+      u.port = eng.port;
+      return u.toString();
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -68,10 +79,6 @@ export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', dura
   }
   let commandUrl = null;
   const t0 = Date.now();
-  let engineOrigin = null;
-  try {
-    engineOrigin = new URL(engineUrl).origin;
-  } catch { }
 
   try {
     // 1. Start session with format=json.
@@ -99,8 +106,8 @@ export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', dura
 
         const foundStat = startData.stat_url ?? startData.response?.stat_url ?? null;
         const foundCmd = startData.command_url ?? startData.response?.command_url ?? null;
-        const safeStat = foundStat && isSameOrigin(foundStat, engineOrigin) ? foundStat : null;
-        const safeCmd = foundCmd && isSameOrigin(foundCmd, engineOrigin) ? foundCmd : null;
+        const safeStat = resolveEngineCallbackUrl(foundStat, engineUrl);
+        const safeCmd = resolveEngineCallbackUrl(foundCmd, engineUrl);
 
         if (!foundStat && typeof startData === 'object' && typeof startData.error === 'string' && startData.error.trim().length > 0) {
           sawEngineJsonError = true;

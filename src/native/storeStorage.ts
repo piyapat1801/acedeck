@@ -43,7 +43,7 @@ export function createDefaultStandaloneStore(): AppStore {
       enginePort: 6878,
       probeDurationSec: 10,
       autoPromote: true,
-      preferredPlayer: 'auto',
+      preferredPlayer: 'vlc',
       vlcNetworkCachingMs: 5000,
       autoSyncIntervalHours: 3,
     },
@@ -159,6 +159,8 @@ function migrateStoreIfNeeded(parsed: Record<string, unknown>): { store: AppStor
     sources: Array.isArray(parsed.sources) ? (parsed.sources as Source[]) : [],
     channels: rawChannels,
     schedule: Array.isArray(parsed.schedule) ? (parsed.schedule as AppStore['schedule']) : [],
+    lastScheduleSyncAt:
+      typeof parsed.lastScheduleSyncAt === 'string' ? parsed.lastScheduleSyncAt : null,
     hiddenChannels: sanitizeHiddenChannels(parsed.hiddenChannels),
   };
 
@@ -289,6 +291,7 @@ export async function saveStandaloneStore(store: AppStore): Promise<{ ok: boolea
     sources: store.sources,
     channels: store.channels,
     schedule: store.schedule,
+    ...(store.lastScheduleSyncAt ? { lastScheduleSyncAt: store.lastScheduleSyncAt } : {}),
     hiddenChannels: sanitizeHiddenChannels(store.hiddenChannels),
   };
 

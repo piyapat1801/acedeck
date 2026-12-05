@@ -37,7 +37,7 @@ import {
 } from '../../server/aggregator.mjs';
 import { mergeExtracted, pruneDeadStreams } from '../../server/channel-merge.mjs';
 import { probeHLSUrl, probeStream } from '../../server/prober.mjs';
-import { fetchAllSchedules, linkEventsToChannels } from '../../server/schedule-fetcher.mjs';
+import { fetchAllSchedules, linkEventsToChannels, mergeSyncedSchedule } from '../../server/schedule-fetcher.mjs';
 import {
   buildEngineUrl,
   hasOwn,
@@ -277,10 +277,35 @@ export async function standaloneApplyEngineSettings(payload: {
   }
 }
 
+function resolveEngineCallbackUrl(rawUrl: string | null | undefined, engineUrl: string): string | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  try {
+    const u = new URL(rawUrl);
+    const eng = new URL(engineUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (u.origin === eng.origin) return u.toString();
+    const isLoopback = u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '::1';
+    if (isLoopback && (u.port || '80') === (eng.port || '80')) {
+      u.protocol = eng.protocol;
+      u.hostname = eng.hostname;
+      u.port = eng.port;
+      return u.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function isPremiumGateError(msg: string): boolean {
+  return /activate\s+premium|premium\s+required|subscription|pro\s+version/i.test(msg);
+}
+
 export async function standalonePlayInEngine(
   cid: string,
   streamKind: 'content_id' | 'infohash',
-  preferredPlayer?: PreferredPlayer
+  preferredPlayer?: PreferredPlayer,
+  title?: string
 ): Promise<EnginePlayResponse> {
   if (!cid || !/^[a-fA-F0-9]{40}$/.test(cid)) {
     return { ok: false, dead: true, error: 'Invalid ID' };
@@ -291,7 +316,8 @@ export async function standalonePlayInEngine(
   const engineUrl = buildEngineUrl(engineHost, enginePort);
   const effectivePref = preferredPlayer && preferredPlayer !== 'auto'
     ? preferredPlayer
-    : store.settings.preferredPlayer || 'auto';
+    : store.settings.preferredPlayer || 'vlc';
+  const streamTitle = (title || 'AceDeck Stream').replace(/[\r\n]+/g, ' ').trim() || 'AceDeck Stream';
 
   const firstParam = streamKind === 'infohash' ? 'infohash' : 'id';
   const secondParam = firstParam === 'infohash' ? 'id' : 'infohash';
@@ -301,26 +327,59 @@ export async function standalonePlayInEngine(
   let preflightPeers = 0;
   let preflightSpeed = 0;
   let resolvedContentId: string | null = null;
+  let activePlaybackUrl: string | null = null;
+  let activeCmdUrl: string | null = null;
+  let sawPremiumGate = false;
 
   for (const p of [firstParam, secondParam] as const) {
     let cmdUrl: string | null = null;
+    let keepSessionForVlc = false;
+    const preflightPid = `pf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     try {
       const checkRes = await fetchWithTimeout(
-        `${engineUrl}/ace/getstream?${p}=${cid}&format=json`,
+        `${engineUrl}/ace/getstream?${p}=${cid}&format=json&pid=${preflightPid}`,
         {},
         8000
       );
-      if (!checkRes.ok) continue;
+      if (!checkRes.ok) {
+        const errBody = await checkRes.text().catch(() => '');
+        if (isPremiumGateError(errBody)) {
+          sawPremiumGate = true;
+          break;
+        }
+        continue;
+      }
       const checkData = (await checkRes.json().catch(() => null)) as {
+        error?: string | null;
         stat_url?: string;
         command_url?: string;
-        response?: { stat_url?: string; command_url?: string };
+        playback_url?: string;
+        response?: {
+          error?: string | null;
+          stat_url?: string;
+          command_url?: string;
+          playback_url?: string;
+        } | null;
       } | null;
+
+      const jsonErr = String(checkData?.error ?? checkData?.response?.error ?? '').trim();
+      if (jsonErr && isPremiumGateError(jsonErr)) {
+        sawPremiumGate = true;
+        break;
+      }
 
       const rawStatUrl = checkData?.stat_url ?? checkData?.response?.stat_url ?? null;
       const rawCmdUrl = checkData?.command_url ?? checkData?.response?.command_url ?? null;
-      const statUrl = rawStatUrl && isAllowedEngineUrl(rawStatUrl, engineHost) ? rawStatUrl : null;
-      cmdUrl = rawCmdUrl && isAllowedEngineUrl(rawCmdUrl, engineHost) ? rawCmdUrl : null;
+      const rawPlaybackUrl = checkData?.playback_url ?? checkData?.response?.playback_url ?? null;
+      const statUrl =
+        resolveEngineCallbackUrl(rawStatUrl, engineUrl) ||
+        (rawStatUrl && isAllowedEngineUrl(rawStatUrl, engineHost) ? rawStatUrl : null);
+      cmdUrl =
+        resolveEngineCallbackUrl(rawCmdUrl, engineUrl) ||
+        (rawCmdUrl && isAllowedEngineUrl(rawCmdUrl, engineHost) ? rawCmdUrl : null);
+      const playbackUrl =
+        resolveEngineCallbackUrl(rawPlaybackUrl, engineUrl) ||
+        (rawPlaybackUrl && isAllowedEngineUrl(rawPlaybackUrl, engineHost) ? rawPlaybackUrl : null);
       if (!statUrl) continue;
 
       workingParam = p;
@@ -340,6 +399,7 @@ export async function standalonePlayInEngine(
                   ? resp.error.trim()
                   : '';
             if (statErr) {
+              if (isPremiumGateError(statErr)) sawPremiumGate = true;
               sawStatError = true;
               break;
             }
@@ -376,7 +436,14 @@ export async function standalonePlayInEngine(
         preflightHealthy = true;
       }
 
-      if (preflightHealthy && p === 'infohash') {
+      if (preflightHealthy && effectivePref !== 'aceplayer' && playbackUrl) {
+        // Hand the ALREADY-WARMED single session directly to VLC instead of stopping & opening a 2nd session
+        keepSessionForVlc = true;
+        activePlaybackUrl = playbackUrl;
+        activeCmdUrl = cmdUrl;
+      }
+
+      if (preflightHealthy && p === 'infohash' && effectivePref === 'aceplayer') {
         try {
           const gcRes = await fetchWithTimeout(
             `${engineUrl}/server/api?api_version=3&method=get_content_id&infohash=${cid}`,
@@ -400,10 +467,20 @@ export async function standalonePlayInEngine(
     } catch {
       // Try next param
     } finally {
-      if (cmdUrl) {
+      if (cmdUrl && !keepSessionForVlc) {
         await fetchWithTimeout(`${cmdUrl}?method=stop`, {}, 1500).catch(() => {});
       }
     }
+  }
+
+  if (sawPremiumGate) {
+    return {
+      ok: false,
+      dead: false,
+      reason: 'premium_required',
+      error:
+        'Ace Stream Engine บนแท็บเล็ตติดสิทธิ์ Premium — ตั้งค่า Host เป็น IP ของ PC ใน Wi-Fi เดียวกัน (เช่น 192.168.1.x:6878) เพื่อดูผ่าน VLC ได้ไม่จำกัด',
+    };
   }
 
   if (!workingParam) {
@@ -427,60 +504,52 @@ export async function standalonePlayInEngine(
   }
 
   const effectiveCid = workingParam === 'infohash' && resolvedContentId ? resolvedContentId : cid;
-  const httpStreamUrl = `${engineUrl}/ace/getstream?${workingParam}=${cid}`;
+  const httpStreamUrl =
+    activePlaybackUrl ||
+    `${engineUrl}/ace/getstream?${workingParam}=${cid}&pid=vlc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
   // Android native launch strategy:
-  // - If user explicitly chose VLC -> open local HTTP stream URL directly in VLC/MX Player
-  // - Otherwise -> try acestream:// intent first (when content_id available), then fallback to HTTP video/* intent
-  if (effectivePref === 'vlc') {
-    const res = await AceDeckPlayer.openExternalPlayer({
-      url: httpStreamUrl,
-      mimeType: 'video/*',
-      preferredPlayer: 'vlc',
-    });
-    if (res.ok) {
-      return {
-        ok: true,
-        player: res.launched || 'VLC',
-        resolvedAs: workingParam === 'infohash' ? 'infohash' : 'content_id',
-        peers: preflightPeers,
-        speedKbps: preflightSpeed,
-      };
-    }
-    return { ok: false, error: res.error || 'ไม่สามารถเปิดแอปเล่นวิดีโอได้' };
-  }
-
-  if (workingParam === 'id' || resolvedContentId) {
-    const aceRes = await AceDeckPlayer.openAceStream({ cid: effectiveCid });
-    if (aceRes.ok) {
-      return {
-        ok: true,
-        player: aceRes.launched || 'Ace Stream',
-        resolvedAs: workingParam === 'infohash' ? 'infohash' : 'content_id',
-        peers: preflightPeers,
-        speedKbps: preflightSpeed,
-      };
+  // - Default ('vlc' or 'auto') -> launch VLC directly with the warmed playback_url (single session, avoids Ace Stream Pro player limits)
+  // - Only if user explicitly chose 'aceplayer' -> try acestream:// intent first, then fallback to external player
+  if (effectivePref === 'aceplayer') {
+    if (workingParam === 'id' || resolvedContentId) {
+      const aceRes = await AceDeckPlayer.openAceStream({ cid: effectiveCid });
+      if (aceRes.ok) {
+        return {
+          ok: true,
+          player: aceRes.launched || 'Ace Stream',
+          resolvedAs: workingParam === 'infohash' ? 'infohash' : 'content_id',
+          peers: preflightPeers,
+          speedKbps: preflightSpeed,
+        };
+      }
     }
   }
 
-  const extRes = await AceDeckPlayer.openExternalPlayer({
+  const vlcRes = await AceDeckPlayer.openExternalPlayer({
     url: httpStreamUrl,
+    title: streamTitle,
     mimeType: 'video/*',
-    preferredPlayer: 'auto',
+    preferredPlayer: 'vlc',
   });
-  if (extRes.ok) {
+  if (vlcRes.ok) {
     return {
       ok: true,
-      player: extRes.launched || 'External Player',
+      player: vlcRes.launched || 'VLC',
       resolvedAs: workingParam === 'infohash' ? 'infohash' : 'content_id',
       peers: preflightPeers,
       speedKbps: preflightSpeed,
     };
   }
 
+  // Clean up kept session if VLC failed to launch
+  if (activeCmdUrl) {
+    await fetchWithTimeout(`${activeCmdUrl}?method=stop`, {}, 1500).catch(() => {});
+  }
+
   return {
     ok: false,
-    error: extRes.error || 'กรุณาติดตั้งแอป Ace Stream หรือ VLC บนแท็บเล็ต',
+    error: vlcRes.error || 'ไม่พบแอป VLC บนแท็บเล็ต กรุณาติดตั้ง VLC for Android',
   };
 }
 
@@ -647,17 +716,15 @@ export async function standaloneSyncSchedule(): Promise<ScheduleSyncResponse> {
   const { events: autoEvents, feedResults } = await fetchAllSchedules(initialStore.channels);
 
   const latestStore = await loadStandaloneStore();
-  const linkedAutoEvents = linkEventsToChannels(autoEvents, latestStore.channels);
+  const merged = mergeSyncedSchedule(latestStore.schedule, autoEvents, latestStore.channels);
+  const syncedAt = new Date().toISOString();
 
-  const manualEvents = (latestStore.schedule || []).filter(
-    ev => ev.origin !== 'auto' && !String(ev.id || '').startsWith('auto-')
-  );
-  const merged = [...manualEvents, ...linkedAutoEvents].sort(
-    (a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime()
-  );
-
-  await saveStandaloneStore({ ...latestStore, schedule: merged });
-  return { events: merged, feedResults };
+  await saveStandaloneStore({
+    ...latestStore,
+    schedule: merged,
+    lastScheduleSyncAt: syncedAt,
+  });
+  return { events: merged, feedResults, lastScheduleSyncAt: syncedAt };
 }
 
 /* ── Live Discover & Find More Backups ── */

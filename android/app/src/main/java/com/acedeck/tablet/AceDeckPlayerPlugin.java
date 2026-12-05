@@ -152,12 +152,14 @@ public class AceDeckPlayerPlugin extends Plugin {
         String preferredPlayer = call.getString("preferredPlayer", "auto");
         Uri uri = Uri.parse(url);
 
-        // 1. If VLC is preferred and installed, launch VLC directly
-        if ("vlc".equalsIgnoreCase(preferredPlayer) && isPackageInstalled(VLC_PACKAGE)) {
+        // 1. Prefer VLC directly whenever preferredPlayer is "vlc" or "auto" (avoids Ace Stream Pro paywall)
+        boolean preferVlc = "vlc".equalsIgnoreCase(preferredPlayer) || "auto".equalsIgnoreCase(preferredPlayer);
+        if (preferVlc && isPackageInstalled(VLC_PACKAGE)) {
             Intent vlcIntent = new Intent(Intent.ACTION_VIEW);
             vlcIntent.setDataAndType(uri, mimeType);
             vlcIntent.setPackage(VLC_PACKAGE);
             vlcIntent.putExtra("title", title);
+            vlcIntent.putExtra("from_start", true);
             vlcIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             try {
                 getContext().startActivity(vlcIntent);

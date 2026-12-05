@@ -117,6 +117,9 @@ export interface ScheduleEvent {
   clockText?: string;
   broadcastHints?: string[];
   linkedChannels: string[];
+  confirmedChannels?: string[];
+  channelMatchQuality?: 'manual' | 'confirmed' | 'suggested';
+  manualLinks?: boolean;
   source: 'manual' | 'epg' | 'paste';
   origin?: 'auto' | 'manual';
 }
@@ -139,6 +142,7 @@ export interface AppStore {
   sources: Source[];
   channels: Record<string, Channel>;
   schedule: ScheduleEvent[];
+  lastScheduleSyncAt?: string | null;
   hiddenChannels?: Record<string, string>;
 }
 

@@ -9,3 +9,9 @@ export function linkEventsToChannels(
   events: ScheduleEvent[],
   channels: Record<string, Channel>
 ): ScheduleEvent[];
+
+export function mergeSyncedSchedule(
+  existingSchedule: ScheduleEvent[],
+  freshAutoEvents: ScheduleEvent[],
+  channels: Record<string, Channel>
+): ScheduleEvent[];

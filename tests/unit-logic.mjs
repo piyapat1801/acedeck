@@ -16,10 +16,11 @@ import {
   curateChannel,
   rankStreamIds,
   isValidStreamEntry,
+  isEventTitledChannel,
 } from '../shared/channel-rules.mjs';
 import { parseM3UText, extractFromHTMLText, buildKeywordQueryUrl } from '../server/aggregator.mjs';
 import { calculateScore, probeStream, probeHLSUrl } from '../server/prober.mjs';
-import { linkEventsToChannels } from '../server/schedule-fetcher.mjs';
+import { linkEventsToChannels, mergeSyncedSchedule } from '../server/schedule-fetcher.mjs';
 import {
   mergeExtracted,
   crossPollinateLogos,
@@ -1171,6 +1172,138 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
         assert.equal(segmentCalls, 1);
       }
     );
+  });
+
+  test('Schedule Matcher Hardening: prevents cross-sport/substring mismatches, prioritizes flagships, and matches exact event streams', () => {
+    // Event-titled daily streams demote to Tier B so they stay out of S+A permanent TV grid
+    assert.equal(isEventTitledChannel('3h00 Juventus vs Sassuolo 5 DAZN 1'), true);
+    assert.equal(isEventTitledChannel('DAZN 1'), false);
+    assert.equal(curateChannel({ canonicalName: '3h00 Juventus vs Sassuolo 5 DAZN 1', ids: [] }).tier, 'B');
+    assert.equal(curateChannel({ canonicalName: 'DAZN 1', ids: [] }).tier, 'S');
+
+    const channels = {
+      'juve-sassuolo': { canonicalName: '3h00 Juventus vs Sassuolo 5 DAZN 1', category: 'football', tier: 'B', curationScore: 30, ids: [{ cid: '1'.repeat(40), isPrimary: true }] },
+      'che-liv-dazn': { canonicalName: '19h30 CHELSEA vs LIVERPOOL 3 DAZN 1', category: 'football', tier: 'B', curationScore: 35, ids: [{ cid: '2'.repeat(40), isPrimary: true }] },
+      'paramount-ufc': { canonicalName: 'Paramount+ UFC', category: 'combat', tier: 'S', curationScore: 80, ids: [{ cid: '3'.repeat(40), isPrimary: true }] },
+      'cbs-golazo': { canonicalName: 'CBS Sports Golazo Network', category: 'football', tier: 'A', curationScore: 70, ids: [{ cid: '4'.repeat(40), isPrimary: true }] },
+      'nbc-lx-home': { canonicalName: 'NBC LX Home', category: 'international', tier: 'A', curationScore: 60, ids: [{ cid: '5'.repeat(40), isPrimary: true }] },
+      'dazn-laliga': { canonicalName: 'DAZN LaLiga', category: 'football', tier: 'S', curationScore: 100, ids: [{ cid: '6'.repeat(40), isPrimary: true }] },
+      'dazn-baloncesto': { canonicalName: 'DAZN Baloncesto', category: 'sports', tier: 'S', curationScore: 95, ids: [{ cid: '7'.repeat(40), isPrimary: true }] },
+      'dazn-1': { canonicalName: 'DAZN 1', category: 'football', tier: 'S', curationScore: 90, ids: [{ cid: '8'.repeat(40), isPrimary: true }] },
+      'tnt-3': { canonicalName: 'TNT Sports 3', category: 'football', tier: 'S', curationScore: 100, ids: [{ cid: '9'.repeat(40), isPrimary: true, lastProbe: { rating: 'smooth', score: 90 } }] },
+      'tnt-1': { canonicalName: 'TNT Sports 1', category: 'football', tier: 'S', curationScore: 95, ids: [{ cid: 'a'.repeat(40), isPrimary: true }] },
+      'bt-espn': { canonicalName: 'BT Sport / ESPN', category: 'football', tier: 'S', curationScore: 100, ids: [{ cid: 'b'.repeat(40), isPrimary: true }] },
+      'espn': { canonicalName: 'ESPN', category: 'sports', tier: 'A', curationScore: 80, ids: [{ cid: 'c'.repeat(40), isPrimary: true }] },
+      'nba-tv': { canonicalName: 'NBA TV', category: 'sports', tier: 'A', curationScore: 75, ids: [{ cid: 'd'.repeat(40), isPrimary: true }] },
+      'golf-ch': { canonicalName: 'Golf Channel', category: 'sports', tier: 'A', curationScore: 75, ids: [{ cid: 'e'.repeat(40), isPrimary: true }] },
+      'sky-nfl': { canonicalName: 'Sky Sports NFL', category: 'sports', tier: 'A', curationScore: 75, ids: [{ cid: 'f'.repeat(40), isPrimary: true }] },
+      'sky-pl': { canonicalName: 'Sky Sports Premier League', category: 'football', tier: 'S', curationScore: 95, ids: [{ cid: '0'.repeat(40), isPrimary: true }] },
+    };
+
+    const events = [
+      { id: 'auto-nba-1', title: 'Mavericks vs Spurs', league: 'NBA', origin: 'auto', broadcastHints: ['Prime Video', 'DAZN SAS'], linkedChannels: [] },
+      { id: 'auto-seriea-1', title: 'Monza vs Como', league: 'SerieA', origin: 'auto', broadcastHints: ['Paramount+'], linkedChannels: [] },
+      { id: 'auto-nfl-1', title: 'Falcons vs Lions', league: 'NFL', origin: 'auto', broadcastHints: ['CBS'], linkedChannels: [] },
+      { id: 'auto-golf-1', title: 'Hero World Challenge', league: 'Golf', origin: 'auto', broadcastHints: ['NBC', 'Golf Chnl'], linkedChannels: [] },
+      { id: 'auto-bundes-1', title: 'Union Berlin vs Hamburg', league: 'Bundesliga', origin: 'auto', broadcastHints: ['Fandango'], linkedChannels: [] },
+      { id: 'auto-epl-1', title: 'Chelsea vs Liverpool', league: 'EPL', origin: 'auto', broadcastHints: ['Peacock'], linkedChannels: [] },
+      { id: 'auto-epl-2', title: 'Chelsea vs C Palace', league: 'EPL', origin: 'auto', broadcastHints: ['Peacock'], linkedChannels: [] },
+    ];
+
+    const linked = linkEventsToChannels(events, channels);
+    const byId = Object.fromEntries(linked.map(e => [e.id, e]));
+
+    // NBA: never matches Juventus vs Sassuolo or TNT Sports 3 or BT Sport / ESPN
+    assert.equal(byId['auto-nba-1'].linkedChannels.includes('juve-sassuolo'), false);
+    assert.equal(byId['auto-nba-1'].linkedChannels.includes('tnt-3'), false);
+    assert.equal(byId['auto-nba-1'].linkedChannels.includes('bt-espn'), false);
+    assert.ok(byId['auto-nba-1'].linkedChannels.includes('nba-tv'));
+    assert.ok(byId['auto-nba-1'].linkedChannels.includes('espn'));
+    assert.equal(byId['auto-nba-1'].channelMatchQuality, 'suggested');
+    assert.deepEqual(byId['auto-nba-1'].confirmedChannels, []);
+
+    // Serie A: Paramount+ must NEVER match Paramount+ UFC; TNT Sports 1 beats TNT Sports 3; DAZN 1 beats DAZN LaLiga/Baloncesto
+    assert.equal(byId['auto-seriea-1'].linkedChannels.includes('paramount-ufc'), false);
+    assert.equal(byId['auto-seriea-1'].linkedChannels[0], 'tnt-1');
+    assert.ok(byId['auto-seriea-1'].linkedChannels.includes('dazn-1'));
+    assert.equal(byId['auto-seriea-1'].linkedChannels.includes('dazn-baloncesto'), false);
+
+    // NFL: CBS must NEVER match CBS Sports Golazo Network (soccer-only)
+    assert.equal(byId['auto-nfl-1'].linkedChannels.includes('cbs-golazo'), false);
+    assert.ok(byId['auto-nfl-1'].linkedChannels.includes('sky-nfl'));
+
+    // Golf: NBC must NEVER match NBC LX Home; Golf Chnl confirms Golf Channel
+    assert.equal(byId['auto-golf-1'].linkedChannels.includes('nbc-lx-home'), false);
+    assert.deepEqual(byId['auto-golf-1'].confirmedChannels, ['golf-ch']);
+    assert.equal(byId['auto-golf-1'].channelMatchQuality, 'confirmed');
+
+    // Bundesliga: DAZN must match DAZN 1 (NOT DAZN LaLiga or DAZN Baloncesto) and ESPN beats BT Sport / ESPN
+    assert.equal(byId['auto-bundes-1'].linkedChannels.includes('dazn-laliga'), false);
+    assert.equal(byId['auto-bundes-1'].linkedChannels.includes('dazn-baloncesto'), false);
+    assert.ok(byId['auto-bundes-1'].linkedChannels.includes('dazn-1'));
+    assert.ok(byId['auto-bundes-1'].linkedChannels.includes('espn'));
+    assert.equal(byId['auto-bundes-1'].linkedChannels.includes('bt-espn'), false);
+
+    // Exact match-specific stream matches Chelsea vs Liverpool (confirmed), NOT Chelsea vs C Palace
+    assert.deepEqual(byId['auto-epl-1'].confirmedChannels, ['che-liv-dazn']);
+    assert.equal(byId['auto-epl-1'].channelMatchQuality, 'confirmed');
+    assert.equal(byId['auto-epl-2'].linkedChannels.includes('che-liv-dazn'), false);
+    assert.equal(byId['auto-epl-2'].channelMatchQuality, 'suggested');
+    assert.deepEqual(byId['auto-epl-2'].confirmedChannels, []);
+  });
+
+  test('mergeSyncedSchedule preserves manual events and user-edited channel links on auto events while updating scores', () => {
+    const channels = {
+      'sky-pl': { canonicalName: 'Sky Sports Premier League', category: 'football', tier: 'S', curationScore: 95, ids: [{ cid: '1'.repeat(40), isPrimary: true }] },
+      'bein-1': { canonicalName: 'beIN SPORTS 1', category: 'bein', tier: 'S', curationScore: 90, ids: [{ cid: '2'.repeat(40), isPrimary: true }] },
+    };
+    const existing = [
+      { id: 'manual-1', title: 'My Custom Match', startTime: '2026-12-05T14:00:00Z', linkedChannels: ['bein-1'], source: 'manual', origin: 'manual' },
+      { id: 'auto-epl-99', title: 'Chelsea vs Liverpool', league: 'EPL', startTime: '2026-12-05T12:30:00Z', status: 'live', clockText: "18'", linkedChannels: ['bein-1'], manualLinks: true, origin: 'auto', source: 'epg' },
+    ];
+    const freshAuto = [
+      { id: 'auto-epl-99', title: 'Chelsea vs Liverpool', league: 'EPL', startTime: '2026-12-05T12:30:00Z', status: 'finished', scoreText: 'CHE 1 - 2 LIV', clockText: 'FT', broadcastHints: ['Peacock'], linkedChannels: [], origin: 'auto', source: 'epg' },
+    ];
+    const merged = mergeSyncedSchedule(existing, freshAuto, channels);
+    assert.equal(merged.length, 2);
+    const updatedAuto = merged.find(e => e.id === 'auto-epl-99');
+    assert.equal(updatedAuto.status, 'finished');
+    assert.equal(updatedAuto.scoreText, 'CHE 1 - 2 LIV');
+    assert.deepEqual(updatedAuto.linkedChannels, ['bein-1']);
+    assert.deepEqual(updatedAuto.confirmedChannels, ['bein-1']);
+    assert.equal(updatedAuto.manualLinks, true);
+    assert.equal(updatedAuto.channelMatchQuality, 'manual');
+    assert.ok(merged.some(e => e.id === 'manual-1'));
+  });
+
+  test('isEventLive & isEventFinished expire stale live events past endTime+grace and promote stale upcoming events', () => {
+    const now = Date.now();
+    const staleLive = {
+      id: 'auto-epl-stale',
+      title: 'Chelsea vs Liverpool',
+      competition: 'Premier League',
+      startTime: new Date(now - 4 * 3600 * 1000).toISOString(),
+      endTime: new Date(now - 90 * 60 * 1000).toISOString(),
+      status: 'live',
+      clockText: "18'",
+      linkedChannels: [],
+      source: 'epg',
+    };
+    assert.equal(parser.isEventLive(staleLive, now), false);
+    assert.equal(parser.isEventFinished(staleLive, now), true);
+
+    const staleUpcoming = {
+      id: 'auto-epl-started',
+      title: 'Bournemouth vs Hull',
+      competition: 'Premier League',
+      startTime: new Date(now - 15 * 60 * 1000).toISOString(),
+      endTime: new Date(now + 2 * 3600 * 1000).toISOString(),
+      status: 'upcoming',
+      linkedChannels: [],
+      source: 'epg',
+    };
+    assert.equal(parser.isEventLive(staleUpcoming, now), true);
+    assert.equal(parser.isEventFinished(staleUpcoming, now), false);
   });
 
   console.log(`\nUnit tests: ${passed} passed, ${failed} failed\n`);

@@ -199,6 +199,19 @@ const NON_TARGET_SCRIPT_RE = /[\u0400-\u04FF\u0600-\u06FF\u0590-\u05FF\u4E00-\u9
 
 const SOFT_JUNK_RE = /\b(church|gospel|bible|jesus|allah|quran|islam|worship|prayer|parliament|senate|municipal|weather|traffic|webcam|cam\s*\d+|cctv|radio|fm\s*\d+|music\s*box|karaoke|promo|barker|info\s*channel)\b/i;
 
+// Ephemeral single-match stream titles (e.g. "3h00 Juventus vs Sassuolo 5 DAZN 1", "Arsenal vs Chelsea Sky Sports")
+const EVENT_MATCH_TITLE_RE = /(?:^|[\s\-–—:|])[a-zA-Z0-9\u00C0-\u024F\u0E00-\u0E7F]{2,}\s+\bvs\.?\s+[a-zA-Z0-9\u00C0-\u024F\u0E00-\u0E7F]{2,}/i;
+const EVENT_TIME_PREFIX_RE = /^\d{1,2}[h:]\d{2}\s+/i;
+
+/** Detect ephemeral match-specific stream names so they don't pollute permanent Tier S/A TV channels */
+export function isEventTitledChannel(name) {
+  const str = String(name || '').trim();
+  if (!str) return false;
+  if (EVENT_MATCH_TITLE_RE.test(str)) return true;
+  if (EVENT_TIME_PREFIX_RE.test(str) && /\b(?:vs\.?|v\.)\b/i.test(str)) return true;
+  return false;
+}
+
 const CATEGORY_RULES = [
   ['bein', /\bbein\b/i],
   ['combat', /\b(ufc|one\s*(championship|lumpinee|friday\s*fights|fc)|muay\s*thai|rws|thai\s*fight|dazn\s*boxing|boxing|top\s*rank|matchroom|pbc|wwe|aew|bellator|pfl|glory|fight\s*(network|sports|club|pass|tv|night)|combat|mma|kickboxing)\b|มวยไทย|มวย/i],
@@ -593,7 +606,11 @@ export function curateChannel(channel) {
   }
 
   let tier;
-  if (TIER_S_RE.some(re => re.test(name) || re.test(combined))) {
+  if (isEventTitledChannel(name)) {
+    // Keep match-specific daily streams as Tier B: hidden from default S+A permanent TV grid,
+    // yet preserved in library for exact team-vs-team schedule auto-linking.
+    tier = 'B';
+  } else if (TIER_S_RE.some(re => re.test(name) || re.test(combined))) {
     tier = 'S';
   } else if (TIER_A_RE.some(re => re.test(name) || re.test(combined))) {
     tier = 'A';
