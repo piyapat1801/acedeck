@@ -2,8 +2,9 @@
 
 import { useState, useEffect, useRef } from 'react';
 import type { StreamID, Settings } from '@/types';
-import { buildSingleChannelM3U, downloadM3U, isHLSStream, isInfohashStream } from '@/utils/m3u';
+import { buildSingleChannelM3U, buildStreamUrl, downloadM3U, isHLSStream, isInfohashStream } from '@/utils/m3u';
 import { playInEngine } from '@/api/acedeckApi';
+import { AceDeckPlayer, isNativeAndroid } from '@/native/platform';
 
 export function useStreamActions(
   channelName: string,
@@ -70,7 +71,35 @@ export function useStreamActions(
 
   const downloadVlcPlaylist = () => {
     if (!sid.cid && !sid.streamUrl) {
-      onNotify?.('ไม่พบลิงก์สตรีมสำหรับดาวน์โหลด .m3u', 'error');
+      onNotify?.('ไม่พบลิงก์สตรีมสำหรับเปิดใน VLC', 'error');
+      return;
+    }
+    if (isNativeAndroid()) {
+      const streamUrl = buildStreamUrl(sid, settings);
+      if (!streamUrl) {
+        onNotify?.('ไม่พบลิงก์สตรีมสำหรับเปิดใน VLC', 'error');
+        return;
+      }
+      if (!isHLS && !engineOnline) {
+        onNotify?.('กรุณาเปิดแอป Ace Stream Engine ไว้เบื้องหลังก่อนเปิดใน VLC', 'error');
+        return;
+      }
+      void AceDeckPlayer.openExternalPlayer({
+        url: streamUrl,
+        title: sid.originalName || channelName,
+        mimeType: isHLS ? 'application/x-mpegURL' : 'video/*',
+        preferredPlayer: 'vlc',
+      })
+        .then(res => {
+          if (res.ok) {
+            onNotify?.(`กำลังเปิด ${channelName} ใน ${res.launched || 'VLC'}`, 'info');
+          } else {
+            onNotify?.(res.error || 'ไม่พบแอป VLC บนแท็บเล็ต', 'error');
+          }
+        })
+        .catch(() => {
+          onNotify?.('ไม่สามารถเปิดแอป VLC ได้', 'error');
+        });
       return;
     }
     const m3u = buildSingleChannelM3U(sid.originalName || channelName, sid, settings);
@@ -150,6 +179,18 @@ export function useStreamActions(
         onNotify?.('เชื่อมต่อ Ace Stream Engine ไม่สำเร็จ', 'error');
         return;
       }
+    }
+    if (isNativeAndroid()) {
+      const res = await AceDeckPlayer.openAceStream({ cid: sid.cid }).catch(() => ({
+        ok: false,
+        error: 'ไม่สามารถเรียกแอป Ace Stream ได้',
+      }));
+      if (res.ok) {
+        onNotify?.(`กำลังเปิดช่อง ${channelName} ใน Ace Stream`, 'info');
+      } else {
+        onNotify?.(res.error || 'กรุณาติดตั้งและเปิดแอป Ace Stream บนแท็บเล็ต', 'error');
+      }
+      return;
     }
     if (isInfohash) {
       downloadVlcPlaylist();

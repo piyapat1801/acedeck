@@ -5,6 +5,8 @@ import { Download, Upload } from 'lucide-react';
 import type { AppStore } from '@/types';
 import type { NotifyFn } from '@/hooks/useToast';
 import { Button } from '@/components/ui/button';
+import { isNativeAndroid } from '@/native/platform';
+import { saveTextExport } from '@/native/saveFile';
 
 const HTTP_URL_RE = /^https?:\/\/\S+$/i;
 
@@ -25,20 +27,31 @@ export const BackupExportTab: React.FC<BackupExportTabProps> = ({
   const [importSuccess, setImportSuccess] = useState('');
   const [pendingImport, setPendingImport] = useState<AppStore | null>(null);
 
-  const exportJSON = () => {
-    const blob = new Blob([JSON.stringify(store, null, 2)], { type: 'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `acedeck-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(a.href);
+  const exportJSON = async () => {
+    const filename = `acedeck-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    const res = await saveTextExport(filename, JSON.stringify(store, null, 2), 'application/json');
+    if (isNativeAndroid()) {
+      if (res.ok) {
+        onNotify?.(
+          res.location === 'Share'
+            ? 'เปิดหน้าต่างแชร์ไฟล์สำรอง (.json) แล้ว'
+            : 'บันทึกไฟล์สำรอง (.json) ลงโฟลเดอร์ Download แล้ว',
+          'info'
+        );
+      } else {
+        onNotify?.(res.error || 'ไม่สามารถบันทึกไฟล์สำรองได้', 'error');
+      }
+      return;
+    }
     onNotify?.('ดาวน์โหลดไฟล์สำรอง (.json) แล้ว', 'info');
   };
 
   const importJSON = () => {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = '.json';
+    input.accept = '.json,application/json';
+    input.style.display = 'none';
+    input.addEventListener('cancel', () => input.remove(), { once: true });
     input.onchange = async () => {
       const file = input.files?.[0];
       if (!file) return;
@@ -100,8 +113,11 @@ export const BackupExportTab: React.FC<BackupExportTabProps> = ({
         setPendingImport(null);
         setImportSuccess('');
         setImportError('ไม่สามารถอ่านไฟล์ JSON ได้ กรุณาตรวจสอบไฟล์');
+      } finally {
+        input.remove();
       }
     };
+    document.body.appendChild(input);
     input.click();
   };
 

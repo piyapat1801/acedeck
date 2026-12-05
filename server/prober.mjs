@@ -37,13 +37,35 @@ function isBlockedMetadataUrl(urlStr) {
   }
 }
 
+function createAbortError() {
+  const err = new Error('Aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function linkExternalSignal(signal, controller) {
+  if (!signal) return () => {};
+  const onAbort = () => controller.abort();
+  if (signal.aborted) {
+    controller.abort();
+    return () => {};
+  }
+  signal.addEventListener?.('abort', onAbort, { once: true });
+  return () => {
+    signal.removeEventListener?.('abort', onAbort);
+  };
+}
+
 /**
  * Probe a single Ace Stream Content ID against the local engine.
  * - Fast-fails dead 0-peer / 0-speed streams in ~4 seconds instead of waiting full durationSec.
  * - Requires realistic HD throughput & peer counts before early-pass or rating 'smooth'.
  * - ALWAYS tears down the session in a finally block.
  */
-export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', durationSec = 10, streamKind = 'content_id') {
+export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', durationSec = 10, streamKind = 'content_id', signal = null) {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
   let commandUrl = null;
   const t0 = Date.now();
   let engineOrigin = null;
@@ -63,10 +85,11 @@ export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', dura
     let sawEngineJsonError = false;
 
     for (const param of [primaryParam, secondaryParam]) {
+      if (signal?.aborted) throw createAbortError();
       try {
         const startRes = await fetchWithTimeout(
           `${engineUrl}/ace/getstream?${param}=${cid}&format=json`,
-          {},
+          signal ? { signal } : {},
           8000
         );
         if (!startRes.ok) continue;
@@ -90,11 +113,13 @@ export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', dura
           break;
         }
       } catch (err) {
+        if (signal?.aborted) throw createAbortError();
         lastErr = err;
       }
     }
 
     if (!statUrl) {
+      if (signal?.aborted) throw createAbortError();
       if (lastErr && !commandUrl) {
         const isTimeout = lastErr?.name === 'AbortError' || lastErr?.name === 'TimeoutError';
         if (isTimeout) return makeDeadResult('timeout');
@@ -102,7 +127,7 @@ export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', dura
       if (sawEngineJsonError) {
         return makeDeadResult('unresolvable');
       }
-      return await fallbackByteProbe(cid, engineUrl, durationSec, activeParam);
+      return await fallbackByteProbe(cid, engineUrl, durationSec, activeParam, signal);
     }
 
     // 2. Poll stat_url every 1000ms with Fast-Fail and realistic HD Early-Pass
@@ -118,8 +143,9 @@ export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', dura
     let minDlSpeed = Infinity;
 
     for (let tick = 0; tick < durationSec; tick++) {
+      if (signal?.aborted) throw createAbortError();
       try {
-        const statRes = await fetchWithTimeout(statUrl, {}, 3000);
+        const statRes = await fetchWithTimeout(statUrl, signal ? { signal } : {}, 3000);
         if (!statRes.ok) {
           samples.push({ status: 'poll_error', speed_down: 0, peers: 0 });
           consecutiveError++;
@@ -184,14 +210,19 @@ export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', dura
           }
         }
       } catch {
+        if (signal?.aborted) throw createAbortError();
         samples.push({ status: 'poll_error', speed_down: 0, peers: 0 });
         consecutiveError++;
         if (consecutiveError >= 3) break;
       }
 
       if (tick < durationSec - 1) {
-        await delay(1000);
+        await delay(1000, signal);
       }
+    }
+
+    if (signal?.aborted) {
+      throw createAbortError();
     }
 
     return {
@@ -200,6 +231,9 @@ export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', dura
     };
 
   } catch (err) {
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
     const isTimeout = err?.name === 'AbortError' || err?.name === 'TimeoutError';
     return makeDeadResult(isTimeout ? 'timeout' : 'error');
   } finally {
@@ -214,6 +248,27 @@ export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', dura
   }
 }
 
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder('utf-8');
+
+function toUint8Array(chunk) {
+  if (chunk instanceof Uint8Array) return chunk;
+  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  if (typeof chunk === 'string') return utf8Encoder.encode(chunk);
+  return new Uint8Array(0);
+}
+
+function concatUint8Arrays(chunks, totalLength) {
+  const out = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 /** Read up to maxBytes from a fetch response stream safely (prevents OOM on infinite streams) */
 async function readBoundedBytes(res, controller, maxBytes) {
   if (res.body && typeof res.body[Symbol.asyncIterator] === 'function') {
@@ -222,26 +277,31 @@ async function readBoundedBytes(res, controller, maxBytes) {
     let capped = false;
     try {
       for await (const chunk of res.body) {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const buf = toUint8Array(chunk);
         const remaining = maxBytes - total;
-        if (buf.length >= remaining) {
+        if (buf.byteLength >= remaining) {
           chunks.push(buf.subarray(0, remaining));
           total += remaining;
           capped = true;
           break;
         }
         chunks.push(buf);
-        total += buf.length;
+        total += buf.byteLength;
       }
     } catch (readErr) {
       if (!capped) throw readErr;
     } finally {
       if (capped) controller.abort();
     }
-    return Buffer.concat(chunks);
+    return concatUint8Arrays(chunks, total);
+  }
+  if (typeof res.arrayBuffer === 'function') {
+    const ab = await res.arrayBuffer();
+    const bytes = new Uint8Array(ab);
+    return bytes.byteLength > maxBytes ? bytes.subarray(0, maxBytes) : bytes;
   }
   const text = (await res.text()).slice(0, maxBytes);
-  return Buffer.from(text, 'utf-8');
+  return utf8Encoder.encode(text);
 }
 
 function resolveRelativeUrl(baseUrl, candidate) {
@@ -287,7 +347,7 @@ function parseTsPsiSection(buf, off) {
  * Returns false if no complete PMT is parsed (e.g. minimal null-packet mocks or truncated multi-packet PMT).
  */
 function detectAudioOnlyInTs(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length < 188 || buf[0] !== 0x47) return false;
+  if (!(buf instanceof Uint8Array) || buf.byteLength < 188 || buf[0] !== 0x47) return false;
   let pmtPid = null;
 
   // Pass 1: Locate PMT PID from PAT (PID 0x0000) anywhere in buffer
@@ -405,15 +465,16 @@ function extractLiveEdgeSegmentUrls(mediaText, baseUrl) {
   return [segments[0]];
 }
 
-async function fetchWithSafeRedirects(initialUrl, controller, maxRedirects = 5) {
+async function fetchWithSafeRedirects(initialUrl, controller, maxRedirects = 5, extraHeaders = null) {
   let currentUrl = initialUrl;
   for (let hop = 0; hop <= maxRedirects; hop++) {
     if (isBlockedMetadataUrl(currentUrl)) {
       return { blocked: true, status: 400, finalUrl: currentUrl, res: null };
     }
+    const headers = extraHeaders ? { 'User-Agent': BROWSER_UA, ...extraHeaders } : { 'User-Agent': BROWSER_UA };
     const res = await fetch(currentUrl, {
       signal: controller.signal,
-      headers: { 'User-Agent': BROWSER_UA },
+      headers,
       redirect: 'manual',
     });
     if (res.status >= 300 && res.status < 400) {
@@ -440,12 +501,16 @@ async function fetchWithSafeRedirects(initialUrl, controller, maxRedirects = 5) 
   return { blocked: false, status: 0, finalUrl: currentUrl, res: null };
 }
 
-async function fetchBoundedText(url, timeoutMs, maxBytes) {
+async function fetchBoundedText(url, timeoutMs, maxBytes, signal = null) {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
   if (isBlockedMetadataUrl(url)) {
     return { ok: false, status: 400, blocked: true, text: '', ttfb: 0, finalUrl: url };
   }
   const t0 = Date.now();
   const controller = new AbortController();
+  const unlinkSignal = linkExternalSignal(signal, controller);
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   if (timer.unref) timer.unref();
   try {
@@ -459,22 +524,32 @@ async function fetchBoundedText(url, timeoutMs, maxBytes) {
       return { ok: false, status: res.status, text: '', ttfb, finalUrl };
     }
     const buf = await readBoundedBytes(res, controller, maxBytes);
-    return { ok: true, status: res.status, text: buf.toString('utf-8'), ttfb, finalUrl };
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+    return { ok: true, status: res.status, text: utf8Decoder.decode(buf), ttfb, finalUrl };
   } finally {
     clearTimeout(timer);
+    unlinkSignal();
   }
 }
 
-async function probeSegmentThroughput(segmentUrl) {
+async function probeSegmentThroughput(segmentUrl, signal = null) {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
   if (!segmentUrl || isBlockedMetadataUrl(segmentUrl)) {
     return { ok: false, blocked: true, status: 0, bytes: 0, speedKbps: 0, timedOut: false, audioOnlyDetected: false };
   }
   const t0 = Date.now();
   const controller = new AbortController();
+  const unlinkSignal = linkExternalSignal(signal, controller);
   const timer = setTimeout(() => controller.abort(), 5000);
   if (timer.unref) timer.unref();
   try {
-    const { blocked, status, res } = await fetchWithSafeRedirects(segmentUrl, controller, 5);
+    const { blocked, status, res } = await fetchWithSafeRedirects(segmentUrl, controller, 5, {
+      Range: `bytes=0-${HLS_SEGMENT_MAX_BYTES - 1}`,
+    });
     if (blocked || !res) {
       return { ok: false, blocked: Boolean(blocked), status: blocked ? 400 : status, bytes: 0, speedKbps: 0, timedOut: false, audioOnlyDetected: false };
     }
@@ -483,6 +558,9 @@ async function probeSegmentThroughput(segmentUrl) {
       return { ok: false, status: res.status, bytes: 0, speedKbps: 0, timedOut: false, audioOnlyDetected: false };
     }
     const buf = await readBoundedBytes(res, controller, HLS_SEGMENT_MAX_BYTES);
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
     const elapsedSec = Math.max(0.05, (Date.now() - t0) / 1000);
     const speedKbps = Math.round((buf.length / 1024) / elapsedSec);
     return {
@@ -494,10 +572,14 @@ async function probeSegmentThroughput(segmentUrl) {
       audioOnlyDetected: detectAudioOnlyInTs(buf),
     };
   } catch (err) {
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
     const timedOut = err?.name === 'AbortError' || err?.name === 'TimeoutError';
     return { ok: false, status: 0, bytes: 0, speedKbps: 0, timedOut, audioOnlyDetected: false };
   } finally {
     clearTimeout(timer);
+    unlinkSignal();
   }
 }
 
@@ -507,13 +589,16 @@ async function probeSegmentThroughput(segmentUrl) {
  * 2. Resolves master -> variant playlist if needed (trying up to 3 video variants).
  * 3. Fetches a bounded 256KB sample of live-edge segments to verify playability, video presence & throughput.
  */
-export async function probeHLSUrl(streamUrl) {
+export async function probeHLSUrl(streamUrl, signal = null) {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
   if (isBlockedMetadataUrl(streamUrl)) {
     return makeDeadResult('blocked');
   }
 
   try {
-    const manifest = await fetchBoundedText(streamUrl, 8000, HLS_MANIFEST_MAX_BYTES);
+    const manifest = await fetchBoundedText(streamUrl, 8000, HLS_MANIFEST_MAX_BYTES, signal);
     if (!manifest.ok) {
       return makeDeadResult(manifest.blocked ? 'blocked' : `HTTP ${manifest.status}`);
     }
@@ -549,9 +634,10 @@ export async function probeHLSUrl(streamUrl) {
       let lastVariantStatus = 0;
 
       for (const candidate of candidates) {
+        if (signal?.aborted) throw createAbortError();
         if (!candidate.url || isBlockedMetadataUrl(candidate.url)) continue;
         try {
-          const variant = await fetchBoundedText(candidate.url, 5000, HLS_MANIFEST_MAX_BYTES);
+          const variant = await fetchBoundedText(candidate.url, 5000, HLS_MANIFEST_MAX_BYTES, signal);
           if (variant.ok && (variant.text.includes('#EXTM3U') || variant.text.includes('#EXT-X-'))) {
             mediaText = variant.text;
             mediaBaseUrl = variant.finalUrl || candidate.url;
@@ -562,6 +648,7 @@ export async function probeHLSUrl(streamUrl) {
             lastVariantStatus = variant.status;
           }
         } catch {
+          if (signal?.aborted) throw createAbortError();
           // Try next variant candidate
         }
       }
@@ -586,7 +673,8 @@ export async function probeHLSUrl(streamUrl) {
     if (segmentUrls.length > 0) {
       let seg = null;
       for (const segmentUrl of segmentUrls) {
-        seg = await probeSegmentThroughput(segmentUrl);
+        if (signal?.aborted) throw createAbortError();
+        seg = await probeSegmentThroughput(segmentUrl, signal);
         if (seg.ok) break;
         if ([401, 403, 410, 451].includes(seg.status)) {
           return {
@@ -679,6 +767,9 @@ export async function probeHLSUrl(streamUrl) {
       testedAt: new Date().toISOString(),
     };
   } catch (err) {
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
     const isTimeout = err?.name === 'AbortError' || err?.name === 'TimeoutError';
     return makeDeadResult(isTimeout ? 'timeout' : 'error');
   }
@@ -687,8 +778,12 @@ export async function probeHLSUrl(streamUrl) {
 /**
  * Fallback: stream raw bytes, measure TTFB and throughput, stop cleanly after 512KB or timeout.
  */
-async function fallbackByteProbe(cid, engineUrl, durationSec, param = 'id') {
+async function fallbackByteProbe(cid, engineUrl, durationSec, param = 'id', signal = null) {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
   const controller = new AbortController();
+  const unlinkSignal = linkExternalSignal(signal, controller);
   const timeout = setTimeout(() => controller.abort(), durationSec * 1000);
   if (timeout.unref) timeout.unref();
   const t0 = Date.now();
@@ -754,6 +849,9 @@ async function fallbackByteProbe(cid, engineUrl, durationSec, param = 'id') {
     };
 
   } catch (err) {
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
     if (bytesReceived > 0) {
       const elapsed = (Date.now() - t0) / 1000;
       const avgSpeedKbps = elapsed > 0 ? Math.floor((bytesReceived / 1024) / elapsed) : 0;
@@ -774,6 +872,7 @@ async function fallbackByteProbe(cid, engineUrl, durationSec, param = 'id') {
     return makeDeadResult(isTimeout ? 'timeout' : 'error');
   } finally {
     clearTimeout(timeout);
+    unlinkSignal();
   }
 }
 
@@ -886,6 +985,21 @@ function makeDeadResult(finalStatus) {
   };
 }
 
-function delay(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+function delay(ms, signal = null) {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) {
+      signal.addEventListener?.('abort', onAbort, { once: true });
+    }
+  });
 }

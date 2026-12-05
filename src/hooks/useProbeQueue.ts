@@ -294,7 +294,7 @@ export function useProbeQueue({ storeRef, engineRef, dispatch, notify }: UseProb
         if (!wasCanceled) {
           const testedOk = stats.smooth + stats.unstable + stats.dead;
           if (source === 'channel-best') {
-            const chLabel = stats.channelName ? ` ${stats.channelName}` : '';
+            const chLabel = stats.channelName ? ` ${stats.channelName} ` : '';
             if (testedOk === 0 && stats.error > 0) {
               notify(`คัดลิงก์ที่ลื่นที่สุด${chLabel}ไม่สำเร็จ (${stats.error}/${stats.total} ลิงก์ผิดพลาด)`, 'error');
             } else if (stats.bestRating) {

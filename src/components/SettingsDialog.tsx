@@ -165,7 +165,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 
   return (
     <Dialog open={open} onOpenChange={next => { if (!saving) onOpenChange(next); }}>
-      <DialogContent className="max-w-md">
+      <DialogContent className="max-w-md" onOpenAutoFocus={e => e.preventDefault()}>
         <DialogHeader>
           <DialogTitle>ตั้งค่าระบบ</DialogTitle>
           <DialogDescription>

@@ -1,0 +1,11 @@
+import type { Channel, ScheduleEvent } from '../src/types';
+
+export function fetchAllSchedules(channels?: Record<string, Channel>): Promise<{
+  events: ScheduleEvent[];
+  feedResults: { league: string; status: string; count: number; error?: string }[];
+}>;
+
+export function linkEventsToChannels(
+  events: ScheduleEvent[],
+  channels: Record<string, Channel>
+): ScheduleEvent[];

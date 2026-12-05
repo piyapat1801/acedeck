@@ -370,11 +370,15 @@ export function buildKeywordQueryUrl(baseUrl, kw) {
  * Live search against the public Ace Stream search API.
  * Returns { ok: true, items } or { ok: false, items: [], error }.
  */
+function getEnv(key) {
+  return typeof process !== 'undefined' && process && process.env ? process.env[key] : undefined;
+}
+
 export async function searchAceStreamPublic(query) {
   const q = String(query || '').trim();
   if (!q) return { ok: false, items: [], error: 'Empty query' };
 
-  const baseUrl = process.env.ACEDECK_DISCOVER_API_URL || DEFAULT_DISCOVER_API_URL;
+  const baseUrl = getEnv('ACEDECK_DISCOVER_API_URL') || DEFAULT_DISCOVER_API_URL;
   try {
     const url = buildKeywordQueryUrl(baseUrl, q);
     const res = await fetchWithTimeout(
@@ -415,11 +419,11 @@ export async function searchAceStreamHtml(query) {
   if (!q) return { ok: false, items: [], error: 'Empty query', skipped: false };
 
   // Keep isolated E2E deterministic: if API URL is overridden for testing without HTML override, skip live web call
-  if (process.env.ACEDECK_DISCOVER_API_URL && !process.env.ACEDECK_DISCOVER_HTML_URL) {
+  if (getEnv('ACEDECK_DISCOVER_API_URL') && !getEnv('ACEDECK_DISCOVER_HTML_URL')) {
     return { ok: false, items: [], error: null, skipped: true };
   }
 
-  const baseUrl = process.env.ACEDECK_DISCOVER_HTML_URL || DEFAULT_DISCOVER_HTML_URL;
+  const baseUrl = getEnv('ACEDECK_DISCOVER_HTML_URL') || DEFAULT_DISCOVER_HTML_URL;
   try {
     const url = buildKeywordQueryUrl(baseUrl, q);
     const res = await fetchWithTimeout(

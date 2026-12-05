@@ -23,6 +23,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
+import { isNativeAndroid } from '@/native/platform';
 
 export interface HlsBackupOption {
   cidIndex: number;
@@ -306,9 +307,17 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
         if (!active) return;
 
         if (Hls.isSupported()) {
+          // On native Android, wrap default XHR loader with CapacitorHttp fallback for CORS-blocked IPTV streams
+          let loader = Hls.DefaultConfig.loader;
+          if (isNativeAndroid()) {
+            const { createCapacitorHlsLoader } = await import('@/native/capacitorHlsLoader');
+            if (!active) return;
+            loader = createCapacitorHlsLoader(Hls.DefaultConfig.loader);
+          }
           // Stability-tuned live buffering: liveSyncDurationCount=2 stays inside short CDN windows
           // while lowLatencyMode=false + 30s maxBuffer prevents micro-stutters on public IPTV
           hls = new Hls({
+            loader,
             enableWorker: true,
             lowLatencyMode: false,
             liveSyncDurationCount: 2,
@@ -639,7 +648,7 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
                   onClick={() => onDownloadM3U(target.title, target.streamUrl)}
                 >
                   <Download className="h-3.5 w-3.5" />
-                  <span>ดาวน์โหลด .m3u เปิดใน VLC</span>
+                  <span>{isNativeAndroid() ? 'เปิดใน VLC' : 'ดาวน์โหลด .m3u เปิดใน VLC'}</span>
                 </Button>
               </div>
             </div>
@@ -760,7 +769,7 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
                   onClick={() => onDownloadM3U(target.title, target.streamUrl)}
                 >
                   <Tv className="h-3.5 w-3.5" />
-                  <span>เปิดใน VLC (.m3u)</span>
+                  <span>{isNativeAndroid() ? 'เปิดใน VLC' : 'เปิดใน VLC (.m3u)'}</span>
                 </Button>
               )}
             </div>

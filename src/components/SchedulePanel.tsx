@@ -25,6 +25,7 @@ interface SchedulePanelProps {
   engineOnline: boolean;
   syncingSchedule: boolean;
   showTimezoneInHeader?: boolean;
+  nestedBackCloseRef?: React.MutableRefObject<(() => boolean) | null>;
   onCloseSheet?: () => void;
   onSyncSchedule: () => void;
   onAddEvent: (event: ScheduleEvent) => void;
@@ -57,6 +58,7 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
   engineOnline,
   syncingSchedule,
   showTimezoneInHeader = false,
+  nestedBackCloseRef,
   onCloseSheet,
   onSyncSchedule,
   onAddEvent,
@@ -76,6 +78,31 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
     const id = setInterval(() => setNowMs(Date.now()), 60000);
     return () => clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    if (!nestedBackCloseRef) return;
+    if (!showAddForm && !showPaste) {
+      return;
+    }
+    const handler = () => {
+      if (showAddForm) {
+        setShowAddForm(false);
+        setEditingEvent(null);
+        return true;
+      }
+      if (showPaste) {
+        setShowPaste(false);
+        return true;
+      }
+      return false;
+    };
+    nestedBackCloseRef.current = handler;
+    return () => {
+      if (nestedBackCloseRef.current === handler) {
+        nestedBackCloseRef.current = null;
+      }
+    };
+  }, [nestedBackCloseRef, showAddForm, showPaste]);
 
   const sorted = useMemo(() => {
     const filtered =
@@ -193,7 +220,7 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
       </div>
 
       {/* ── League Filter Bar (Active leagues first, 0-count leagues softened) ── */}
-      <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border px-3 py-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border px-3 py-2">
         {orderedLeagues.map(f => {
           const active = leagueFilter === f.key;
           const count = leagueCounts[f.key] || 0;

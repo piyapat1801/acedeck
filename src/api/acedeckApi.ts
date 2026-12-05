@@ -3,6 +3,7 @@
 import type {
   AppStore,
   Channel,
+  DiscoverResponse,
   DiscoverSourceSummary,
   EngineStatus,
   PreferredPlayer,
@@ -11,6 +12,15 @@ import type {
   Source,
   SyncAllResponse,
 } from '@/types';
+import { isNativePlatform } from '@/native/platform';
+
+let standalonePromise: Promise<typeof import('@/native/standaloneBackend')> | null = null;
+function getStandaloneBackend() {
+  if (!standalonePromise) {
+    standalonePromise = import('@/native/standaloneBackend');
+  }
+  return standalonePromise;
+}
 
 export type ProbeRequestPayload =
   | { streamUrl: string; protocol: 'hls' }
@@ -92,12 +102,18 @@ export interface CurateStoreResponse {
 }
 
 export async function fetchStore(): Promise<AppStore> {
+  if (isNativePlatform()) {
+    return (await getStandaloneBackend()).standaloneFetchStore();
+  }
   const res = await fetch('/api/store');
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
 
 export async function postStore(store: AppStore): Promise<Response> {
+  if (isNativePlatform()) {
+    return (await getStandaloneBackend()).standalonePostStore(store);
+  }
   return fetch('/api/store', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -106,12 +122,18 @@ export async function postStore(store: AppStore): Promise<Response> {
 }
 
 export async function fetchEngineStatus(): Promise<EngineStatus> {
+  if (isNativePlatform()) {
+    return (await getStandaloneBackend()).standaloneFetchEngineStatus();
+  }
   const res = await fetch('/api/engine/status');
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
 
 export async function fetchEngineSettings(): Promise<EngineSettingsInfo> {
+  if (isNativePlatform()) {
+    return (await getStandaloneBackend()).standaloneFetchEngineSettings();
+  }
   const res = await fetch('/api/engine/settings');
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
@@ -121,6 +143,9 @@ export async function applyEngineSettings(payload: {
   liveBufferSec: number;
   vodBufferSec?: number;
 }): Promise<ApplyEngineSettingsResponse> {
+  if (isNativePlatform()) {
+    return (await getStandaloneBackend()).standaloneApplyEngineSettings(payload);
+  }
   const res = await fetch('/api/engine/settings', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -135,6 +160,9 @@ export async function playInEngine(
   streamKind: 'content_id' | 'infohash',
   preferredPlayer?: PreferredPlayer
 ): Promise<EnginePlayResponse | null> {
+  if (isNativePlatform()) {
+    return (await getStandaloneBackend()).standalonePlayInEngine(cid, streamKind, preferredPlayer);
+  }
   const res = await fetch('/api/engine/play', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -152,6 +180,9 @@ export async function playInEngine(
 }
 
 export async function findChannelBackups(channelKey: string): Promise<FindBackupsResponse> {
+  if (isNativePlatform()) {
+    return (await getStandaloneBackend()).standaloneFindChannelBackups(channelKey);
+  }
   const res = await fetch(`/api/channels/${encodeURIComponent(channelKey)}/find-backups`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -161,25 +192,62 @@ export async function findChannelBackups(channelKey: string): Promise<FindBackup
   return res.json();
 }
 
+export async function discoverChannels(
+  query: string,
+  signal?: AbortSignal
+): Promise<Partial<DiscoverResponse>> {
+  if (isNativePlatform()) {
+    return (await getStandaloneBackend()).standaloneDiscoverChannels(query, signal);
+  }
+  const res = await fetch('/api/discover', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query }),
+    signal,
+  });
+  if (!res.ok) {
+    const errPayload = await res.json().catch(() => null);
+    const msg =
+      (errPayload && typeof errPayload.error === 'string' && errPayload.error) ||
+      `HTTP ${res.status}`;
+    const err = new Error(msg) as Error & { isHttpError?: boolean };
+    err.isHttpError = true;
+    throw err;
+  }
+  return (await res.json()) as Partial<DiscoverResponse>;
+}
+
 export async function syncAllSources(): Promise<SyncAllExtendedResponse> {
+  if (isNativePlatform()) {
+    return (await getStandaloneBackend()).standaloneSyncAllSources();
+  }
   const res = await fetch('/api/sources/sync-all', { method: 'POST' });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
 
 export async function syncSingleSource(sourceId: string): Promise<SyncOneResponse> {
+  if (isNativePlatform()) {
+    return (await getStandaloneBackend()).standaloneSyncSingleSource(sourceId);
+  }
   const res = await fetch(`/api/sources/sync/${sourceId}`, { method: 'POST' });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
 
 export async function syncSchedule(): Promise<ScheduleSyncResponse> {
+  if (isNativePlatform()) {
+    return (await getStandaloneBackend()).standaloneSyncSchedule();
+  }
   const res = await fetch('/api/schedule/sync', { method: 'POST' });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
 
 export async function curateStore(purgeJunk = true): Promise<CurateStoreResponse> {
+  if (isNativePlatform()) {
+    return (await getStandaloneBackend()).standaloneCurateStore(purgeJunk);
+  }
   const res = await fetch('/api/store/curate', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -193,6 +261,9 @@ export async function probeStreamApi(
   payload: ProbeRequestPayload,
   signal?: AbortSignal
 ): Promise<ProbeResult> {
+  if (isNativePlatform()) {
+    return (await getStandaloneBackend()).standaloneProbeStream(payload, signal);
+  }
   const res = await fetch('/api/probe', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -204,6 +275,9 @@ export async function probeStreamApi(
 }
 
 export async function fetchPresets(): Promise<Source[]> {
+  if (isNativePlatform()) {
+    return (await getStandaloneBackend()).standaloneFetchPresets();
+  }
   const res = await fetch('/api/presets');
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();

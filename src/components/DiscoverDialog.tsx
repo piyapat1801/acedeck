@@ -12,7 +12,8 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import type { CategoryKey, DiscoverItem, DiscoverResponse, DiscoverSourceSummary } from '@/types';
+import type { CategoryKey, DiscoverItem, DiscoverSourceSummary } from '@/types';
+import { discoverChannels } from '@/api/acedeckApi';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
@@ -153,27 +154,7 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
       setRequestError(null);
 
       try {
-        const res = await fetch('/api/discover', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ query: trimmed }),
-          signal: controller.signal,
-        });
-
-        if (controller.signal.aborted) return;
-
-        if (!res.ok) {
-          const errPayload = await res.json().catch(() => null);
-          const msg =
-            (errPayload && typeof errPayload.error === 'string' && errPayload.error) ||
-            `HTTP ${res.status}`;
-          setResults([]);
-          setRequestError(`ไม่สามารถค้นหาช่องสดได้ชั่วคราว (${msg})`);
-          setSearchState('error');
-          return;
-        }
-
-        const data = (await res.json()) as Partial<DiscoverResponse>;
+        const data = await discoverChannels(trimmed, controller.signal);
         if (controller.signal.aborted) return;
 
         const normalized = Array.isArray(data.results)
@@ -190,7 +171,12 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
           return;
         }
         setResults([]);
-        setRequestError('ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ค้นหาได้ กรุณาลองใหม่อีกครั้ง');
+        const httpErr = err as Error & { isHttpError?: boolean };
+        if (httpErr?.isHttpError) {
+          setRequestError(`ไม่สามารถค้นหาช่องสดได้ชั่วคราว (${httpErr.message})`);
+        } else {
+          setRequestError('ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ค้นหาได้ กรุณาลองใหม่อีกครั้ง');
+        }
         setSearchState('error');
       } finally {
         if (abortRef.current === controller) {

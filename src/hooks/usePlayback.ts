@@ -8,6 +8,7 @@ import type { HlsBackupOption, HlsPlayerTarget } from '@/components/HlsPlayerDia
 import { buildSingleChannelM3U, downloadM3U, isHLSStream, isInfohashStream } from '@/utils/m3u';
 import { computeStreamRank } from '@/utils/categorizer';
 import { playInEngine } from '@/api/acedeckApi';
+import { AceDeckPlayer, isNativeAndroid } from '@/native/platform';
 import type { NotifyFn } from './useToast';
 
 const HTTP_URL_RE = /^https?:\/\//i;
@@ -97,11 +98,29 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
     [notify, storeRef, updateHlsTarget]
   );
 
-  /* ── Download single HLS M3U (with VLC network-caching option) ── */
+  /* ── Download single HLS M3U (or launch native Android external player directly) ── */
   const handleDownloadHlsM3U = useCallback(
     (title: string, streamUrl: string) => {
       if (!HTTP_URL_RE.test(streamUrl)) {
         notify('ลิงก์สตรีม HLS ไม่ถูกต้อง', 'error');
+        return;
+      }
+      const safeTitle = title.replace(/[\r\n]+/g, ' ').trim() || 'AceDeck Stream';
+      if (isNativeAndroid()) {
+        void AceDeckPlayer.openExternalPlayer({
+          url: streamUrl,
+          title: safeTitle,
+          mimeType: 'application/x-mpegURL',
+          preferredPlayer: 'vlc',
+        }).then(res => {
+          if (res.ok) {
+            notify(`กำลังเปิด ${safeTitle} ใน ${res.launched || 'แอปเล่นวิดีโอ'}`, 'info');
+          } else {
+            notify(res.error || 'ไม่พบแอป VLC / แอปเล่นวิดีโอบนแท็บเล็ต', 'error');
+          }
+        }).catch(() => {
+          notify('ไม่สามารถเปิดแอปเล่นวิดีโอภายนอกได้', 'error');
+        });
         return;
       }
       const tempSid: StreamID = {
@@ -115,7 +134,6 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
         isPinned: false,
         lastProbe: null,
       };
-      const safeTitle = title.replace(/[\r\n]+/g, ' ').trim() || 'AceDeck Stream';
       const m3u = buildSingleChannelM3U(safeTitle, tempSid, storeRef.current.settings);
       downloadM3U(m3u, `${safeTitle.replace(/[^a-zA-Z0-9]/g, '_') || 'stream'}.m3u`);
       notify(`ดาวน์โหลดไฟล์ .m3u สำหรับ ${safeTitle} แล้ว`, 'info');
@@ -411,6 +429,21 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
       }
 
       setLastPlayedKey(channelKey);
+      if (isNativeAndroid()) {
+        const res = await AceDeckPlayer.openAceStream({ cid: primary.cid }).catch(() => ({
+          ok: false,
+          error: 'ไม่สามารถเรียกแอป Ace Stream ได้',
+        }));
+        if (res.ok) {
+          notify(`กำลังเปิดช่อง ${ch.canonicalName} ใน Ace Stream`, 'info');
+          return true;
+        }
+        notify(
+          res.error || 'กรุณาติดตั้งและเปิดแอป Ace Stream Engine บนแท็บเล็ตก่อนเปิดช่องนี้',
+          'error'
+        );
+        return false;
+      }
       if (isInfohashStream(primary)) {
         const m3u = buildSingleChannelM3U(ch.canonicalName, primary, currentStore.settings);
         downloadM3U(m3u, `${ch.canonicalName.replace(/[^a-zA-Z0-9]/g, '_') || 'stream'}.m3u`);
@@ -609,6 +642,21 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
         }
       }
 
+      if (isNativeAndroid()) {
+        const res = await AceDeckPlayer.openAceStream({ cid: item.cid }).catch(() => ({
+          ok: false,
+          error: 'ไม่สามารถเรียกแอป Ace Stream ได้',
+        }));
+        if (res.ok) {
+          notify(`กำลังเปิดช่อง ${displayName} ใน Ace Stream`, 'info');
+        } else {
+          notify(
+            res.error || 'กรุณาติดตั้งและเปิดแอป Ace Stream Engine บนแท็บเล็ตก่อนเปิดช่องนี้',
+            'error'
+          );
+        }
+        return;
+      }
       if (isInfohash) {
         const tempSid: StreamID = {
           cid: item.cid,

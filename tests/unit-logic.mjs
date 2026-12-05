@@ -3,6 +3,7 @@
 // Run: npm run test:unit
 
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { writeFileSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -17,7 +18,7 @@ import {
   isValidStreamEntry,
 } from '../shared/channel-rules.mjs';
 import { parseM3UText, extractFromHTMLText, buildKeywordQueryUrl } from '../server/aggregator.mjs';
-import { calculateScore } from '../server/prober.mjs';
+import { calculateScore, probeStream, probeHLSUrl } from '../server/prober.mjs';
 import { linkEventsToChannels } from '../server/schedule-fetcher.mjs';
 import {
   mergeExtracted,
@@ -64,6 +65,38 @@ function test(name, fn) {
   } catch (err) {
     console.error(`  ❌ ${name}\n     ${err.message}`);
     failed++;
+  }
+}
+
+async function testAsync(name, fn) {
+  try {
+    await fn();
+    console.log(`  ✅ ${name}`);
+    passed++;
+  } catch (err) {
+    console.error(`  ❌ ${name}\n     ${err.message}`);
+    failed++;
+  }
+}
+
+async function withMockHttpServer(handler, fn) {
+  const sockets = new Set();
+  const server = createServer(handler);
+  server.on('connection', socket => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  try {
+    await fn(baseUrl);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise(resolve => server.close(resolve));
   }
 }
 
@@ -1034,6 +1067,110 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
     const stSettings = reducerMod.storeReducer(st, { type: 'UPDATE_SETTINGS', settings: { probeDurationSec: 14 } });
     assert.equal(st.store.settings.probeDurationSec, prevDuration);
     assert.equal(stSettings.store.settings.probeDurationSec, 14);
+  });
+
+  // ── Prober AbortSignal Cancellation & Teardown Regression Tests ──
+  await testAsync('Prober Abort: probeStream aborts immediately with AbortError mid-poll and still sends command_url?method=stop', async () => {
+    let getstreamCalls = 0;
+    let statCalls = 0;
+    let stopCalls = 0;
+    const ac = new AbortController();
+
+    await withMockHttpServer(
+      (req, res) => {
+        const host = req.headers.host || '127.0.0.1';
+        const url = new URL(req.url || '/', `http://${host}`);
+        if (url.pathname === '/ace/getstream') {
+          getstreamCalls++;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              response: {
+                stat_url: `http://${host}/stat/s1`,
+                command_url: `http://${host}/cmd/s1`,
+              },
+            })
+          );
+          return;
+        }
+        if (url.pathname === '/stat/s1') {
+          statCalls++;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ response: { status: 'prebuf', speed_down: 0, peers: 0, downloaded: 0 } }));
+          if (statCalls === 1) {
+            setTimeout(() => ac.abort(), 30);
+          }
+          return;
+        }
+        if (url.pathname === '/cmd/s1' && url.searchParams.get('method') === 'stop') {
+          stopCalls++;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ response: {} }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      },
+      async baseUrl => {
+        const t0 = Date.now();
+        await assert.rejects(
+          () => probeStream('a'.repeat(40), baseUrl, 10, 'content_id', ac.signal),
+          err => err && err.name === 'AbortError'
+        );
+        const elapsedMs = Date.now() - t0;
+        assert.ok(elapsedMs < 1000, `Expected immediate abort, took ${elapsedMs}ms`);
+        assert.equal(getstreamCalls, 1);
+        assert.equal(statCalls, 1);
+        assert.equal(stopCalls, 1);
+      }
+    );
+  });
+
+  await testAsync('Prober Abort: probeHLSUrl aborts immediately with AbortError when signal aborts', async () => {
+    let manifestCalls = 0;
+    let segmentCalls = 0;
+    const ac = new AbortController();
+
+    await withMockHttpServer(
+      (req, res) => {
+        const host = req.headers.host || '127.0.0.1';
+        const url = new URL(req.url || '/', `http://${host}`);
+        if (url.pathname === '/live.m3u8') {
+          manifestCalls++;
+          res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+          res.end('#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg1.ts\n');
+          return;
+        }
+        if (url.pathname === '/seg1.ts') {
+          segmentCalls++;
+          const timer = setTimeout(() => ac.abort(), 30);
+          req.on('close', () => clearTimeout(timer));
+          // Hold segment response open until client aborts
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      },
+      async baseUrl => {
+        const preAborted = new AbortController();
+        preAborted.abort();
+        await assert.rejects(
+          () => probeHLSUrl(`${baseUrl}/live.m3u8`, preAborted.signal),
+          err => err && err.name === 'AbortError'
+        );
+        assert.equal(manifestCalls, 0);
+
+        const t0 = Date.now();
+        await assert.rejects(
+          () => probeHLSUrl(`${baseUrl}/live.m3u8`, ac.signal),
+          err => err && err.name === 'AbortError'
+        );
+        const elapsedMs = Date.now() - t0;
+        assert.ok(elapsedMs < 1000, `Expected immediate HLS abort, took ${elapsedMs}ms`);
+        assert.equal(manifestCalls, 1);
+        assert.equal(segmentCalls, 1);
+      }
+    );
   });
 
   console.log(`\nUnit tests: ${passed} passed, ${failed} failed\n`);

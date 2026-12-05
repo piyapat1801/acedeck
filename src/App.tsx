@@ -10,7 +10,7 @@ import type {
   EngineStatus,
   ScheduleEvent,
 } from '@/types';
-import { buildSmoothM3U, downloadM3U, isHLSStream, isInfohashStream } from '@/utils/m3u';
+import { buildSmoothM3U, isHLSStream, isInfohashStream } from '@/utils/m3u';
 import { isEventLive } from '@/utils/parser';
 import { mergeDiscoverItem, mergePastedChannels } from '@/utils/channelImport';
 import { storeReducer, defaultState } from '@/state/storeReducer';
@@ -37,6 +37,8 @@ import { DiscoverDialog } from '@/components/DiscoverDialog';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { cn } from '@/lib/utils';
+import { isNativeAndroid } from '@/native/platform';
+import { saveTextExport } from '@/native/saveFile';
 
 const HlsPlayerDialog = React.lazy(() =>
   import('@/components/HlsPlayerDialog').then(m => ({ default: m.HlsPlayerDialog }))
@@ -67,6 +69,7 @@ const App: React.FC = () => {
   const [state, dispatch] = useReducer(storeReducer, defaultState);
   const { store, engine, activeCategory, curationMode, searchQuery, filterSmooth, filterHideDead, sortBy } = state;
   const searchRef = useRef<HTMLInputElement>(null);
+  const scheduleNestedBackRef = useRef<(() => boolean) | null>(null);
 
   // Navigation, Layout Preferences & Dialog Shell States
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
@@ -219,6 +222,88 @@ const App: React.FC = () => {
 
   useKeyboardShortcuts({ searchRef, anyOverlayOpen, onClearSearch: handleClearSearch });
 
+  // Android native tablet polish: dark status bar + hardware/gesture Back button closes overlays cleanly
+  const backStateRef = useRef({
+    hlsOpen: false,
+    showDiscover: false,
+    showSources: false,
+    showSettings: false,
+    showSchedule: false,
+    mobileNavOpen: false,
+    hasSearch: false,
+  });
+  backStateRef.current = {
+    hlsOpen: Boolean(hlsTarget),
+    showDiscover,
+    showSources: state.showSources,
+    showSettings: state.showSettings,
+    showSchedule: state.showSchedule,
+    mobileNavOpen,
+    hasSearch: Boolean(searchQuery),
+  };
+
+  useEffect(() => {
+    if (!isNativeAndroid()) return;
+    let disposed = false;
+    let removeBackListener: (() => Promise<void>) | null = null;
+
+    void (async () => {
+      try {
+        const [{ App: CapApp }, { StatusBar, Style }] = await Promise.all([
+          import('@capacitor/app'),
+          import('@capacitor/status-bar'),
+        ]);
+        if (disposed) return;
+
+        await StatusBar.setOverlaysWebView({ overlay: false }).catch(() => {});
+        await StatusBar.setStyle({ style: Style.Dark }).catch(() => {});
+        await StatusBar.setBackgroundColor({ color: '#09090b' }).catch(() => {});
+
+        const handle = await CapApp.addListener('backButton', () => {
+          const openMenu = document.querySelector('[data-radix-menu-content]');
+          if (openMenu) {
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+            return;
+          }
+          const cur = backStateRef.current;
+          if (cur.hlsOpen) {
+            closeHlsPlayer();
+          } else if (cur.showDiscover) {
+            setShowDiscover(false);
+          } else if (cur.showSources) {
+            dispatch({ type: 'SHOW_SOURCES', show: false });
+          } else if (cur.showSettings) {
+            dispatch({ type: 'SHOW_SETTINGS', show: false });
+          } else if (scheduleNestedBackRef.current?.()) {
+            return;
+          } else if (cur.showSchedule) {
+            dispatch({ type: 'SHOW_SCHEDULE', show: false });
+          } else if (cur.mobileNavOpen) {
+            setMobileNavOpen(false);
+          } else if (cur.hasSearch) {
+            dispatch({ type: 'SET_SEARCH', query: '' });
+          } else {
+            void CapApp.minimizeApp();
+          }
+        });
+        if (disposed) {
+          await handle.remove();
+        } else {
+          removeBackListener = () => handle.remove();
+        }
+      } catch {
+        // Ignore if Capacitor native plugins are unavailable
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      if (removeBackListener) {
+        void removeBackListener();
+      }
+    };
+  }, [closeHlsPlayer]);
+
   /* ── Import Raw Paste (Immutable + Normalized + Curated + Un-hide) ── */
   const handleImportPaste = useCallback(
     (items: { cid: string; label: string }[]) => {
@@ -241,10 +326,22 @@ const App: React.FC = () => {
   );
 
   /* ── Export M3U ── */
-  const exportM3U = useCallback(() => {
+  const exportM3U = useCallback(async () => {
     const m3u = buildSmoothM3U(store.channels, store.settings);
-    downloadM3U(m3u, `acedeck-smooth-${new Date().toISOString().slice(0, 10)}.m3u`);
-    notify('ส่งออกไฟล์เพลย์ลิสต์ (.m3u) แล้ว', 'info');
+    const filename = `acedeck-smooth-${new Date().toISOString().slice(0, 10)}.m3u`;
+    const res = await saveTextExport(filename, m3u, 'audio/mpegurl');
+    if (isNativeAndroid()) {
+      notify(
+        res.ok
+          ? `ส่งออกไฟล์เพลย์ลิสต์ (${res.filename || 'acedeck-smooth.m3u'}) ลงโฟลเดอร์ Download แล้ว`
+          : res.error || 'ไม่สามารถส่งออกไฟล์ได้',
+        res.ok ? 'info' : 'error'
+      );
+    } else if (res.ok) {
+      notify('ส่งออกไฟล์เพลย์ลิสต์ (.m3u) แล้ว', 'info');
+    } else {
+      notify(res.error || 'ไม่สามารถส่งออกไฟล์ได้', 'error');
+    }
   }, [store.channels, store.settings, notify]);
 
   /* ── Batch Test Visible Channels ── */
@@ -627,6 +724,7 @@ const App: React.FC = () => {
                 channels={store.channels}
                 engineOnline={engine.online}
                 syncingSchedule={syncingSchedule}
+                nestedBackCloseRef={scheduleNestedBackRef}
                 onSyncSchedule={handleSyncSchedule}
                 onAddEvent={handleAddEvent}
                 onUpdateEvent={handleUpdateEvent}
@@ -653,6 +751,7 @@ const App: React.FC = () => {
             engineOnline={engine.online}
             syncingSchedule={syncingSchedule}
             showTimezoneInHeader
+            nestedBackCloseRef={scheduleNestedBackRef}
             onCloseSheet={() => dispatch({ type: 'SHOW_SCHEDULE', show: false })}
             onSyncSchedule={handleSyncSchedule}
             onAddEvent={handleAddEvent}
