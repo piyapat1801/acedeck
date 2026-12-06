@@ -2,6 +2,7 @@
 
 import type { CategoryKey, Channel, CurationFilterMode, StreamID } from '../types';
 import { CATEGORIES } from '../types';
+import { isUltraHdStream } from '../../shared/channel-rules.mjs';
 import { getChannelCuration, getHealthPriority, TIER_ORDER } from './curator';
 import { isHLSStream } from './m3u';
 
@@ -10,7 +11,12 @@ export interface ChannelFilterOptions {
   curationMode: CurationFilterMode;
   searchQuery: string;
   filterSmooth: boolean;
+  filterUltraHd?: boolean;
   filterHideDead: boolean;
+}
+
+export function hasChannelUltraHd(ch: Channel): boolean {
+  return Array.isArray(ch.ids) && ch.ids.some(id => isUltraHdStream(id));
 }
 
 export function matchesCurationMode(ch: Channel, curationMode: CurationFilterMode): boolean {
@@ -24,7 +30,7 @@ export function filterChannels(
   channels: Record<string, Channel>,
   opts: ChannelFilterOptions
 ): Record<string, Channel> {
-  const { activeCategory, curationMode, searchQuery, filterSmooth, filterHideDead } = opts;
+  const { activeCategory, curationMode, searchQuery, filterSmooth, filterUltraHd = false, filterHideDead } = opts;
   const entries = Object.entries(channels);
 
   return Object.fromEntries(
@@ -50,6 +56,7 @@ export function filterChannels(
       const primary = ch.ids.find(id => id.isPrimary) || ch.ids[0];
       const rating = primary?.lastProbe?.rating;
       if (filterSmooth && rating !== 'smooth') return false;
+      if (filterUltraHd && !hasChannelUltraHd(ch)) return false;
       if (filterHideDead && rating === 'dead') return false;
       return true;
     })
@@ -130,6 +137,18 @@ export function countSmoothChannels(channels: Record<string, Channel>): number {
   for (const ch of Object.values(channels)) {
     const primary = ch.ids.find(id => id.isPrimary) || ch.ids[0];
     if (primary?.lastProbe?.rating === 'smooth') count++;
+  }
+  return count;
+}
+
+export function countUltraHdChannels(
+  channels: Record<string, Channel>,
+  curationMode: CurationFilterMode = 'curated'
+): number {
+  let count = 0;
+  for (const ch of Object.values(channels)) {
+    if (!matchesCurationMode(ch, curationMode)) continue;
+    if (hasChannelUltraHd(ch)) count++;
   }
   return count;
 }

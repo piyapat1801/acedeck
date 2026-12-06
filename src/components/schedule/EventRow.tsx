@@ -1,7 +1,7 @@
 /* ── EventRow (Flat, Hairline Divided, Edit/Link, Discover & Two-Step Safe Delete) ── */
 
 import React, { useState } from 'react';
-import { Play, Loader2, Trash2, Clock, Check, X, Pencil, Compass, Link2 } from 'lucide-react';
+import { Play, Loader2, Trash2, Clock, Check, X, Pencil, Compass, Link2, ExternalLink } from 'lucide-react';
 import type { ScheduleEvent, Channel } from '@/types';
 import { isEventLive, isEventFinished, formatRelativeTime } from '@/utils/parser';
 import { Button } from '@/components/ui/button';
@@ -34,6 +34,19 @@ const LEAGUE_DISCOVER_QUERY: Record<string, string> = {
   Tennis: 'Tennis',
   Golf: 'Golf',
 };
+
+const OFFICIAL_F1_BROADCAST_LINKS = [
+  {
+    label: 'Apple TV 4K',
+    href: 'https://tv.apple.com/sports',
+    title: 'เปิดดู F1 4K Dolby Vision HDR ทางการบน Apple TV',
+  },
+  {
+    label: 'F1 TV',
+    href: 'https://f1tv.formula1.com/',
+    title: 'เปิดดู F1 ทางการบน F1 TV',
+  },
+] as const;
 
 function buildEventDiscoverQuery(ev: ScheduleEvent): string {
   if (ev.league && LEAGUE_DISCOVER_QUERY[ev.league]) {
@@ -90,6 +103,8 @@ export const EventRow: React.FC<EventRowProps> = ({
   );
   const hasAnyConfirmed = validLinked.some(k => confirmedSet.has(k));
   const leagueOrCompetition = event.league || event.competition?.trim() || '';
+  const isF1Event =
+    event.league === 'F1' || /\b(?:formula\s*1|f1)\b/i.test(event.competition || '');
   const discoverQuery = buildEventDiscoverQuery(event);
 
   return (
@@ -269,9 +284,23 @@ export const EventRow: React.FC<EventRowProps> = ({
                 <Compass className="h-3.5 w-3.5" />
               </button>
             )}
+            {isF1Event &&
+              OFFICIAL_F1_BROADCAST_LINKS.map(link => (
+                <a
+                  key={link.label}
+                  href={link.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={link.title}
+                  className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] font-medium leading-normal text-amber-200 transition-colors hover:border-amber-400/50 hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <span>{link.label}</span>
+                  <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                </a>
+              ))}
           </div>
         </div>
-      ) : (onEdit || onDiscover) && !finished ? (
+      ) : (onEdit || onDiscover || isF1Event) && !finished ? (
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
           {onEdit && (
             <button
@@ -293,6 +322,20 @@ export const EventRow: React.FC<EventRowProps> = ({
               <span>ค้นหาช่องสด</span>
             </button>
           )}
+          {isF1Event &&
+            OFFICIAL_F1_BROADCAST_LINKS.map(link => (
+              <a
+                key={link.label}
+                href={link.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={link.title}
+                className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] font-medium leading-normal text-amber-200 transition-colors hover:border-amber-400/50 hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <span>{link.label}</span>
+                <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+              </a>
+            ))}
         </div>
       ) : null}
     </div>

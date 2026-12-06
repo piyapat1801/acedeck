@@ -67,7 +67,7 @@ function readStoredViewMode(): ChannelViewMode {
 
 const App: React.FC = () => {
   const [state, dispatch] = useReducer(storeReducer, defaultState);
-  const { store, engine, activeCategory, curationMode, searchQuery, filterSmooth, filterHideDead, sortBy } = state;
+  const { store, engine, activeCategory, curationMode, searchQuery, filterSmooth, filterUltraHd, filterHideDead, sortBy } = state;
   const searchRef = useRef<HTMLInputElement>(null);
   const scheduleNestedBackRef = useRef<(() => boolean) | null>(null);
 
@@ -263,6 +263,7 @@ const App: React.FC = () => {
     hasVisibleHLS,
     categoryCounts,
     smoothChannelsCount,
+    ultraHdChannelsCount,
     totalChannels,
     hasActiveFilters,
   } = useChannelFilter({
@@ -271,6 +272,7 @@ const App: React.FC = () => {
     curationMode,
     searchQuery,
     filterSmooth,
+    filterUltraHd,
     filterHideDead,
     sortBy,
   });
@@ -701,12 +703,15 @@ const App: React.FC = () => {
             <WorkspaceHeader
               activeCategory={activeCategory}
               smoothChannelsCount={smoothChannelsCount}
+              ultraHdChannelsCount={ultraHdChannelsCount}
               liveMatchesCount={liveMatchesCount}
               filterSmooth={filterSmooth}
+              filterUltraHd={filterUltraHd}
               engine={engine}
               visibleCount={visibleCount}
               sortedCount={sortedKeys.length}
               onToggleSmooth={() => dispatch({ type: 'TOGGLE_SMOOTH' })}
+              onToggleUltraHd={() => dispatch({ type: 'TOGGLE_ULTRA_HD' })}
               onFocusSchedule={handleFocusSchedule}
               onOpenSettings={handleOpenSettings}
             />

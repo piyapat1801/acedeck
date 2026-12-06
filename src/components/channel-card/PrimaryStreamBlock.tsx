@@ -31,6 +31,7 @@ import { cn } from '@/lib/utils';
 import { useStreamActions } from './useStreamActions';
 import { HealthBadge } from './HealthBadge';
 import { TelemetrySummary } from './TelemetrySummary';
+import { getQualityBadgeStyle, selectTopQualityTags } from './qualityBadge';
 
 export interface PrimaryStreamBlockProps {
   channelKey: string;
@@ -102,7 +103,7 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
   const probe = sid.lastProbe;
   const isDead = probe?.rating === 'dead';
   const canTest = isHLS || engineOnline;
-  const qualityTags = (sid.qualityTags || []).slice(0, 2);
+  const qualityTags = selectTopQualityTags(sid.qualityTags, 3);
   const regionTags = (sid.regionTags || []).slice(0, 2);
 
   return (
@@ -122,11 +123,14 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
             {reg}
           </Badge>
         ))}
-        {qualityTags.map(tag => (
-          <Badge key={tag} variant="secondary" className="font-mono text-[11px]">
-            {tag}
-          </Badge>
-        ))}
+        {qualityTags.map(tag => {
+          const style = getQualityBadgeStyle(tag);
+          return (
+            <Badge key={tag} variant={style.variant} className={cn('text-[11px]', style.className)}>
+              {tag}
+            </Badge>
+          );
+        })}
         {sid.isPinned && (
           <Badge variant="outline" className="border-amber-500/30 text-amber-400">
             <Pin className="h-3 w-3" />

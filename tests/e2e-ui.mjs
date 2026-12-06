@@ -2609,6 +2609,208 @@ async function testJourney15InteractiveControlsAudit(page) {
   );
 }
 
+// ── Journey 16: F1 4K/UHD Filter, Badges, Official Apple TV 4K / F1 TV Launchers & Discover ──
+async function testJourney16F1UltraHdAndAppleTv(page) {
+  console.log('\n── Journey 16: F1 4K/UHD Filter, Badges & Official Launchers ──');
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const sidebar = getDesktopSidebar(page);
+
+  // Seed store via Backup JSON Import with 2 4K F1 channels + 1 non-4K channel + 1 F1 schedule event
+  await sidebar.locator('button[aria-label="แหล่งข้อมูล"]').click();
+  const sourcesDialog = page.locator('[role="dialog"]', { hasText: 'จัดการแหล่งข้อมูล' });
+  await sourcesDialog.waitFor({ state: 'visible', timeout: 5000 });
+  await sourcesDialog.getByRole('tab', { name: 'สำรองและส่งออก' }).click();
+
+  const futureStart = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
+  const futureEnd = new Date(Date.now() + 4 * 3600 * 1000).toISOString();
+  const j16BackupPayload = {
+    storeVersion: 4,
+    settings: {
+      engineHost: '127.0.0.1',
+      enginePort: MOCK_ENGINE_PORT,
+      probeDurationSec: 4,
+      autoPromote: true,
+      preferredPlayer: 'auto',
+      vlcNetworkCachingMs: 5000,
+      autoSyncIntervalHours: 3,
+    },
+    sources: [],
+    channels: {
+      'apple-tv-f1': {
+        canonicalName: 'Apple TV F1',
+        category: 'f1',
+        favorite: false,
+        manualCategory: null,
+        tier: 'S',
+        curationScore: 98,
+        ids: [
+          {
+            cid: ID_SMOOTH,
+            protocol: 'acestream',
+            streamKind: 'content_id',
+            originalName: 'Apple TV+ F1 4K Dolby Vision 60fps [US]',
+            qualityTags: ['4K', 'DV', '60FPS'],
+            regionTags: ['US'],
+            sources: ['manual'],
+            isPrimary: true,
+            isPinned: false,
+            lastProbe: { score: 96, rating: 'smooth', startupMs: 900, avgSpeedKbps: 1500, peakSpeedKbps: 1800, peers: 50, rebufferCount: 0, finalStatus: 'dl', testedAt: new Date().toISOString() },
+          },
+        ],
+      },
+      'dazn-f1': {
+        canonicalName: 'DAZN F1',
+        category: 'f1',
+        favorite: false,
+        manualCategory: null,
+        tier: 'S',
+        curationScore: 94,
+        ids: [
+          {
+            cid: ID_BEIN_1,
+            protocol: 'acestream',
+            streamKind: 'content_id',
+            originalName: 'DAZN F1 4K --> NEW ERA',
+            qualityTags: ['4K'],
+            sources: ['manual'],
+            isPrimary: true,
+            isPinned: false,
+            lastProbe: null,
+          },
+        ],
+      },
+      'sky-pl-hd': {
+        canonicalName: 'Sky Sports Premier League',
+        category: 'football',
+        favorite: false,
+        manualCategory: null,
+        tier: 'S',
+        curationScore: 90,
+        ids: [
+          {
+            cid: ID_SMOOTH,
+            protocol: 'acestream',
+            streamKind: 'content_id',
+            originalName: 'Sky Sports Premier League HD',
+            qualityTags: ['HD'],
+            sources: ['manual'],
+            isPrimary: true,
+            isPinned: false,
+            lastProbe: null,
+          },
+        ],
+      },
+    },
+    schedule: [
+      {
+        id: 'auto-f1-j16',
+        title: 'Abu Dhabi Grand Prix — Race',
+        competition: 'Formula 1',
+        league: 'F1',
+        startTime: futureStart,
+        endTime: futureEnd,
+        status: 'upcoming',
+        broadcastHints: ['Apple TV'],
+        linkedChannels: ['apple-tv-f1'],
+        confirmedChannels: ['apple-tv-f1'],
+        channelMatchQuality: 'confirmed',
+        source: 'epg',
+        origin: 'auto',
+      },
+    ],
+    hiddenChannels: {},
+  };
+
+  await dismissToastIfVisible(page);
+  const importBtn = sourcesDialog.getByRole('button', { name: 'นำเข้าจากไฟล์สำรอง' });
+  const [chooser] = await Promise.all([
+    page.waitForEvent('filechooser', { timeout: 5000 }),
+    importBtn.click(),
+  ]);
+  await chooser.setFiles({
+    name: 'j16-f1-uhd.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(j16BackupPayload), 'utf-8'),
+  });
+  await sourcesDialog.getByRole('button', { name: 'ยืนยันนำเข้าข้อมูล' }).click();
+  await page.locator('[role="status"]').filter({ hasText: 'นำเข้าข้อมูลสำรองเรียบร้อยแล้ว' }).waitFor({ state: 'visible', timeout: 4000 });
+  await page.keyboard.press('Escape');
+  await waitHidden(sourcesDialog, 4000);
+
+  // J16.1: 4K / UHD filter chip shows count=2 and filters grid down to 4K channels only
+  const uhdCountText = (await page.locator('[data-testid="workspace-uhd-count"]').textContent())?.trim();
+  const uhdFilterBtn = page.getByRole('button', { name: /4K \/ UHD/ });
+  await uhdFilterBtn.click();
+  const uhdPressed = await uhdFilterBtn.getAttribute('aria-pressed');
+  const appleVisibleInUhd = await isVisibleSafe(getCardByName(page, 'Apple TV F1'), 3000);
+  const daznVisibleInUhd = await isVisibleSafe(getCardByName(page, 'DAZN F1'), 3000);
+  const skyHiddenInUhd = !(await isVisibleSafe(getCardByName(page, 'Sky Sports Premier League'), 1000));
+  record(
+    uhdCountText === '2' && uhdPressed === 'true' && appleVisibleInUhd && daznVisibleInUhd && skyHiddenInUhd,
+    'J16.1 Workspace 4K/UHD filter chip shows accurate count and filters grid to 4K/HDR channels only',
+    `count=${uhdCountText}, pressed=${uhdPressed}, apple=${appleVisibleInUhd}, dazn=${daznVisibleInUhd}, skyHidden=${skyHiddenInUhd}`
+  );
+
+  // J16.2: Highlighted 4K / DV / 60FPS badges render on Apple TV F1 card
+  const appleCard = getCardByName(page, 'Apple TV F1');
+  const badge4kClass = (await appleCard.getByText('4K', { exact: true }).first().getAttribute('class')) || '';
+  const badgeDvClass = (await appleCard.getByText('DV', { exact: true }).first().getAttribute('class')) || '';
+  const badge60Class = (await appleCard.getByText('60FPS', { exact: true }).first().getAttribute('class')) || '';
+  record(
+    badge4kClass.includes('text-amber-300') && badgeDvClass.includes('text-amber-300') && badge60Class.includes('text-sky-300'),
+    'J16.2 Channel card highlights 4K & DV tags in amber and 60FPS tag in sky blue',
+    `4K=${badge4kClass.includes('text-amber-300')}, DV=${badgeDvClass.includes('text-amber-300')}, 60FPS=${badge60Class.includes('text-sky-300')}`
+  );
+
+  // Reset filter via ล้างตัวกรอง
+  await page.getByRole('button', { name: 'ล้างตัวกรอง' }).click();
+  const uhdResetOk = (await uhdFilterBtn.getAttribute('aria-pressed')) === 'false';
+
+  // J16.3: F1 category header shows official Apple TV 4K & F1 TV external links
+  await sidebar.getByRole('button', { name: /F1 & มอเตอร์สปอร์ต/ }).click();
+  const headerAppleLink = page.locator('a[href="https://tv.apple.com/sports"]', { hasText: 'Apple TV 4K' }).first();
+  const headerF1TvLink = page.locator('a[href="https://f1tv.formula1.com/"]', { hasText: 'F1 TV' }).first();
+  const headerAppleVisible = await isVisibleSafe(headerAppleLink, 3000);
+  const headerF1TvVisible = await isVisibleSafe(headerF1TvLink, 3000);
+  const headerTargetBlank = (await headerAppleLink.getAttribute('target')) === '_blank';
+  record(
+    uhdResetOk && headerAppleVisible && headerF1TvVisible && headerTargetBlank,
+    'J16.3 Reset clears 4K filter and F1 category header renders official Apple TV 4K & F1 TV links',
+    `reset=${uhdResetOk}, apple=${headerAppleVisible}, f1tv=${headerF1TvVisible}`
+  );
+
+  // J16.4: F1 schedule row renders official Apple TV 4K / F1 TV links and plays linked Apple TV F1 stream
+  const f1Row = page.locator('div.px-4.py-3').filter({ hasText: 'Abu Dhabi Grand Prix — Race' }).first();
+  await f1Row.waitFor({ state: 'visible', timeout: 4000 });
+  const rowHasAppleLink = await isVisibleSafe(f1Row.locator('a[href="https://tv.apple.com/sports"]'), 2000);
+  const rowHasF1TvLink = await isVisibleSafe(f1Row.locator('a[href="https://f1tv.formula1.com/"]'), 2000);
+  await dismissToastIfVisible(page);
+  await f1Row.getByRole('button', { name: /Apple TV F1/ }).click();
+  const playF1Toast = await isVisibleSafe(
+    page.locator('[role="status"]').filter({ hasText: /เปิดช่อง Apple TV F1|กำลังเปิดช่อง Apple TV F1/ }),
+    6000
+  );
+  record(
+    rowHasAppleLink && rowHasF1TvLink && playF1Toast,
+    'J16.4 F1 schedule row shows official Apple TV 4K & F1 TV links and launches linked F1 channel cleanly',
+    `appleLink=${rowHasAppleLink}, f1tvLink=${rowHasF1TvLink}, playToast=${playF1Toast}`
+  );
+
+  // J16.5: DiscoverDialog exposes F1 4K & Sky Sports F1 quick-picks
+  await sidebar.locator('button[aria-label="ค้นหาช่องสด"]').click();
+  const discoverDialog = page.locator('[role="dialog"]', { hasText: 'ค้นหาช่องสด' });
+  await discoverDialog.waitFor({ state: 'visible', timeout: 4000 });
+  const hasF14kPick = await isVisibleSafe(discoverDialog.getByRole('button', { name: 'F1 4K', exact: true }), 2000);
+  const hasSkyF1Pick = await isVisibleSafe(discoverDialog.getByRole('button', { name: 'Sky Sports F1', exact: true }), 2000);
+  await page.keyboard.press('Escape');
+  await waitHidden(discoverDialog, 4000);
+  record(
+    hasF14kPick && hasSkyF1Pick,
+    'J16.5 DiscoverDialog renders F1 4K and Sky Sports F1 quick-pick buttons',
+    `f1_4k=${hasF14kPick}, sky_f1=${hasSkyF1Pick}`
+  );
+}
+
 // ══════════════════════════════════════════════════════════════
 //  MAIN RUNNER
 // ══════════════════════════════════════════════════════════════
@@ -2676,6 +2878,7 @@ async function main() {
       ['Journey 13', testJourney13CardBackupsAndListView],
       ['Journey 14', testJourney14ScheduleDiscoverSettings],
       ['Journey 15', testJourney15InteractiveControlsAudit],
+      ['Journey 16', testJourney16F1UltraHdAndAppleTv],
     ];
     for (const [name, fn] of journeys) {
       try {
@@ -2689,12 +2892,12 @@ async function main() {
     console.log('\n── Global Runtime Hygiene ──');
     record(
       pageErrors.length === 0,
-      'Global: 0 uncaught pageerrors across all 15 journeys',
+      'Global: 0 uncaught pageerrors across all 16 journeys',
       pageErrors.length ? pageErrors.join(' | ') : 'clean'
     );
     record(
       unexpectedConsoleErrors.length === 0,
-      'Global: 0 unexpected console.errors across all 15 journeys',
+      'Global: 0 unexpected console.errors across all 16 journeys',
       unexpectedConsoleErrors.length ? unexpectedConsoleErrors.join(' | ') : 'clean'
     );
 

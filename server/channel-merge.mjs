@@ -312,7 +312,7 @@ export function reconcileAndMergeChannels(rawChannels) {
 function normalizeNetworkKey(name) {
   return (name || '')
     .toLowerCase()
-    .replace(/\b(hd|fhd|uhd|4k|sd|uk|us|es|de|fr|it|pt|tr|th|ar|be|nl|pl|ro|ru|english|thai|turk|xtra|premium|plus|live|tv|channel|backup|donor|50fps|60fps|1080p|720p)\b/gi, ' ')
+    .replace(/\b(hd|fhd|uhd|4k|2160p|hdr10\+?|hdr|dv|hevc|h265|sd|uk|us|es|de|fr|it|pt|tr|th|ar|be|nl|pl|ro|ru|english|thai|turk|xtra|premium|plus|live|tv|channel|backup|donor|50fps|60fps|1080p|720p)\b/gi, ' ')
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();

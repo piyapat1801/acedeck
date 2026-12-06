@@ -1,4 +1,4 @@
-// ── AceDeck Server — Store Persistence, Presets & v3 Auto-Migration ──
+// ── AceDeck Server — Store Persistence, Presets & v4 Auto-Migration ──
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync, renameSync, copyFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -18,7 +18,7 @@ const DATA_DIR = process.env.ACEDECK_DATA_DIR || join(__dirname, '..', 'data');
 const STORE_PATH = join(DATA_DIR, 'store.json');
 const PRESETS_PATH = join(__dirname, 'verified-presets.json');
 
-export const CURRENT_STORE_VERSION = 3;
+export const CURRENT_STORE_VERSION = 4;
 
 const OBSOLETE_PRESET_IDS = new Set([
   'preset-acestream-api-sport',

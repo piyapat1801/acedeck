@@ -26,6 +26,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
+import { getQualityBadgeStyle, selectTopQualityTags } from '@/components/channel-card/qualityBadge';
 
 export interface DiscoverDialogProps {
   open: boolean;
@@ -37,6 +38,8 @@ export interface DiscoverDialogProps {
 }
 
 const QUICK_PICKS = [
+  'F1 4K',
+  'Sky Sports F1',
   'UFC',
   'ONE',
   'Boxing',
@@ -528,6 +531,15 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
                                 {reg}
                               </Badge>
                             ))}
+
+                            {selectTopQualityTags(item.qualityTags, 3).map(tag => {
+                              const style = getQualityBadgeStyle(tag);
+                              return (
+                                <Badge key={tag} variant={style.variant} className={cn('text-[11px]', style.className)}>
+                                  {tag}
+                                </Badge>
+                              );
+                            })}
 
                             {item.origin === 'live' && (
                               <Badge

@@ -5,6 +5,7 @@ import type { CategoryKey, Channel, CurationFilterMode } from '@/types';
 import {
   computeCategoryCounts,
   countSmoothChannels,
+  countUltraHdChannels,
   filterChannels,
   hasVisibleHlsStream,
   sortChannelKeys,
@@ -16,6 +17,7 @@ interface UseChannelFilterParams {
   curationMode: CurationFilterMode;
   searchQuery: string;
   filterSmooth: boolean;
+  filterUltraHd: boolean;
   filterHideDead: boolean;
   sortBy: 'score' | 'name' | 'peers';
 }
@@ -26,6 +28,7 @@ export function useChannelFilter({
   curationMode,
   searchQuery,
   filterSmooth,
+  filterUltraHd,
   filterHideDead,
   sortBy,
 }: UseChannelFilterParams) {
@@ -34,7 +37,7 @@ export function useChannelFilter({
   // Reset pagination when filters/tab/search change
   useEffect(() => {
     setVisibleCount(60);
-  }, [activeCategory, curationMode, searchQuery, filterSmooth, filterHideDead, sortBy]);
+  }, [activeCategory, curationMode, searchQuery, filterSmooth, filterUltraHd, filterHideDead, sortBy]);
 
   const loadMore = useCallback(() => {
     setVisibleCount(c => c + 60);
@@ -47,9 +50,10 @@ export function useChannelFilter({
         curationMode,
         searchQuery,
         filterSmooth,
+        filterUltraHd,
         filterHideDead,
       }),
-    [channels, activeCategory, curationMode, searchQuery, filterSmooth, filterHideDead]
+    [channels, activeCategory, curationMode, searchQuery, filterSmooth, filterUltraHd, filterHideDead]
   );
 
   const sortedKeys = useMemo(
@@ -68,6 +72,10 @@ export function useChannelFilter({
   );
 
   const smoothChannelsCount = useMemo(() => countSmoothChannels(channels), [channels]);
+  const ultraHdChannelsCount = useMemo(
+    () => countUltraHdChannels(channels, curationMode),
+    [channels, curationMode]
+  );
 
   const totalChannels = Object.keys(channels).length;
   const hasActiveFilters =
@@ -75,6 +83,7 @@ export function useChannelFilter({
     curationMode !== 'curated' ||
     Boolean(searchQuery) ||
     filterSmooth ||
+    filterUltraHd ||
     filterHideDead;
 
   return {
@@ -85,6 +94,7 @@ export function useChannelFilter({
     hasVisibleHLS,
     categoryCounts,
     smoothChannelsCount,
+    ultraHdChannelsCount,
     totalChannels,
     hasActiveFilters,
   };

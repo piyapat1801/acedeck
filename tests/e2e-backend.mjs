@@ -1580,7 +1580,7 @@ async function testDiskMigrationAndCorruptRecovery() {
     await new Promise(r => setTimeout(r, 250));
 
     const { status: migStatus, data: migrated } = await fetchJSON(`${MIGRATE_BACKEND_URL}/api/store`);
-    assert(migStatus === 200 && migrated.storeVersion === 3, 'Disk migration upgraded storeVersion to 3', `status=${migStatus}, v=${migrated.storeVersion}`);
+    assert(migStatus === 200 && migrated.storeVersion === 4, 'Disk migration upgraded storeVersion to 4', `status=${migStatus}, v=${migrated.storeVersion}`);
     assert(
       !Object.prototype.hasOwnProperty.call(migrated.channels || {}, ''),
       'Disk migration removed legacy empty "" channel key',
@@ -1603,8 +1603,8 @@ async function testDiskMigrationAndCorruptRecovery() {
     const hasObsoletePreset = (migrated.sources || []).some(s => s.id === 'preset-acestream-api-sport');
     const hasCustomSource = (migrated.sources || []).some(s => s.id === 'my-custom');
     assert(
-      presetSources.length === 21 && !hasObsoletePreset && hasCustomSource,
-      'Disk migration upgraded to 21 presets, removed legacy preset, and preserved my-custom',
+      presetSources.length === 23 && !hasObsoletePreset && hasCustomSource,
+      'Disk migration upgraded to 23 presets, removed legacy preset, and preserved my-custom',
       `presets=${presetSources.length}, obsolete=${hasObsoletePreset}, myCustom=${hasCustomSource}`
     );
 
@@ -1621,7 +1621,7 @@ async function testDiskMigrationAndCorruptRecovery() {
     const { status: recStatus, data: recovered } = await fetchJSON(`${MIGRATE_BACKEND_URL}/api/store`);
     assert(
       recStatus === 200 &&
-      recovered.storeVersion === 3 &&
+      recovered.storeVersion === 4 &&
       Object.keys(recovered.channels || {}).length === 0 &&
       Array.isArray(recovered.sources) && recovered.sources.length === 0 &&
       Array.isArray(recovered.schedule) && recovered.schedule.length === 0,
@@ -2112,7 +2112,7 @@ async function testStoreSanitizationOnLoadAndCurate() {
     if (existsSync(sanitizeTempDir)) rmSync(sanitizeTempDir, { recursive: true, force: true });
     mkdirSync(sanitizeTempDir, { recursive: true });
     writeFileSync(sanitizeStorePath, JSON.stringify({
-      storeVersion: 3,
+      storeVersion: 4,
       settings: { engineHost: '127.0.0.1', enginePort: MOCK_ENGINE_PORT, probeDurationSec: 10, autoPromote: true },
       sources: [],
       channels: {

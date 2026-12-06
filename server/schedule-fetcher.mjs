@@ -69,7 +69,7 @@ const LEAGUE_NETWORKS = {
     'UFC', 'TNT Sports', 'ESPN', 'DAZN', 'Fox Sports', 'True Sports', 'beIN SPORTS',
   ],
   F1: [
-    'Sky Sports F1', 'Movistar F1', 'DAZN F1', 'beIN SPORTS', 'F1 TV', 'ServusTV', 'SRF', 'Eurosport',
+    'Apple TV F1', 'Sky Sports F1', 'DAZN F1', 'F1 TV', 'Movistar F1', 'beIN SPORTS', 'ServusTV', 'SRF', 'Eurosport', 'Apple TV+',
   ],
   NFL: [
     'Sky Sports NFL', 'NFL Network', 'Sky Sports Main Event', 'NBC Sports', 'ESPN', 'CBS Sports', 'Fox Sports',
@@ -120,6 +120,9 @@ const BROADCAST_HINT_ALIASES = {
   'sky sports golf': ['Sky Sports Golf'],
   'bein sports': ['beIN SPORTS'],
   'f1 tv': ['F1 TV'],
+  'f1tv': ['F1 TV'],
+  'f1 tv pro': ['F1 TV'],
+  'apple tv f1': ['Apple TV F1', 'Apple TV+'],
   'tennis channel': ['Tennis Channel'],
 };
 
@@ -838,6 +841,13 @@ function normalizeBroadcastHints(rawHints, league) {
     const clean = String(raw || '').replace(/\s+/g, ' ').trim();
     if (clean.length < 2) continue;
     const lower = clean.toLowerCase();
+
+    // 2026+ F1 US exclusive broadcaster is Apple TV (4K Dolby Vision HDR); allow matching F1 feeds when present in library
+    if (league === 'F1' && (lower === 'apple tv' || lower === 'apple tv+' || lower === 'apple tv f1')) {
+      pushTerm('Apple TV F1');
+      pushTerm('Apple TV+');
+      continue;
+    }
 
     if (IGNORED_STREAMING_HINTS.has(lower)) continue;
     // Ignore regional NBA/NFL team-code partner feeds like "DAZN SAS", "DAZN LAL"

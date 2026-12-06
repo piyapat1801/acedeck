@@ -8,6 +8,7 @@ import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 import { useStreamActions } from './useStreamActions';
 import { HealthBadge } from './HealthBadge';
+import { getQualityBadgeStyle, selectTopQualityTags } from './qualityBadge';
 
 export interface BackupStreamRowProps {
   channelName: string;
@@ -46,7 +47,7 @@ export const BackupStreamRow: React.FC<BackupStreamRowProps> = ({
 
   const canTest = isHLS || engineOnline;
   const regionTags = (sid.regionTags || []).slice(0, 2);
-  const qualityTags = (sid.qualityTags || []).slice(0, 2);
+  const qualityTags = selectTopQualityTags(sid.qualityTags, 3);
   const probe = sid.lastProbe;
   const shortId = isHLS
     ? (sid.streamUrl && sid.streamUrl.length > 30 ? '…' + sid.streamUrl.slice(-26) : sid.streamUrl || '—')
@@ -70,11 +71,14 @@ export const BackupStreamRow: React.FC<BackupStreamRowProps> = ({
             {reg}
           </Badge>
         ))}
-        {qualityTags.map(tag => (
-          <Badge key={tag} variant="secondary" className="px-1.5 py-0 font-mono text-[10px]">
-            {tag}
-          </Badge>
-        ))}
+        {qualityTags.map(tag => {
+          const style = getQualityBadgeStyle(tag);
+          return (
+            <Badge key={tag} variant={style.variant} className={cn('px-1.5 py-0 text-[10px]', style.className)}>
+              {tag}
+            </Badge>
+          );
+        })}
         {probe && probe.rating !== 'untested' && probe.avgSpeedKbps > 0 && (
           <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
             {!isHLS && probe.peers >= 0 ? `${probe.peers}p · ` : ''}{probe.avgSpeedKbps} KB/s

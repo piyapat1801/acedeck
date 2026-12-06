@@ -1,8 +1,38 @@
 // ── Shared Channel Normalization, Categorization, Curation & Stream Ranking Rules ──
 // Single source of truth used by both server/ and src/ (Node 16+ & Vite/Browser).
 
-const QUALITY_TAG_RE = /\b(HD|FHD|UHD|4K|1080p|720p|576p|480p|50fps|60fps)\b/gi;
-const NOISE_RE = /\b(HD|FHD|UHD|4K|1080[pi]?|720p|576p|480p|50fps|60fps|backup|donor|h265|hevc|sd)\b/gi;
+const QUALITY_TAG_RE = /\b(HD|FHD|UHD|4K|2160p|1080p|720p|576p|480p|50fps|60fps|HDR10\+?|HDR|DV|Dolby\s*Vision|HEVC|H\.?265)\b/gi;
+const NOISE_RE = /\b(HD|FHD|UHD|4K|2160[pi]?|1080[pi]?|720p|576p|480p|50fps|60fps|HDR10\+?|HDR|DV|Dolby\s*Vision|backup|donor|h\.?265|hevc|sd)\b/gi;
+const ULTRA_HD_TAG_RE = /^(4K|UHD|2160P|HDR|HDR10\+?|DV)$/i;
+const ULTRA_HD_TEXT_RE = /\b(4K|UHD|2160p|HDR10\+?|HDR|DV|Dolby\s*Vision)\b/i;
+const HIGH_FPS_TAG_RE = /^(50FPS|60FPS)$/i;
+const HIGH_FPS_TEXT_RE = /\b(50fps|60fps)\b/i;
+
+function normalizeQualityTag(rawTag) {
+  const upper = String(rawTag || '').trim().toUpperCase().replace(/\s+/g, ' ');
+  if (upper === 'DOLBY VISION') return 'DV';
+  if (upper === 'H265' || upper === 'H.265') return 'HEVC';
+  return upper;
+}
+
+/** Check whether a single quality tag represents 4K / UHD / HDR ultra-sharp video */
+export function isUltraHdQualityTag(tag) {
+  return ULTRA_HD_TAG_RE.test(String(tag || '').trim());
+}
+
+/** Check whether a single quality tag represents 50/60fps high frame rate */
+export function isHighFrameRateTag(tag) {
+  return HIGH_FPS_TAG_RE.test(String(tag || '').trim());
+}
+
+/** Check whether a StreamID carries 4K / UHD / 2160p / HDR / Dolby Vision quality metadata */
+export function isUltraHdStream(sid) {
+  if (!sid || typeof sid !== 'object') return false;
+  const qTags = Array.isArray(sid.qualityTags) ? sid.qualityTags : [];
+  if (qTags.some(isUltraHdQualityTag)) return true;
+  if (typeof sid.originalName === 'string' && ULTRA_HD_TEXT_RE.test(sid.originalName)) return true;
+  return false;
+}
 
 // Flag emoji -> ISO-ish region code
 const FLAG_TO_REGION = {
@@ -93,8 +123,9 @@ const TIER_S_RE = [
   /\bone\s*(championship|lumpinee|friday\s*fights|fc)\b/i,
   /\bmuay\s*thai\b|มวยไทย|\bthai\s*fight\b|\brws\b/i,
   // Formula 1 & Motorsport
+  /\bapple\s*tv\+?\s*(?:f1|formula\s*1)\b/i,
   /\bsky\s*sports?\s*f1\b/i,
-  /\bf1\s*tv\b|\bformula\s*1\b/i,
+  /\bf1\s*tv(\s*(?:pro|premium))?\b|\bf1tv\b|\bformula\s*1\b/i,
   /\beurosport\s*[12]?\b/i,
   /\bmotogp\b|\bmoto\s*gp\b/i,
   /\bservus\s*tv\b/i,
@@ -145,6 +176,7 @@ const TIER_A_RE = [
   /\bsky\s*sports?\b/i,
   /\bpremier\s*sports?\b/i,
   /\bziggo\s*sport/i,
+  /\bapple\s*tv\+?\b/i,
   // Combat Sports
   /\bwwe\b/i,
   /\baew\b/i,
@@ -215,10 +247,10 @@ export function isEventTitledChannel(name) {
 const CATEGORY_RULES = [
   ['bein', /\bbein\b/i],
   ['combat', /\b(ufc|one\s*(championship|lumpinee|friday\s*fights|fc)|muay\s*thai|rws|thai\s*fight|dazn\s*boxing|boxing|top\s*rank|matchroom|pbc|wwe|aew|bellator|pfl|glory|fight\s*(network|sports|club|pass|tv|night)|combat|mma|kickboxing)\b|มวยไทย|มวย/i],
-  ['f1', /\b(f1|formula.?1|motogp|moto\s*gp|motorsport|sky.?sports?.?f1|movistar.?f1|dazn.?f1|f1.?tv|wsbk|nascar|indycar)\b/i],
+  ['f1', /\b(f1|formula.?1|motogp|moto\s*gp|motorsport|sky.?sports?.?f1|movistar.?f1|dazn.?f1|f1.?tv|f1tv|apple\s*tv\+?\s*(?:f1|formula.?1)|wsbk|nascar|indycar)\b/i],
   ['thai', /\b(monomax|mono\s*29|true\s*(premier|sports?|4u|film)|ais\s*play|pptv|thairath|one\s*31|workpoint|amarin|t-?sports?|ch(?:annel)?\s*[37]|3\s*hd|7\s*hd|gmm(\s*25)?|nation(\s*tv|\s*22)?|thai\s*pbs|mcot|nbt)\b|[\u0E00-\u0E7F]/i],
   ['football', /\b(premier(\s*league)?|epl|sky\s*sports?\s*(main(\s*event)?|football|premier(\s*league)?|pl)|tnt\s*sports?|bt\s*sports?|usa\s*network|optus(\s*sport)?|astro\s*super\s*sport|setanta(\s*sports?)?|dazn|movistar\s*(la\s*liga|liga\s*de\s*campeones)|m\+?\s*(la\s*liga|liga\s*de\s*campeones)|super\s*sport|la\s*liga(\s*tv)?|mutv|lfctv|real\s*madrid\s*tv)\b/i],
-  ['sports', /\b(espn|fox\s*sports?|cbs\s*sports?|nbc\s*sports?|tsn|sport\s*tv|canal\+?\s*sports?|eleven\s*sports?|viaplay|eurosport|nba(\s*tv)?|nfl(\s*(network|redzone))?|tennis\s*channel|golf\s*channel|mlb|nhl|sportsnet|sky\s*sports?|ziggo\s*sport|premier\s*sports?|movistar\s*deportes)\b/i],
+  ['sports', /\b(espn|fox\s*sports?|cbs\s*sports?|nbc\s*sports?|tsn|sport\s*tv|canal\+?\s*sports?|eleven\s*sports?|viaplay|eurosport|nba(\s*tv)?|nfl(\s*(network|redzone))?|tennis\s*channel|golf\s*channel|mlb|nhl|sportsnet|sky\s*sports?|ziggo\s*sport|premier\s*sports?|movistar\s*deportes|apple\s*tv\+?)\b/i],
   ['movies', /\b(hbo|cinemax|showtime|starz|paramount|amc|tcm|mgm|warner(\s*tv)?|axn|fx|fxm|fxx|syfy|comedy\s*central|rakuten|pluto\s*movies?|plex\s*movies?|sony\s*movies?|movies?|cinema|films?|series|entertainment)\b/i],
   ['docs_news', /\b(discovery|national\s*geographic|nat\s*geo|history(\s*channel)?|animal\s*planet|smithsonian|love\s*nature|bbc|cnn|al\s*jazeera|bloomberg|cnbc|sky\s*news|france\s*24|dw(\s*(tv|news|english|deutsch))?|nhk\s*world|euronews|reuters|pbs)\b/i],
 ];
@@ -324,6 +356,11 @@ function applyCanonicalAliases(name) {
   // Fox Sport N -> Fox Sports N
   out = out.replace(/^fox\s+sport\s*(\d+)\b/i, (_, n) => `Fox Sports ${n}`);
 
+  // Apple TV F1 / F1 TV canonical pooling
+  out = out.replace(/^apple\s*tv\+?\s*(?:f1|formula\s*1)\b/i, 'Apple TV F1');
+  out = out.replace(/^apple\s*tv\+$/i, 'Apple TV+');
+  out = out.replace(/^f1\s*tv(?:\s*(?:pro|premium))?\b/i, 'F1 TV');
+
   return out;
 }
 
@@ -338,7 +375,7 @@ export function normalizeChannelName(raw) {
 
   const isBackup = /\bbackup\b/i.test(input);
   const tagMatches = input.match(QUALITY_TAG_RE) || [];
-  const tags = [...new Set(tagMatches.map(t => t.toUpperCase()))];
+  const tags = [...new Set(tagMatches.map(normalizeQualityTag))];
 
   // Strip distributor spam & short-hex distributor tags (e.g. "8272 - NL") BEFORE extracting regions
   const withoutDist = input
@@ -411,6 +448,23 @@ export function getSearchAliases(canonicalName) {
 
   if (/^sky\s+sports\b/i.test(base)) {
     pushUnique(base.replace(/^sky\s+sports/i, 'Sky Sport'));
+    if (/^sky\s+sports\s+f1\b/i.test(base)) {
+      pushUnique('Sky F1');
+    }
+  }
+
+  if (/^apple\s+tv\s+f1\b/i.test(base)) {
+    pushUnique('Apple TV');
+    pushUnique('F1 4K');
+  }
+
+  if (/^f1\s+tv\b/i.test(base)) {
+    pushUnique('F1TV');
+    pushUnique('Formula 1');
+  }
+
+  if (/^dazn\s+f1\b/i.test(base)) {
+    pushUnique('DAZN F1 4K');
   }
 
   if (/^movistar\s+/i.test(base)) {
@@ -487,11 +541,41 @@ export function isValidStreamEntry(sid) {
   return hasCid || hasUrl;
 }
 
+/** Compute quality + framerate + bitrate bonus so 4K/UHD/HDR/60fps leads whenever healthy */
+function computeQualityBonus(sid) {
+  const qTags = Array.isArray(sid?.qualityTags) ? sid.qualityTags.map(normalizeQualityTag) : [];
+  const orig = typeof sid?.originalName === 'string' ? sid.originalName : '';
+
+  const has4k = qTags.some(t => /^(4K|UHD|2160P)$/i.test(t)) || /\b(4K|UHD|2160p)\b/i.test(orig);
+  const hasHdr = qTags.some(t => /^(HDR|HDR10\+?|DV)$/i.test(t)) || /\b(HDR10\+?|HDR|DV|Dolby\s*Vision)\b/i.test(orig);
+  const hasHfr = qTags.some(isHighFrameRateTag) || HIGH_FPS_TEXT_RE.test(orig);
+  const hasFhd = qTags.some(t => /^(FHD|1080P)$/i.test(t)) || /\b(FHD|1080p)\b/i.test(orig);
+  const hasHd = qTags.some(t => /^(HD|720P)$/i.test(t)) || /\b(HD|720p)\b/i.test(orig);
+  const hasSd = qTags.some(t => /^(576P|480P|SD)$/i.test(t)) || /\b(576p|480p|sd)\b/i.test(orig);
+
+  let bonus = 0;
+  if (has4k) bonus += 24;
+  else if (hasFhd) bonus += 10;
+  else if (hasHd) bonus += 4;
+  else if (hasSd) bonus -= 10;
+
+  if (hasHdr) bonus += 6;
+  if (hasHfr) bonus += 6;
+
+  if (typeof sid?.bitrateKbps === 'number') {
+    if (sid.bitrateKbps >= 8000) bonus += 10;
+    else if (sid.bitrateKbps >= 4000) bonus += 6;
+    else if (sid.bitrateKbps >= 2500) bonus += 3;
+  }
+
+  return bonus;
+}
+
 /**
  * Compute a deterministic ranking key for ordering streams inside a channel:
  *   1. Pinned streams always first
  *   2. Health bucket: smooth (3) > fresh untested (2) > unstable (1) > repeated-fail untested (0.5) > dead (0)
- *   3. Within bucket: probe score (with +8 tie-breaker bonus for EN/UK/TH) or pre-probe quality/availability/region score
+ *   3. Within bucket: 4K/UHD/HDR/60fps/bitrate quality first, with EN/UK/US/TH region as secondary tie-breaker
  */
 export function computeStreamRank(sid, nowMs = Date.now(), preferredRegions = PREFERRED_REGIONS) {
   if (!isValidStreamEntry(sid)) {
@@ -502,6 +586,7 @@ export function computeStreamRank(sid, nowMs = Date.now(), preferredRegions = PR
   const rating = sid?.lastProbe?.rating || 'untested';
   const failCount = typeof sid?.failCount === 'number' ? sid.failCount : 0;
   const isPreferredLang = hasPreferredRegion(sid, preferredRegions);
+  const qualityBonus = computeQualityBonus(sid);
 
   let healthBucket = 2; // untested default
   if (rating === 'smooth') healthBucket = 3;
@@ -512,16 +597,16 @@ export function computeStreamRank(sid, nowMs = Date.now(), preferredRegions = PR
   let subScore = 0;
   if (rating === 'smooth' || rating === 'unstable') {
     const baseScore = typeof sid?.lastProbe?.score === 'number' ? sid.lastProbe.score : 0;
-    subScore = baseScore + (isPreferredLang ? 8 : 0);
+    subScore = baseScore + qualityBonus + (isPreferredLang ? 8 : 0);
   } else if (rating === 'dead') {
     const baseScore = typeof sid?.lastProbe?.score === 'number' ? sid.lastProbe.score : 0;
     subScore = baseScore - failCount * 5;
   } else {
-    // Untested heuristic ranking: availability + multi-source + protocol + language + resolution + freshness - failures
+    // Untested heuristic ranking: 4K/UHD/HDR/bitrate + availability + multi-source + protocol + language + freshness - failures
     const avail = typeof sid?.availability === 'number' ? Math.max(0, Math.min(1, sid.availability)) : 0.5;
-    subScore += avail * 25;
+    subScore += avail * 20;
     const srcCount = Array.isArray(sid?.sources) ? sid.sources.length : 0;
-    if (srcCount > 1) subScore += Math.min(15, (srcCount - 1) * 7);
+    if (srcCount > 1) subScore += Math.min(12, (srcCount - 1) * 6);
 
     // For untested mixed pools, prefer Ace Stream slightly over flaky public IPTV HLS (probed 'smooth' HLS still wins via healthBucket)
     const isHls = sid?.protocol === 'hls' || (!sid?.cid && Boolean(sid?.streamUrl));
@@ -534,15 +619,7 @@ export function computeStreamRank(sid, nowMs = Date.now(), preferredRegions = PR
     if (hasCorePreferred) subScore += 10;
     else if (isPreferredLang) subScore += 6;
 
-    const qTags = Array.isArray(sid?.qualityTags) ? sid.qualityTags : [];
-    const hasFhd = qTags.some(t => /^(FHD|1080P|4K|UHD|50FPS|60FPS)$/i.test(t));
-    const hasHd = qTags.some(t => /^(HD|720P)$/i.test(t));
-    const hasSd = qTags.some(t => /^(576P|480P|SD)$/i.test(t));
-    if (hasFhd) subScore += 8;
-    else if (hasHd) subScore += 4;
-    else if (hasSd) subScore -= 8;
-
-    if (typeof sid?.bitrateKbps === 'number' && sid.bitrateKbps >= 3000) subScore += 5;
+    subScore += qualityBonus;
 
     if (sid?.lastSeenAt) {
       const seenMs = Date.parse(sid.lastSeenAt);
@@ -632,11 +709,13 @@ export function curateChannel(channel) {
 
   let score = tier === 'S' ? 60 : tier === 'A' ? 42 : 24;
 
+  const hasUltraHd = ids.some(isUltraHdStream);
   const hasHiRes = ids.some(id =>
-    (id.qualityTags || []).some(t => /^(FHD|1080P|4K|UHD|50FPS|60FPS)$/i.test(t)) ||
-    /\b(FHD|1080p|4K|UHD|50fps|60fps)\b/i.test(id.originalName || '')
+    (id.qualityTags || []).some(t => /^(FHD|1080P|4K|UHD|2160P|50FPS|60FPS|HDR|HDR10\+?|DV)$/i.test(t)) ||
+    /\b(FHD|1080p|4K|UHD|2160p|50fps|60fps|HDR|HDR10\+?|Dolby\s*Vision)\b/i.test(id.originalName || '')
   );
-  if (hasHiRes) score += 10;
+  if (hasUltraHd) score += 14;
+  else if (hasHiRes) score += 10;
 
   const sourceCount = new Set(ids.flatMap(id => id.sources || [])).size;
   if (sourceCount > 1) score += 15;

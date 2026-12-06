@@ -21,6 +21,7 @@ export interface AppState {
   curationMode: CurationFilterMode;
   searchQuery: string;
   filterSmooth: boolean;
+  filterUltraHd: boolean;
   filterHideDead: boolean;
   sortBy: 'score' | 'name' | 'peers';
   showSources: boolean;
@@ -35,6 +36,7 @@ export type Action =
   | { type: 'SET_CURATION_MODE'; mode: CurationFilterMode }
   | { type: 'SET_SEARCH'; query: string }
   | { type: 'TOGGLE_SMOOTH' }
+  | { type: 'TOGGLE_ULTRA_HD' }
   | { type: 'TOGGLE_HIDE_DEAD' }
   | { type: 'SET_SORT'; sortBy: 'score' | 'name' | 'peers' }
   | { type: 'UPDATE_PROBE'; channelKey: string; cidIndex: number; telemetry: TelemetryResult }
@@ -88,6 +90,7 @@ export const defaultState: AppState = {
   curationMode: 'curated',
   searchQuery: '',
   filterSmooth: false,
+  filterUltraHd: false,
   filterHideDead: false,
   sortBy: 'score',
   showSources: false,
@@ -139,6 +142,8 @@ export function storeReducer(state: AppState, action: Action): AppState {
       return { ...state, searchQuery: action.query };
     case 'TOGGLE_SMOOTH':
       return { ...state, filterSmooth: !state.filterSmooth };
+    case 'TOGGLE_ULTRA_HD':
+      return { ...state, filterUltraHd: !state.filterUltraHd };
     case 'TOGGLE_HIDE_DEAD':
       return { ...state, filterHideDead: !state.filterHideDead };
     case 'SET_SORT':
@@ -150,6 +155,7 @@ export function storeReducer(state: AppState, action: Action): AppState {
         curationMode: 'curated',
         searchQuery: '',
         filterSmooth: false,
+        filterUltraHd: false,
         filterHideDead: false,
       };
 

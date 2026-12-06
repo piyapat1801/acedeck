@@ -11,7 +11,7 @@ import { reconcileAndMergeChannels } from '../../server/channel-merge.mjs';
 import { hasOwn, isPlainObject, validateStorePayload } from '../../server/validation.mjs';
 import verifiedPresets from '../../server/verified-presets.json';
 
-export const CURRENT_STORE_VERSION = 3;
+export const CURRENT_STORE_VERSION = 4;
 
 const DB_NAME = 'acedeck-standalone-db';
 const DB_VERSION = 1;

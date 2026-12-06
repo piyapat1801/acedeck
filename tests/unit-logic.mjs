@@ -17,6 +17,9 @@ import {
   rankStreamIds,
   isValidStreamEntry,
   isEventTitledChannel,
+  isUltraHdQualityTag,
+  isHighFrameRateTag,
+  isUltraHdStream,
 } from '../shared/channel-rules.mjs';
 import { parseM3UText, extractFromHTMLText, buildKeywordQueryUrl } from '../server/aggregator.mjs';
 import { calculateScore, probeStream, probeHLSUrl } from '../server/prober.mjs';
@@ -203,6 +206,8 @@ async function main() {
     assert.ok(migrated.sources.some(s => s.id === 'custom-1'));
     assert.equal(migrated.sources.some(s => s.id === 'preset-acestream-api-sport'), false);
     assert.ok(migrated.sources.some(s => s.id === 'preset-acestream-api-combat'));
+    assert.ok(migrated.sources.some(s => s.id === 'preset-acestream-api-f1-uhd'));
+    assert.ok(migrated.sources.some(s => s.id === 'preset-search-ace-f1-uhd'));
     assert.ok(migrated.sources.some(s => s.id === 'preset-community-pinovski-sports'));
   });
 
@@ -1304,6 +1309,87 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
     };
     assert.equal(parser.isEventLive(staleUpcoming, now), true);
     assert.equal(parser.isEventFinished(staleUpcoming, now), false);
+  });
+
+  test('F1 4K/HDR & Apple TV F1: tag extraction, 4K-first ranking, Apple TV F1 curation/linking, and UHD filter', () => {
+    // 1. Tag normalization & Ultra-HD detection
+    const normApple = normalizeChannelName('Apple TV+ F1 4K Dolby Vision HDR 60fps H.265 [US]');
+    assert.equal(normApple.canonical, 'Apple TV F1');
+    assert.deepEqual(normApple.regions, ['US']);
+    assert.ok(normApple.tags.includes('4K'));
+    assert.ok(normApple.tags.includes('DV'));
+    assert.ok(normApple.tags.includes('HDR'));
+    assert.ok(normApple.tags.includes('60FPS'));
+    assert.ok(normApple.tags.includes('HEVC'));
+    assert.equal(isUltraHdQualityTag('4K'), true);
+    assert.equal(isUltraHdQualityTag('DV'), true);
+    assert.equal(isUltraHdQualityTag('1080P'), false);
+    assert.equal(isHighFrameRateTag('60FPS'), true);
+    assert.equal(isUltraHdStream({ qualityTags: ['4K', 'HDR'] }), true);
+    assert.equal(isUltraHdStream({ qualityTags: ['1080P'], originalName: 'Sky Sports F1 1080p' }), false);
+
+    // 2. Categorization, curation, and aliases for Apple TV F1 & F1 TV Pro
+    assert.equal(categorizeChannel('Apple TV F1'), 'f1');
+    assert.equal(curateChannel({ canonicalName: 'Apple TV F1', ids: [] }).tier, 'S');
+    assert.equal(normalizeChannelName('F1 TV Pro 2160p HDR10').canonical, 'F1 TV');
+    assert.equal(categorizeChannel('F1 TV'), 'f1');
+    assert.equal(curateChannel({ canonicalName: 'F1 TV', ids: [] }).tier, 'S');
+    assert.ok(getSearchAliases('Apple TV F1').includes('Apple TV'));
+    assert.ok(getSearchAliases('Sky Sports F1').includes('Sky F1'));
+
+    // 3. 4K-first stream ranking (4K beats HD even with higher avail; dead 4K still loses to healthy HD)
+    const rankedF1 = rankStreamIds([
+      { cid: '1'.repeat(40), protocol: 'acestream', originalName: 'DAZN F1 HD', qualityTags: ['HD'], availability: 1, bitrateKbps: 1200, sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null },
+      { cid: '2'.repeat(40), protocol: 'acestream', originalName: 'DAZN F1 4K HDR 60fps', qualityTags: ['4K', 'HDR', '60FPS'], availability: 0.75, bitrateKbps: 9000, sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: null },
+      { cid: '3'.repeat(40), protocol: 'acestream', originalName: 'DAZN F1 4K Dead', qualityTags: ['4K'], availability: 1, sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: { score: 0, rating: 'dead' } },
+    ]);
+    assert.equal(rankedF1[0].cid, '2'.repeat(40));
+    assert.equal(rankedF1[0].isPrimary, true);
+    assert.equal(rankedF1[1].cid, '1'.repeat(40));
+    assert.equal(rankedF1[2].cid, '3'.repeat(40));
+
+    // Smooth 4K beats smooth 720p; UK/US tie-breaks among equal 4K quality
+    const rankedSmooth = rankStreamIds([
+      { cid: '4'.repeat(40), protocol: 'acestream', originalName: 'Sky F1 720p [UK]', regionTags: ['UK'], qualityTags: ['720P'], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: { score: 88, rating: 'smooth' } },
+      { cid: '5'.repeat(40), protocol: 'acestream', originalName: 'Sky F1 4K [DE]', regionTags: ['DE'], qualityTags: ['4K'], sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: { score: 80, rating: 'smooth' } },
+      { cid: '6'.repeat(40), protocol: 'acestream', originalName: 'Sky F1 4K [UK]', regionTags: ['UK'], qualityTags: ['4K'], sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: { score: 80, rating: 'smooth' } },
+    ]);
+    assert.equal(rankedSmooth[0].cid, '6'.repeat(40));
+    assert.equal(rankedSmooth[1].cid, '5'.repeat(40));
+    assert.equal(rankedSmooth[2].cid, '4'.repeat(40));
+
+    // 4. F1 schedule linker matches Apple TV broadcast hint for F1 (and ignores Apple TV for NBA)
+    const schedChannels = {
+      'apple-tv-f1': { canonicalName: 'Apple TV F1', category: 'f1', tier: 'S', curationScore: 95, ids: [{ cid: '7'.repeat(40), qualityTags: ['4K', 'DV'], isPrimary: true }] },
+      'sky-f1': { canonicalName: 'Sky Sports F1', category: 'f1', tier: 'S', curationScore: 90, ids: [{ cid: '8'.repeat(40), qualityTags: ['1080P'], isPrimary: true }] },
+    };
+    const linked = linkEventsToChannels(
+      [
+        { id: 'auto-f1-1', title: 'Abu Dhabi Grand Prix — Race', league: 'F1', origin: 'auto', broadcastHints: ['Apple TV'], linkedChannels: [] },
+        { id: 'auto-nba-2', title: 'Lakers vs Celtics', league: 'NBA', origin: 'auto', broadcastHints: ['Apple TV'], linkedChannels: [] },
+      ],
+      schedChannels
+    );
+    assert.ok(linked[0].confirmedChannels.includes('apple-tv-f1'));
+    assert.equal(linked[0].channelMatchQuality, 'confirmed');
+    assert.equal(linked[1].linkedChannels.includes('apple-tv-f1'), false);
+
+    // 5. channelQuery Ultra-HD filter & count + storeReducer TOGGLE_ULTRA_HD
+    const uhdFiltered = channelQuery.filterChannels(schedChannels, {
+      activeCategory: 'all',
+      curationMode: 'curated',
+      searchQuery: '',
+      filterSmooth: false,
+      filterUltraHd: true,
+      filterHideDead: false,
+    });
+    assert.deepEqual(Object.keys(uhdFiltered), ['apple-tv-f1']);
+    assert.equal(channelQuery.countUltraHdChannels(schedChannels, 'curated'), 1);
+
+    let st = reducerMod.storeReducer(reducerMod.defaultState, { type: 'TOGGLE_ULTRA_HD' });
+    assert.equal(st.filterUltraHd, true);
+    st = reducerMod.storeReducer(st, { type: 'RESET_FILTERS' });
+    assert.equal(st.filterUltraHd, false);
   });
 
   console.log(`\nUnit tests: ${passed} passed, ${failed} failed\n`);

@@ -14,6 +14,9 @@ export interface StreamRank {
 }
 
 export const PREFERRED_REGIONS: Set<string>;
+export function isUltraHdQualityTag(tag: string): boolean;
+export function isHighFrameRateTag(tag: string): boolean;
+export function isUltraHdStream(sid: StreamID | null | undefined): boolean;
 export function normalizeChannelName(raw: string): NormalizeResult;
 export function getSearchAliases(canonicalName: string): string[];
 export function generateChannelKey(canonical: string, fallbackSeed?: string): string;
