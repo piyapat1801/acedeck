@@ -17,6 +17,8 @@ android/capacitor-cordova-android-plugins/
 *.jks
 
 # Local runtime data & test backups
+config/sources.local.json
+config/*.local.json
 data/store.json
 data/store.json.*
 data/.e2e-temp/

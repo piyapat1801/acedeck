@@ -39,10 +39,10 @@ export function useSyncActions({
   const findingBackupsRef = useRef<string | null>(null);
 
   /* ── Sync All (with Local Engine enrichment & dead-link auto-prune feedback) ── */
-  const handleSyncAll = useCallback(async () => {
+  const handleSyncAll = useCallback(async (): Promise<boolean> => {
     if (syncingRef.current || syncingOneRef.current) {
       notify('กำลังซิงค์ข้อมูลอยู่ กรุณารอสักครู่', 'info');
-      return;
+      return false;
     }
     syncingRef.current = true;
     setSyncing(true);
@@ -56,13 +56,24 @@ export function useSyncActions({
         dispatch({ type: 'SET_SOURCES', sources: data.sources });
       } else {
         const storeRes = await fetchStore();
-        if (Array.isArray(storeRes.sources)) dispatch({ type: 'SET_SOURCES', sources: storeRes.sources });
+        if (Array.isArray(storeRes.sources)) {
+          skipNextSave();
+          dispatch({ type: 'SET_SOURCES', sources: storeRes.sources });
+        }
       }
-      const okCount = data.results.filter(r => r.status === 'ok').length;
-      if (okCount === 0 && data.results.length > 0) {
-        notify(`ซิงค์แหล่งข้อมูลไม่สำเร็จ (0/${data.results.length} แหล่งข้อมูลล้มเหลว)`, 'error');
+      const localResults = Array.isArray(data.localConfigResults) ? data.localConfigResults : [];
+      const storeOkCount = data.results.filter(r => r.status === 'ok').length;
+      const localOkCount = localResults.filter(r => r.status === 'ok').length;
+      const totalAttempted = data.results.length + localResults.length;
+      const totalOk = storeOkCount + localOkCount;
+
+      if (totalOk === 0 && totalAttempted > 0) {
+        notify(`ซิงค์แหล่งข้อมูลไม่สำเร็จ (0/${totalAttempted} แหล่งข้อมูลล้มเหลว)`, 'error');
       } else {
         const extras: string[] = [];
+        if (typeof data.localConfigCount === 'number' && data.localConfigCount > 0) {
+          extras.push(`+${data.localConfigCount} จากแหล่งส่วนตัว`);
+        }
         if (typeof data.localEngineCount === 'number' && data.localEngineCount > 0) {
           extras.push(`+${data.localEngineCount} จาก Engine`);
         }
@@ -70,7 +81,7 @@ export function useSyncActions({
           extras.push(`ล้างลิงก์ตาย ${data.prunedStreams}`);
         }
         const suffix = extras.length > 0 ? ` · ${extras.join(' · ')}` : '';
-        notify(`ซิงค์เสร็จสิ้น (${okCount}/${data.results.length} แหล่งข้อมูล${suffix})`, 'info');
+        notify(`ซิงค์เสร็จสิ้น (${totalOk}/${totalAttempted} แหล่งข้อมูล${suffix})`, 'info');
       }
 
       // Also refresh live sports schedule silently against the newly synced channel library
@@ -94,8 +105,10 @@ export function useSyncActions({
           setSyncingSchedule(false);
         }
       }
+      return true;
     } catch {
       notify('ซิงค์แหล่งข้อมูลไม่สำเร็จ กรุณาลองใหม่', 'error');
+      return false;
     } finally {
       syncingRef.current = false;
       setSyncing(false);

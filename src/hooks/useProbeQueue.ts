@@ -5,8 +5,9 @@ import type { Dispatch, MutableRefObject } from 'react';
 import type { AppStore, EngineStatus, ProbeResult } from '@/types';
 import type { Action } from '@/state/storeReducer';
 import { probeStreamApi } from '@/api/acedeckApi';
-import { computeStreamRank, hasPreferredRegion } from '@/utils/categorizer';
+import { computeStreamRank } from '@/utils/categorizer';
 import { isHLSStream, isInfohashStream } from '@/utils/m3u';
+import { shouldAutoPromoteStream } from '@/utils/probePromote';
 import type { NotifyFn } from './useToast';
 
 export interface QueueItem {
@@ -83,39 +84,21 @@ export function useProbeQueue({ storeRef, engineRef, dispatch, notify }: UseProb
     };
   }, []);
 
-  /* ── Helper: maybe auto-promote after a probe result (with EN/UK/TH tie-breaker) ── */
+  /* ── Helper: maybe auto-promote after a probe result (aligned with computeStreamRank: 4K/HDR + EN/UK/TH) ── */
   const maybeAutoPromote = useCallback(
     (channelKey: string, cidIndex: number, telemetry: ProbeResult['telemetry']): boolean => {
       const currentStore = storeRef.current;
       if (!currentStore.settings.autoPromote) return false;
-      if (telemetry.rating !== 'smooth' && telemetry.rating !== 'unstable') return false;
 
+      if (!Object.prototype.hasOwnProperty.call(currentStore.channels, channelKey)) return false;
       const ch = currentStore.channels[channelKey];
-      if (!ch) return false;
+      if (!ch || !Array.isArray(ch.ids) || ch.ids.length === 0) return false;
       const testedSid = ch.ids[cidIndex];
-      const primary = ch.ids.find(id => id.isPrimary);
-      if (!testedSid || !primary || primary === testedSid || primary.isPinned) return false;
+      const primary = ch.ids.find(id => id.isPrimary) || ch.ids[0];
+      if (!shouldAutoPromoteStream(primary, testedSid, telemetry)) return false;
 
-      const primaryRating = primary.lastProbe?.rating || 'untested';
-      const testedRatingRank = RATING_RANK[telemetry.rating] ?? 0;
-      const primaryRatingRank = RATING_RANK[primaryRating] ?? 1;
-
-      // Always promote if tested stream is strictly healthier (e.g. smooth > unstable/dead, or unstable > dead)
-      if (testedRatingRank > primaryRatingRank) {
-        dispatch({ type: 'PROMOTE', channelKey, cidIndex });
-        return true;
-      }
-
-      // Within the same health tier (e.g. both smooth), promote if effective score (including +8 EN/UK/TH bonus) beats primary
-      if (testedRatingRank === primaryRatingRank && telemetry.rating === 'smooth') {
-        const testedEff = telemetry.score + (hasPreferredRegion(testedSid) ? 8 : 0);
-        const primaryEff = (primary.lastProbe?.score ?? -1) + (hasPreferredRegion(primary) ? 8 : 0);
-        if (testedEff > primaryEff) {
-          dispatch({ type: 'PROMOTE', channelKey, cidIndex });
-          return true;
-        }
-      }
-      return false;
+      dispatch({ type: 'PROMOTE', channelKey, cidIndex });
+      return true;
     },
     [dispatch, storeRef]
   );
@@ -241,6 +224,7 @@ export function useProbeQueue({ storeRef, engineRef, dispatch, notify }: UseProb
   /* ── Per-Channel "Find Smoothest Stream" (tests all testable streams of one channel) ── */
   const testChannelBest = useCallback(
     (channelKey: string) => {
+      if (!Object.prototype.hasOwnProperty.call(storeRef.current.channels, channelKey)) return;
       const ch = storeRef.current.channels[channelKey];
       if (!ch || !ch.ids.length) return;
 
@@ -413,6 +397,7 @@ export function useProbeQueue({ storeRef, engineRef, dispatch, notify }: UseProb
           item.escalateBackups &&
           (data.telemetry.rating === 'dead' || data.telemetry.rating === 'unstable')
         ) {
+          if (!Object.prototype.hasOwnProperty.call(storeRef.current.channels, item.channelKey)) return;
           const ch = storeRef.current.channels[item.channelKey];
           if (!ch || ch.ids.length <= 1) return;
           const engineOnline = engineRef ? engineRef.current.online : true;

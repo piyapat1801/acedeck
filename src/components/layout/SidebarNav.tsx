@@ -18,9 +18,11 @@ import {
   Globe,
   PanelLeftClose,
   PanelLeftOpen,
+  FolderDot,
 } from 'lucide-react';
 import type { CategoryKey, EngineStatus, Settings } from '@/types';
 import { CATEGORIES } from '@/types';
+import type { LocalSourceSummary } from '@/api/acedeckApi';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { AceDeckPlayer, isNativeAndroid } from '@/native/platform';
@@ -42,13 +44,17 @@ const CATEGORY_ICONS: Record<CategoryKey, React.FC<{ className?: string }>> = {
 export interface SidebarNavProps {
   collapsed: boolean;
   activeCategory: CategoryKey;
+  activeSourceFilter?: string | null;
   categoryCounts: Record<string, number>;
+  localSources?: LocalSourceSummary[];
+  localSourceCounts?: Record<string, number>;
   sourcesCount: number;
   hiddenCount?: number;
   engine: EngineStatus;
   settings: Pick<Settings, 'engineHost' | 'enginePort'>;
   onToggleCollapse?: () => void;
   onSelectCategory: (category: CategoryKey) => void;
+  onSelectSourceFilter?: (sourceId: string | null) => void;
   onOpenDiscover: () => void;
   onOpenSources: () => void;
   onOpenSettings: () => void;
@@ -58,13 +64,17 @@ export interface SidebarNavProps {
 export const SidebarNav: React.FC<SidebarNavProps> = ({
   collapsed,
   activeCategory,
+  activeSourceFilter = null,
   categoryCounts,
+  localSources = [],
+  localSourceCounts = {},
   sourcesCount,
   hiddenCount = 0,
   engine,
   settings,
   onToggleCollapse,
   onSelectCategory,
+  onSelectSourceFilter,
   onOpenDiscover,
   onOpenSources,
   onOpenSettings,
@@ -126,7 +136,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       )}
       {CATEGORIES.map(cat => {
         const Icon = CATEGORY_ICONS[cat.key];
-        const active = activeCategory === cat.key;
+        const active = activeCategory === cat.key && !activeSourceFilter;
         return (
           <button
             key={cat.key}
@@ -158,6 +168,50 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
           </button>
         );
       })}
+
+      {/* Dynamic Local Config Sources (auto-populated from config/sources.local.json) */}
+      {localSources.filter(s => s.enabled).length > 0 && onSelectSourceFilter && (
+        <div className="mt-2 border-t border-border/70 pt-2">
+          {!collapsed && (
+            <div className="px-2 pb-1 text-xs font-medium text-muted-foreground">แหล่งส่วนตัว</div>
+          )}
+          {localSources
+            .filter(s => s.enabled)
+            .map(src => {
+              const active = activeSourceFilter === src.id;
+              return (
+                <button
+                  key={src.id}
+                  type="button"
+                  onClick={() => {
+                    onSelectSourceFilter(src.id);
+                    onSelectClose?.();
+                  }}
+                  title={src.name}
+                  aria-label={src.name}
+                  aria-current={active ? 'page' : undefined}
+                  className={cn(
+                    'flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-xs font-medium leading-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    collapsed && 'justify-center px-0',
+                    active
+                      ? 'bg-accent text-foreground'
+                      : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground'
+                  )}
+                >
+                  <FolderDot className={cn('h-4 w-4 shrink-0', active ? 'text-amber-400' : 'text-amber-400/80')} />
+                  {!collapsed && (
+                    <>
+                      <span className="flex-1 truncate py-0.5 text-left">{src.name}</span>
+                      <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                        {localSourceCounts[src.id] || 0}
+                      </span>
+                    </>
+                  )}
+                </button>
+              );
+            })}
+        </div>
+      )}
     </div>
 
     {/* System Actions (Pinned above Engine Footer) */}

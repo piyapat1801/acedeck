@@ -1,51 +1,14 @@
 // ── AceDeck Prober — Strict HD Ace Stream Telemetry + Real HLS Segment Prober ──
 
 import { fetch, fetchWithTimeout } from './fetch-polyfill.mjs';
+import { isValidExternalHttpUrl, resolveEngineCallbackUrl } from './validation.mjs';
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const HLS_MANIFEST_MAX_BYTES = 256 * 1024;
 const HLS_SEGMENT_MAX_BYTES = 256 * 1024;
 
-const BLOCKED_METADATA_HOSTS = new Set([
-  '169.254.169.254',
-  'metadata.google.internal',
-  'metadata.goog',
-]);
-
-function resolveEngineCallbackUrl(rawUrl, engineUrl) {
-  if (typeof rawUrl !== 'string' || !rawUrl) return null;
-  try {
-    const u = new URL(rawUrl);
-    const eng = new URL(engineUrl);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-    if (u.origin === eng.origin) return u.toString();
-    const isLoopback = u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '::1';
-    if (isLoopback && (u.port || '80') === (eng.port || '80')) {
-      u.protocol = eng.protocol;
-      u.hostname = eng.hostname;
-      u.port = eng.port;
-      return u.toString();
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 function isBlockedMetadataUrl(urlStr) {
-  try {
-    const u = new URL(String(urlStr || '').trim());
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return true;
-    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    if (!host) return true;
-    return (
-      BLOCKED_METADATA_HOSTS.has(host) ||
-      host.startsWith('169.254.') ||
-      host.startsWith('::ffff:a9fe:')
-    );
-  } catch {
-    return true;
-  }
+  return !isValidExternalHttpUrl(urlStr);
 }
 
 function createAbortError() {
@@ -811,7 +774,7 @@ async function fallbackByteProbe(cid, engineUrl, durationSec, param = 'id', sign
     try {
       for await (const chunk of res.body) {
         if (startupMs === null) startupMs = Date.now() - t0;
-        bytesReceived += chunk.length;
+        bytesReceived += toUint8Array(chunk).byteLength;
 
         if (bytesReceived >= MAX_BYTES) {
           reachedLimit = true;

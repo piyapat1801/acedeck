@@ -2,9 +2,9 @@
 
 import cors from 'cors';
 
-const ALLOWED_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+const ALLOWED_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
 const MUTATING_POST_RE =
-  /^\/api\/(store(\/curate)?|probe|discover|engine\/play|sources\/sync-all|sources\/sync\/[^/]+|schedule\/sync)\/?$/;
+  /^\/api\/(store(\/curate)?|probe|discover|engine\/(play|settings)|sources\/sync-(all|local)|sources\/sync\/[^/]+|schedule\/sync|channels\/[^/]+\/find-backups)\/?$/i;
 
 export const corsMiddleware = cors({
   origin(origin, callback) {

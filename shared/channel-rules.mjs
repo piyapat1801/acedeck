@@ -97,6 +97,7 @@ const PIPE_URL_OR_DIST_RE = /\s*\|\s*(?:https?:\/\/|ipfs\.io|shickat|elcano|new\
 const RAW_URL_RE = /\bhttps?:\/\/\S+/gi;
 const DISTRIBUTOR_WORDS_RE = /\b(?:shickat(?:\.\w+)?|elcano(?:\.\w+)?|zeronet|new\s*era|new\s*loop|tronoss)\b/gi;
 const ENLACE_SUFFIX_RE = /(?:\s*[·•|-]\s*|\s+)(?:enlace|link|opci[oó]n|opcion|option|stream|mirror|server|srv)\s*#?\d*\s*$/i;
+const SERVER_PREFIX_RE = /^(?:server|srv|link|stream|mirror|option|opci[oó]n|enlace)\s*#?\d+\s*[:\-–—|]\s*/i;
 // New Era / Elcano 4-hex suffix e.g. "DAZN F1  dc14 - E" / "DAZN F1  6422 - NE" / "895d - E2"
 const SHORT_HEX_DIST_SUFFIX_RE = /\s+[a-f0-9]{4}\s*-\s*(?:E\d*|NE\d*|NL\d*|S\d*|EL\d*)\s*$/i;
 
@@ -377,8 +378,9 @@ export function normalizeChannelName(raw) {
   const tagMatches = input.match(QUALITY_TAG_RE) || [];
   const tags = [...new Set(tagMatches.map(normalizeQualityTag))];
 
-  // Strip distributor spam & short-hex distributor tags (e.g. "8272 - NL") BEFORE extracting regions
+  // Strip distributor spam, leading "Server N:" labels & short-hex distributor tags BEFORE extracting regions
   const withoutDist = input
+    .replace(SERVER_PREFIX_RE, '')
     .replace(ARROW_DISTRIBUTOR_RE, '')
     .replace(PIPE_URL_OR_DIST_RE, '')
     .replace(RAW_URL_RE, '')
@@ -394,8 +396,9 @@ export function normalizeChannelName(raw) {
     .replace(DECORATIVE_EMOJI_RE, ' ')
     .replace(/[*•·]+/g, ' ')
     .replace(NOISE_RE, ' ')
-    .replace(/\s*[|–—-]+\s*$/g, '')
-    .replace(/^\s*[|–—-]+\s*/g, '')
+    .replace(/\s*[|/–—-]+\s*$/g, '')
+    .replace(/^\s*[|/–—-]+\s*/g, '')
+    .replace(/\s+\/\s+/g, ' / ')
     .replace(/\s+/g, ' ')
     .trim();
 

@@ -21,6 +21,7 @@ import {
 import { cn } from '@/lib/utils';
 import { AceDeckPlayer, isNativeAndroid } from '@/native/platform';
 import type { InstalledPlayersInfo } from '@/native/platform';
+import { isAllowedEngineHost } from '../../server/validation.mjs';
 
 interface SettingsDialogProps {
   open: boolean;
@@ -33,8 +34,6 @@ interface SettingsDialogProps {
   onSave: (settings: Settings) => Promise<boolean | void> | boolean | void;
   onLoadDemo: () => void;
 }
-
-const VALID_HOST_RE = /^[a-zA-Z0-9.-]+$/;
 
 export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   open,
@@ -148,8 +147,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     e.preventDefault();
     if (saving) return;
     const trimmedHost = host.trim();
-    if (!trimmedHost || !VALID_HOST_RE.test(trimmedHost)) {
-      setError('กรุณาระบุ Host ที่ถูกต้อง (เช่น 127.0.0.1 หรือ localhost)');
+    if (!trimmedHost || !isAllowedEngineHost(trimmedHost)) {
+      setError('กรุณาระบุ Host ที่ถูกต้อง (เช่น 127.0.0.1, localhost, ::1 หรือ IP วงแลน 192.168.x.x)');
       return;
     }
     const parsedPort = Number(port);
@@ -322,7 +321,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
               )}
 
               <div className="space-y-1.5">
-                <Label htmlFor="settings-autosync">ซิงค์แหล่งข้อมูลอัตโนมัติเมื่อเปิดแอป</Label>
+                <Label htmlFor="settings-autosync">ซิงค์แหล่งข้อมูลอัตโนมัติ (เปิดแอป + เป็นรอบเวลา)</Label>
                 <select
                   id="settings-autosync"
                   aria-label="รอบเวลาซิงค์แหล่งข้อมูลอัตโนมัติ"
@@ -331,10 +330,12 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   className="h-9 w-full rounded-md border border-input bg-card px-2.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <option value={0}>ปิด (ซิงค์เฉพาะตอนกดเอง)</option>
-                  <option value={2}>เมื่อข้อมูลเก่าเกิน 2 ชั่วโมง</option>
-                  <option value={3}>เมื่อข้อมูลเก่าเกิน 3 ชั่วโมง (แนะนำ)</option>
-                  <option value={6}>เมื่อข้อมูลเก่าเกิน 6 ชั่วโมง</option>
-                  <option value={12}>เมื่อข้อมูลเก่าเกิน 12 ชั่วโมง</option>
+                  <option value={0.5}>ทุก 30 นาที (เหมาะกับวันแข่ง)</option>
+                  <option value={1}>ทุก 1 ชั่วโมง</option>
+                  <option value={2}>ทุก 2 ชั่วโมง</option>
+                  <option value={3}>ทุก 3 ชั่วโมง (แนะนำ)</option>
+                  <option value={6}>ทุก 6 ชั่วโมง</option>
+                  <option value={12}>ทุก 12 ชั่วโมง</option>
                 </select>
               </div>
 

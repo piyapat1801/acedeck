@@ -8,7 +8,7 @@ import {
   isValidStreamEntry,
 } from '../../shared/channel-rules.mjs';
 import { reconcileAndMergeChannels } from '../../server/channel-merge.mjs';
-import { hasOwn, isPlainObject, validateStorePayload } from '../../server/validation.mjs';
+import { hasOwn, isPlainObject, isReservedPrototypeKey, validateStorePayload } from '../../server/validation.mjs';
 import verifiedPresets from '../../server/verified-presets.json';
 
 export const CURRENT_STORE_VERSION = 4;
@@ -119,43 +119,62 @@ async function writeRawStore(store: AppStore): Promise<void> {
   }
 }
 
+function sanitizeSettings(raw: unknown, defaults: AppStore['settings']): AppStore['settings'] {
+  const out: Record<string, unknown> = { ...defaults };
+  if (!isPlainObject(raw)) return out as unknown as AppStore['settings'];
+  for (const [k, v] of Object.entries(raw)) {
+    if (!k || isReservedPrototypeKey(k)) continue;
+    out[k] = v;
+  }
+  return out as unknown as AppStore['settings'];
+}
+
 function sanitizeHiddenChannels(raw: unknown): Record<string, string> {
   if (!isPlainObject(raw)) return {};
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(raw)) {
-    if (k && typeof v === 'string') out[k] = v.slice(0, 200);
+    if (!k || isReservedPrototypeKey(k) || typeof v !== 'string') continue;
+    out[k] = v.slice(0, 200);
   }
   return out;
 }
 
 function sanitizeChannelsInMemory(store: AppStore): AppStore {
   if (!isPlainObject(store.channels)) return store;
-  for (const ch of Object.values(store.channels)) {
-    if (!isPlainObject(ch) || !Array.isArray(ch.ids) || ch.ids.length === 0) continue;
-    const validIds = ch.ids.filter(id => isValidStreamEntry(id));
-    if (validIds.length !== ch.ids.length) {
-      if (validIds.length > 0 && !validIds.some(id => id.isPrimary)) {
-        ch.ids = validIds.map((id, idx) => ({ ...id, isPrimary: idx === 0 }));
-      } else {
-        ch.ids = validIds;
+  const cleanChannels: Record<string, Channel> = {};
+  for (const [key, ch] of Object.entries(store.channels)) {
+    if (!key || isReservedPrototypeKey(key) || !isPlainObject(ch)) continue;
+    if (Array.isArray(ch.ids) && ch.ids.length > 0) {
+      const validIds = ch.ids.filter(id => isValidStreamEntry(id));
+      if (validIds.length !== ch.ids.length) {
+        if (validIds.length > 0 && !validIds.some(id => id.isPrimary)) {
+          ch.ids = validIds.map((id, idx) => ({ ...id, isPrimary: idx === 0 }));
+        } else {
+          ch.ids = validIds;
+        }
       }
     }
+    cleanChannels[key] = ch;
   }
+  store.channels = cleanChannels;
   return store;
 }
 
 function migrateStoreIfNeeded(parsed: Record<string, unknown>): { store: AppStore; migrated: boolean } {
   const defaults = createDefaultStandaloneStore();
   const currentVersion = typeof parsed.storeVersion === 'number' ? parsed.storeVersion : 0;
+  const hasReservedRootKey = Object.keys(parsed).some(isReservedPrototypeKey);
+  const rawSettings = isPlainObject(parsed.settings) ? parsed.settings : null;
+  const hasReservedSettingsKey = rawSettings ? Object.keys(rawSettings).some(isReservedPrototypeKey) : false;
   const rawChannels = isPlainObject(parsed.channels) ? (parsed.channels as Record<string, Channel>) : {};
   const hasEmptyKey = hasOwn(rawChannels, '');
+  const hasReservedChannelKey = Object.keys(rawChannels).some(isReservedPrototypeKey);
+  const rawHidden = isPlainObject(parsed.hiddenChannels) ? parsed.hiddenChannels : null;
+  const hasReservedHiddenKey = rawHidden ? Object.keys(rawHidden).some(isReservedPrototypeKey) : false;
 
   const base: AppStore = {
     storeVersion: currentVersion || CURRENT_STORE_VERSION,
-    settings: {
-      ...defaults.settings,
-      ...(isPlainObject(parsed.settings) ? parsed.settings : {}),
-    },
+    settings: sanitizeSettings(parsed.settings, defaults.settings),
     sources: Array.isArray(parsed.sources) ? (parsed.sources as Source[]) : [],
     channels: rawChannels,
     schedule: Array.isArray(parsed.schedule) ? (parsed.schedule as AppStore['schedule']) : [],
@@ -164,13 +183,20 @@ function migrateStoreIfNeeded(parsed: Record<string, unknown>): { store: AppStor
     hiddenChannels: sanitizeHiddenChannels(parsed.hiddenChannels),
   };
 
-  if (currentVersion >= CURRENT_STORE_VERSION && !hasEmptyKey) {
+  if (
+    currentVersion >= CURRENT_STORE_VERSION &&
+    !hasReservedRootKey &&
+    !hasReservedSettingsKey &&
+    !hasEmptyKey &&
+    !hasReservedChannelKey &&
+    !hasReservedHiddenKey
+  ) {
     return { store: sanitizeChannelsInMemory(base), migrated: false };
   }
 
   const preMerged: Record<string, Channel> = {};
   for (const [k, ch] of Object.entries(rawChannels)) {
-    if (k === '' || !isPlainObject(ch)) continue;
+    if (k === '' || isReservedPrototypeKey(k) || !isPlainObject(ch)) continue;
     preMerged[k] = {
       ...ch,
       ids: Array.isArray(ch.ids) ? ch.ids.map(id => ({ ...id })) : [],

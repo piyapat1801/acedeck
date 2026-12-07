@@ -16,6 +16,7 @@ import {
   AlertTriangle,
   Sparkles,
   ExternalLink,
+  FolderDot,
 } from 'lucide-react';
 import type { CategoryKey, EngineStatus } from '@/types';
 import { CATEGORIES } from '@/types';
@@ -37,6 +38,7 @@ const CATEGORY_ICONS: Record<CategoryKey, React.FC<{ className?: string }>> = {
 
 export interface WorkspaceHeaderProps {
   activeCategory: CategoryKey;
+  activeSourceLabel?: string | null;
   smoothChannelsCount: number;
   ultraHdChannelsCount?: number;
   liveMatchesCount: number;
@@ -66,6 +68,7 @@ const OFFICIAL_F1_LINKS = [
 
 export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
   activeCategory,
+  activeSourceLabel = null,
   smoothChannelsCount,
   ultraHdChannelsCount = 0,
   liveMatchesCount,
@@ -80,16 +83,17 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
   onOpenSettings,
 }) => {
   const categoryMeta = CATEGORIES.find(c => c.key === activeCategory) || CATEGORIES[0];
-  const CategoryIcon = CATEGORY_ICONS[activeCategory] || LayoutGrid;
+  const CategoryIcon = activeSourceLabel ? FolderDot : (CATEGORY_ICONS[activeCategory] || LayoutGrid);
+  const headingLabel = activeSourceLabel || categoryMeta.label;
   const shownCount = Math.min(visibleCount, sortedCount);
 
   return (
     <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-border bg-card/40 px-4 py-2.5">
       {/* Left: Active Category Context & Count */}
       <div className="flex min-w-0 items-center gap-2">
-        <CategoryIcon className="h-4 w-4 shrink-0 text-primary" />
+        <CategoryIcon className={cn('h-4 w-4 shrink-0', activeSourceLabel ? 'text-amber-400' : 'text-primary')} />
         <h1 className="truncate py-0.5 text-sm font-semibold leading-normal text-foreground">
-          {categoryMeta.label}
+          {headingLabel}
         </h1>
         <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
           {shownCount < sortedCount ? `${shownCount} / ${sortedCount} ช่อง` : `${sortedCount} ช่อง`}

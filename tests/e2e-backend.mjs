@@ -245,6 +245,10 @@ acestream://${ID_SLOW}
             },
           ],
         }));
+      } else if (url.pathname === '/espn/soccer/ita.1/scoreboard') {
+        // Simulate malicious 302 SSRF redirect on one league feed to verify schedule-fetcher blocks it cleanly
+        res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
+        res.end();
       } else if (url.pathname.startsWith('/espn/')) {
         // Other ESPN leagues (including racing/f1) return empty so Jolpi F1 fallback triggers
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -604,6 +608,8 @@ function startBackend() {
       ...process.env,
       ACEDECK_PORT: String(BACKEND_PORT),
       ACEDECK_DATA_DIR: tempDataDir,
+      ACEDECK_DISABLE_BG_SYNC: '1',
+      ACEDECK_LOCAL_SOURCES_PATH: join(tempDataDir, 'sources.local.json'),
       ACEDECK_DISCOVER_API_URL: `${MOCK_SOURCE_URL}/acestream-api-mock`,
       ACEDECK_ESPN_BASE_URL: `${MOCK_SOURCE_URL}/espn`,
       ACEDECK_JOLPI_F1_URL: `${MOCK_SOURCE_URL}/jolpi-f1`,
@@ -1441,6 +1447,8 @@ function spawnBackendProcess(port, dataDir) {
         ...process.env,
         ACEDECK_PORT: String(port),
         ACEDECK_DATA_DIR: dataDir,
+        ACEDECK_DISABLE_BG_SYNC: '1',
+        ACEDECK_LOCAL_SOURCES_PATH: join(dataDir, 'sources.local.json'),
         ACEDECK_DISCOVER_API_URL: `${MOCK_SOURCE_URL}/acestream-api-mock`,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -1756,6 +1764,14 @@ async function testScheduleSync() {
   const times = data.events.map(ev => new Date(ev.startTime).getTime());
   const sortedChrono = times.every((t, i) => i === 0 || t >= times[i - 1]);
   assert(sortedChrono, 'Schedule sync sorts merged events chronologically');
+
+  // Verify SerieA 302 redirect to cloud metadata SSRF was blocked cleanly without affecting other feeds
+  const serieARes = data.feedResults.find(r => r.league === 'SerieA');
+  assert(
+    Boolean(serieARes && serieARes.status === 'error' && /blocked/i.test(serieARes.error || '')),
+    'POST /api/schedule/sync blocks 302 cloud metadata SSRF redirect in ESPN feed',
+    `status=${serieARes?.status}, error=${serieARes?.error}`
+  );
 }
 
 async function testDiscoverEdgeCases() {
@@ -2161,6 +2177,265 @@ async function testStoreSanitizationOnLoadAndCurate() {
 //  MAIN
 // ══════════════════════════════════════════════════════════════
 
+async function testAuditHardeningAndLocalRoutes() {
+  console.log('\n── Test: Audit Hardening (CSRF Coverage, lastScheduleSyncAt Persistence, Local Sources API) ──');
+
+  // 1. CSRF Content-Type guard covers previously unguarded & mixed-case mutating POST endpoints
+  for (const [path, body] of [
+    ['/api/sources/sync-local', '{}'],
+    ['/api/engine/settings', JSON.stringify({ liveBufferSec: 25 })],
+    ['/api/channels/nonexistent/find-backups', '{}'],
+    ['/api/Store', '{}'],
+    ['/API/sources/sync-local', '{}'],
+  ]) {
+    const csrfRes = await nodeFetch(`${BACKEND_URL}${path}`, {
+      method: 'POST',
+      headers: {
+        Origin: 'http://127.0.0.1:5173',
+        'Content-Type': 'text/plain',
+      },
+      body,
+    });
+    assert(
+      csrfRes.status === 415,
+      `CSRF guard rejects text/plain POST ${path} with HTTP 415`,
+      `status=${csrfRes.status}`
+    );
+  }
+
+  // 1b. IPv6 loopback origin http://[::1]:5173 is permitted by CORS/Origin guard
+  const ipv6Cors = await nodeFetch(`${BACKEND_URL}/api/presets`, {
+    headers: { Origin: 'http://[::1]:5173' },
+  });
+  assert(
+    ipv6Cors.status === 200 && ipv6Cors.headers.get('access-control-allow-origin') === 'http://[::1]:5173',
+    'CORS/Origin guard allows IPv6 loopback origin http://[::1]:5173',
+    `status=${ipv6Cors.status}, acao=${ipv6Cors.headers.get('access-control-allow-origin')}`
+  );
+
+  // 2. POST /api/store preserves lastScheduleSyncAt and rejects invalid type
+  const curStore = (await fetchJSON(`${BACKEND_URL}/api/store`)).data;
+  const isoStamp = '2026-12-07T12:00:00.000Z';
+  const saveOk = await fetchJSON(`${BACKEND_URL}/api/store`, {
+    method: 'POST',
+    body: JSON.stringify({ ...curStore, lastScheduleSyncAt: isoStamp }),
+  });
+  assert(saveOk.status === 200 && saveOk.data.ok === true, 'POST /api/store accepts valid lastScheduleSyncAt', `status=${saveOk.status}`);
+
+  const reloaded = (await fetchJSON(`${BACKEND_URL}/api/store`)).data;
+  assert(
+    reloaded.lastScheduleSyncAt === isoStamp,
+    'POST /api/store persists lastScheduleSyncAt instead of stripping it',
+    `got=${reloaded.lastScheduleSyncAt}`
+  );
+
+  const saveBadStamp = await fetchJSON(`${BACKEND_URL}/api/store`, {
+    method: 'POST',
+    body: JSON.stringify({ ...curStore, lastScheduleSyncAt: 12345 }),
+  });
+  assert(
+    saveBadStamp.status === 400,
+    'POST /api/store rejects non-string lastScheduleSyncAt with HTTP 400',
+    `status=${saveBadStamp.status}`
+  );
+
+  // 2b. POST /api/store rejects reserved prototype keys in channels / hiddenChannels and invalid settings constraints
+  const protoChanRes = await fetchJSON(`${BACKEND_URL}/api/store`, {
+    method: 'POST',
+    body: JSON.stringify({ ...curStore, channels: undefined }).replace(
+      '"schedule"',
+      '"channels":{"__proto__":{"canonicalName":"Evil","ids":[]}},"schedule"'
+    ),
+  });
+  assert(
+    protoChanRes.status === 400 && /reserved prototype key/i.test(protoChanRes.data?.error || ''),
+    'POST /api/store rejects __proto__ key in channels with HTTP 400',
+    `status=${protoChanRes.status}, error=${protoChanRes.data?.error}`
+  );
+
+  const ctorHiddenRes = await fetchJSON(`${BACKEND_URL}/api/store`, {
+    method: 'POST',
+    body: JSON.stringify({ ...curStore, hiddenChannels: { constructor: 'Evil' } }),
+  });
+  assert(
+    ctorHiddenRes.status === 400 && /reserved prototype key/i.test(ctorHiddenRes.data?.error || ''),
+    'POST /api/store rejects constructor key in hiddenChannels with HTTP 400',
+    `status=${ctorHiddenRes.status}, error=${ctorHiddenRes.data?.error}`
+  );
+
+  const badSettingsRes = await fetchJSON(`${BACKEND_URL}/api/store`, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...curStore,
+      settings: { ...curStore.settings, autoSyncIntervalHours: null },
+    }),
+  });
+  assert(
+    badSettingsRes.status === 400,
+    'POST /api/store rejects null autoSyncIntervalHours with HTTP 400',
+    `status=${badSettingsRes.status}, error=${badSettingsRes.data?.error}`
+  );
+
+  const protoRootRes = await fetchJSON(`${BACKEND_URL}/api/store`, {
+    method: 'POST',
+    body: JSON.stringify(curStore).replace('{', '{"__proto__":{"polluted":1},'),
+  });
+  assert(
+    protoRootRes.status === 400 && /reserved prototype key/i.test(protoRootRes.data?.error || ''),
+    'POST /api/store rejects top-level __proto__ key with HTTP 400',
+    `status=${protoRootRes.status}, error=${protoRootRes.data?.error}`
+  );
+
+  const badChannelEntryRes = await fetchJSON(`${BACKEND_URL}/api/store`, {
+    method: 'POST',
+    body: JSON.stringify({ ...curStore, channels: { bad: 123 } }),
+  });
+  assert(
+    badChannelEntryRes.status === 400 && /Invalid channels entry/i.test(badChannelEntryRes.data?.error || ''),
+    'POST /api/store rejects non-object channel entry with HTTP 400',
+    `status=${badChannelEntryRes.status}, error=${badChannelEntryRes.data?.error}`
+  );
+
+  // 3. GET /api/sources/local & POST /api/sources/sync-local against isolated mock local config
+  const localCfgPath = join(tempDataDir, 'sources.local.json');
+  const localCid = '9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b';
+  const concurrentM3uCid = '8f7e6d5c4b3a29180716253445566778899aabb0';
+  const localMockServer = createServer((req, res) => {
+    if (req.url === '/ssrf-redirect') {
+      res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
+      res.end();
+      return;
+    }
+    if (req.url === '/concurrent.m3u') {
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'audio/mpegurl' });
+        res.end(`#EXTM3U\n#EXTINF:-1 group-title="Sports",beIN SPORTS 3 HD\nacestream://${concurrentM3uCid}\n`);
+      }, 150);
+      return;
+    }
+    setTimeout(() => {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<div class="ch-title">Sky Sports F1 4K HDR</div><a href="acestream://${localCid}">OPEN</a>`);
+    }, 80);
+  });
+
+  await new Promise(resolve => localMockServer.listen(0, '127.0.0.1', resolve));
+  const localMockPort = localMockServer.address().port;
+  try {
+    writeFileSync(
+      localCfgPath,
+      JSON.stringify({
+        sources: [
+          {
+            id: 'e2e-f1',
+            name: 'E2E Local F1',
+            url: `http://127.0.0.1:${localMockPort}/f1.html`,
+            enabled: true,
+            type: 'html',
+            extract: {
+              labelSelector: 'div.ch-title',
+              idPattern: 'acestream://([a-fA-F0-9]{40})',
+            },
+          },
+          {
+            id: 'e2e-redirect-ssrf',
+            name: 'Redirect SSRF',
+            url: `http://127.0.0.1:${localMockPort}/ssrf-redirect`,
+            enabled: true,
+            type: 'html',
+          },
+        ],
+      }),
+      'utf-8'
+    );
+
+    const statusBefore = await fetchJSON(`${BACKEND_URL}/api/sources/local`);
+    assert(
+      statusBefore.status === 200 && statusBefore.data.exists === true && statusBefore.data.enabledCount === 2,
+      'GET /api/sources/local reports isolated local sources cleanly',
+      `count=${statusBefore.data.count}, enabled=${statusBefore.data.enabledCount}`
+    );
+
+    const syncLocal = await fetchJSON(`${BACKEND_URL}/api/sources/sync-local`, { method: 'POST', body: '{}' });
+    assert(
+      syncLocal.status === 200 && syncLocal.data.extractedCount === 1,
+      'POST /api/sources/sync-local extracts valid local source and isolates SSRF redirect error',
+      `extracted=${syncLocal.data.extractedCount}`
+    );
+    const redirectRes = (syncLocal.data.results || []).find(r => r.sourceId === 'local-e2e-redirect-ssrf');
+    assert(
+      redirectRes && redirectRes.status === 'error' && /blocked/i.test(redirectRes.error || ''),
+      'POST /api/sources/sync-local blocks 302 redirect to cloud metadata SSRF',
+      `status=${redirectRes?.status}, error=${redirectRes?.error}`
+    );
+
+    const statusAfter = await fetchJSON(`${BACKEND_URL}/api/sources/local`);
+    assert(
+      Boolean(statusAfter.data.lastSyncAt),
+      'GET /api/sources/local records lastSyncAt after successful local sync',
+      `lastSyncAt=${statusAfter.data.lastSyncAt}`
+    );
+
+    // 4. Aggregator 302 metadata redirect SSRF blocked end-to-end & concurrent sync serialization
+    const storeForSync = (await fetchJSON(`${BACKEND_URL}/api/store`)).data;
+    storeForSync.sources = [
+      {
+        id: 'src-agg-ssrf',
+        name: 'Aggregator Redirect SSRF',
+        type: 'm3u',
+        url: `http://127.0.0.1:${localMockPort}/ssrf-redirect`,
+        enabled: true,
+        lastSyncStatus: null,
+        lastSyncAt: null,
+        extractedCount: 0,
+      },
+      {
+        id: 'src-concurrent-m3u',
+        name: 'Concurrent Mock M3U',
+        type: 'm3u',
+        url: `http://127.0.0.1:${localMockPort}/concurrent.m3u`,
+        enabled: true,
+        lastSyncStatus: null,
+        lastSyncAt: null,
+        extractedCount: 0,
+      },
+    ];
+    await fetchJSON(`${BACKEND_URL}/api/store`, { method: 'POST', body: JSON.stringify(storeForSync) });
+
+    const ssrfSyncOne = await fetchJSON(`${BACKEND_URL}/api/sources/sync/src-agg-ssrf`, { method: 'POST' });
+    assert(
+      ssrfSyncOne.status === 200 &&
+      ssrfSyncOne.data.result?.status === 'error' &&
+      /blocked/i.test(ssrfSyncOne.data.result?.error || ''),
+      'POST /api/sources/sync/:id blocks 302 redirect to cloud metadata SSRF in aggregator',
+      `status=${ssrfSyncOne.data.result?.status}, error=${ssrfSyncOne.data.result?.error}`
+    );
+
+    // Fire simultaneous sync-all + sync-local + sync/:id to verify serialized execution with no lost updates
+    const [cAll, cLocal, cOne] = await Promise.all([
+      fetchJSON(`${BACKEND_URL}/api/sources/sync-all`, { method: 'POST' }),
+      fetchJSON(`${BACKEND_URL}/api/sources/sync-local`, { method: 'POST', body: '{}' }),
+      fetchJSON(`${BACKEND_URL}/api/sources/sync/src-concurrent-m3u`, { method: 'POST' }),
+    ]);
+    assert(
+      cAll.status === 200 && cLocal.status === 200 && cOne.status === 200,
+      'Simultaneous sync-all + sync-local + sync/:id all succeed cleanly without races',
+      `all=${cAll.status}, local=${cLocal.status}, one=${cOne.status}`
+    );
+    const afterConcurrent = (await fetchJSON(`${BACKEND_URL}/api/store`)).data;
+    const allCidsAfter = new Set(
+      Object.values(afterConcurrent.channels || {}).flatMap(ch => (ch.ids || []).map(i => i.cid))
+    );
+    assert(
+      allCidsAfter.has(localCid) && allCidsAfter.has(concurrentM3uCid),
+      'Serialized concurrent syncs preserved both local-config and store M3U channels',
+      `hasLocal=${allCidsAfter.has(localCid)}, hasM3u=${allCidsAfter.has(concurrentM3uCid)}`
+    );
+  } finally {
+    localMockServer.close();
+  }
+}
+
 async function main() {
   console.log('╔══════════════════════════════════════════════════╗');
   console.log('║   AceDeck E2E Backend Test Suite (Node 16)      ║');
@@ -2203,6 +2478,7 @@ async function main() {
     await testHLSProberFixes();
     await testAceStreamProberAndPreflightEdgeCases();
     await testStoreSanitizationOnLoadAndCurate();
+    await testAuditHardeningAndLocalRoutes();
     await testDiskMigrationAndCorruptRecovery();
 
     // ── Report ──

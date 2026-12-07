@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { corsMiddleware, errorHandler, originAndCsrfGuard } from './middleware/security.mjs';
 import { storeRouter } from './routes/store.mjs';
 import { engineRouter } from './routes/engine.mjs';
-import { sourcesRouter } from './routes/sources.mjs';
+import { sourcesRouter, startBackgroundAutoSync } from './routes/sources.mjs';
 import { scheduleRouter } from './routes/schedule.mjs';
 import { discoverRouter } from './routes/discover.mjs';
 
@@ -47,6 +47,7 @@ const isDirectRun = process.argv[1] && fileURLToPath(import.meta.url) === proces
 if (isDirectRun) {
   app.listen(PORT, '127.0.0.1', () => {
     console.log(`\n  🎛️  AceDeck Server running on http://127.0.0.1:${PORT}\n`);
+    startBackgroundAutoSync();
   });
 }
 

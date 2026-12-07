@@ -13,6 +13,9 @@ import type {
 import { buildSmoothM3U, isHLSStream, isInfohashStream } from '@/utils/m3u';
 import { isEventLive } from '@/utils/parser';
 import { mergeDiscoverItem, mergePastedChannels } from '@/utils/channelImport';
+import { computeSourceChannelCounts } from '@/utils/channelQuery';
+import { fetchLocalSources, fetchStore } from '@/api/acedeckApi';
+import type { LocalSourceSummary } from '@/api/acedeckApi';
 import { storeReducer, defaultState } from '@/state/storeReducer';
 import { useToast } from '@/hooks/useToast';
 import { useEngineStatus } from '@/hooks/useEngineStatus';
@@ -67,7 +70,18 @@ function readStoredViewMode(): ChannelViewMode {
 
 const App: React.FC = () => {
   const [state, dispatch] = useReducer(storeReducer, defaultState);
-  const { store, engine, activeCategory, curationMode, searchQuery, filterSmooth, filterUltraHd, filterHideDead, sortBy } = state;
+  const {
+    store,
+    engine,
+    activeCategory,
+    activeSourceFilter,
+    curationMode,
+    searchQuery,
+    filterSmooth,
+    filterUltraHd,
+    filterHideDead,
+    sortBy,
+  } = state;
   const searchRef = useRef<HTMLInputElement>(null);
   const scheduleNestedBackRef = useRef<(() => boolean) | null>(null);
 
@@ -82,6 +96,7 @@ const App: React.FC = () => {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [showDiscover, setShowDiscover] = useState(false);
   const [discoverSeedQuery, setDiscoverSeedQuery] = useState('');
+  const [localSources, setLocalSources] = useState<LocalSourceSummary[]>([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Persist lightweight UI layout preferences
@@ -124,6 +139,7 @@ const App: React.FC = () => {
     fetchInitialStore,
     flushStoreNow,
     skipNextSave,
+    hasPendingSave,
     handleSaveSettings,
   } = useStorePersistence({ store, storeRef, dispatch, notify, pollEngineStatus });
 
@@ -164,11 +180,102 @@ const App: React.FC = () => {
     handleDownloadHlsM3U,
   } = usePlayback({ storeRef, engineRef, dispatch, notify });
 
-  // Non-blocking Auto-Sync on startup when previously-synced enabled sources are stale
-  const autoSyncAttemptedRef = useRef(false);
+  // Load external local config source list (for dynamic Sidebar categories) on boot & after sync.
+  // Also reconciles channels if the server's background auto-sync updated store.json while this tab was open.
+  const syncingRef = useRef(syncing);
+  syncingRef.current = syncing;
+  const activeSourceFilterRef = useRef<string | null>(activeSourceFilter);
+  activeSourceFilterRef.current = activeSourceFilter;
+  const lastSeenLocalSyncAtRef = useRef<string | null>(null);
+  const localSourcesInitializedRef = useRef(false);
+  const localPullInFlightRef = useRef(false);
+  const localListSeqRef = useRef(0);
+  const localPullSeqRef = useRef(0);
+
+  const refreshLocalSources = useCallback((opts?: { pullIfServerUpdated?: boolean; markSeen?: boolean }) => {
+    const wantsPull = Boolean(opts?.pullIfServerUpdated);
+    const markSeen = Boolean(opts?.markSeen);
+    if (wantsPull && localPullInFlightRef.current) return;
+    if (wantsPull) localPullInFlightRef.current = true;
+    const listSeq = ++localListSeqRef.current;
+    const pullSeq = wantsPull || markSeen ? ++localPullSeqRef.current : localPullSeqRef.current;
+
+    void (async () => {
+      try {
+        const res = await fetchLocalSources();
+        if (res.ok === false || !Array.isArray(res?.sources)) return;
+        if (listSeq === localListSeqRef.current) {
+          setLocalSources(res.sources);
+
+          const curFilter = activeSourceFilterRef.current;
+          if (curFilter && !res.sources.some(s => s.enabled && s.id === curFilter)) {
+            dispatch({ type: 'SET_SOURCE_FILTER', sourceId: null });
+          }
+        }
+
+        const prevSyncAt = lastSeenLocalSyncAtRef.current;
+        const serverSyncAt = res.lastSyncAt || null;
+        const initialized = localSourcesInitializedRef.current;
+        localSourcesInitializedRef.current = true;
+
+        if (!initialized || markSeen) {
+          if (pullSeq === localPullSeqRef.current) {
+            lastSeenLocalSyncAtRef.current = serverSyncAt;
+          }
+          return;
+        }
+
+        if (!wantsPull || !serverSyncAt || serverSyncAt === prevSyncAt) {
+          return;
+        }
+
+        if (hasPendingSave() || syncingRef.current) {
+          // Keep prevSyncAt unchanged so the next idle tick retries pulling this server update
+          return;
+        }
+
+        const fresh = await fetchStore();
+        if (pullSeq !== localPullSeqRef.current) return;
+        if (fresh?.channels && !hasPendingSave() && !syncingRef.current) {
+          skipNextSave();
+          dispatch({ type: 'SET_CHANNELS', channels: fresh.channels });
+          if (Array.isArray(fresh.schedule)) {
+            dispatch({
+              type: 'SET_SCHEDULE',
+              schedule: fresh.schedule,
+              lastScheduleSyncAt: fresh.lastScheduleSyncAt ?? undefined,
+            });
+          }
+          lastSeenLocalSyncAtRef.current = serverSyncAt;
+        }
+      } catch {
+        // Non-fatal background refresh error — retry on next tick
+      } finally {
+        if (wantsPull) localPullInFlightRef.current = false;
+      }
+    })();
+  }, [hasPendingSave, skipNextSave]);
+
   useEffect(() => {
-    if (isLoadingStore || loadError || autoSyncAttemptedRef.current) return;
-    autoSyncAttemptedRef.current = true;
+    refreshLocalSources();
+  }, [refreshLocalSources]);
+
+  const handleSyncAllWithLocal = useCallback(async () => {
+    const synced = await handleSyncAll();
+    if (synced) {
+      refreshLocalSources({ markSeen: true });
+    }
+  }, [handleSyncAll, refreshLocalSources]);
+
+  // Non-blocking Auto-Sync on startup + periodic background refresh while app stays open
+  const lastAutoSyncAttemptRef = useRef(0);
+
+  const maybeAutoSyncSources = useCallback(() => {
+    if (syncingRef.current) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+
+    // Pick up any background local-config sync finished by the Node server
+    refreshLocalSources({ pullIfServerUpdated: true });
 
     const intervalHours = storeRef.current.settings.autoSyncIntervalHours ?? 3;
     if (intervalHours <= 0) return;
@@ -182,11 +289,32 @@ const App: React.FC = () => {
 
     // Only auto-sync if the store has been synced at least once before and is now older than intervalHours
     if (syncTimestamps.length === 0) return;
+    const now = Date.now();
+    const intervalMs = intervalHours * 3_600_000;
     const newestSyncMs = Math.max(...syncTimestamps);
-    if (Date.now() - newestSyncMs >= intervalHours * 3_600_000) {
-      void handleSyncAll();
+    if (now - lastAutoSyncAttemptRef.current < Math.min(intervalMs, 5 * 60_000)) return;
+    if (now - newestSyncMs >= intervalMs) {
+      lastAutoSyncAttemptRef.current = now;
+      void handleSyncAllWithLocal();
     }
-  }, [isLoadingStore, loadError, handleSyncAll]);
+  }, [handleSyncAllWithLocal, refreshLocalSources]);
+
+  useEffect(() => {
+    if (isLoadingStore || loadError) return;
+    maybeAutoSyncSources();
+
+    const timerId = setInterval(maybeAutoSyncSources, 60_000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        maybeAutoSyncSources();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(timerId);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isLoadingStore, loadError, maybeAutoSyncSources]);
 
   // Non-blocking Schedule Auto-Sync on startup & adaptive live refresh (2.5m when live/imminent, 15m idle)
   const scheduleStartupSyncRef = useRef(false);
@@ -255,6 +383,20 @@ const App: React.FC = () => {
     };
   }, [isLoadingStore, loadError, hasActiveOrImminentMatch, shouldRefreshScheduleNow, handleSyncSchedule]);
 
+  const localSourceCounts = useMemo(
+    () =>
+      computeSourceChannelCounts(
+        store.channels,
+        localSources.filter(s => s.enabled).map(s => s.id)
+      ),
+    [store.channels, localSources]
+  );
+
+  const activeSourceLabel = useMemo(() => {
+    if (!activeSourceFilter) return null;
+    return localSources.find(s => s.id === activeSourceFilter)?.name || activeSourceFilter;
+  }, [activeSourceFilter, localSources]);
+
   const {
     visibleCount,
     loadMore,
@@ -269,6 +411,7 @@ const App: React.FC = () => {
   } = useChannelFilter({
     channels: store.channels,
     activeCategory,
+    activeSourceFilter,
     curationMode,
     searchQuery,
     filterSmooth,
@@ -561,6 +704,10 @@ const App: React.FC = () => {
     dispatch({ type: 'SET_CATEGORY', category });
   }, []);
 
+  const handleSelectSourceFilter = useCallback((sourceId: string | null) => {
+    dispatch({ type: 'SET_SOURCE_FILTER', sourceId });
+  }, []);
+
   const handleOpenDiscover = useCallback(() => {
     setDiscoverSeedQuery('');
     setShowDiscover(true);
@@ -637,13 +784,17 @@ const App: React.FC = () => {
         <SidebarNav
           collapsed={sidebarCollapsed}
           activeCategory={activeCategory}
+          activeSourceFilter={activeSourceFilter}
           categoryCounts={categoryCounts}
+          localSources={localSources}
+          localSourceCounts={localSourceCounts}
           sourcesCount={store.sources.length}
           hiddenCount={hiddenChannelsCount}
           engine={engine}
           settings={store.settings}
           onToggleCollapse={() => setSidebarCollapsed(c => !c)}
           onSelectCategory={handleSelectCategory}
+          onSelectSourceFilter={handleSelectSourceFilter}
           onOpenDiscover={handleOpenDiscover}
           onOpenSources={handleOpenSources}
           onOpenSettings={handleOpenSettings}
@@ -660,12 +811,16 @@ const App: React.FC = () => {
           <SidebarNav
             collapsed={false}
             activeCategory={activeCategory}
+            activeSourceFilter={activeSourceFilter}
             categoryCounts={categoryCounts}
+            localSources={localSources}
+            localSourceCounts={localSourceCounts}
             sourcesCount={store.sources.length}
             hiddenCount={hiddenChannelsCount}
             engine={engine}
             settings={store.settings}
             onSelectCategory={handleSelectCategory}
+            onSelectSourceFilter={handleSelectSourceFilter}
             onOpenDiscover={handleOpenDiscover}
             onOpenSources={handleOpenSources}
             onOpenSettings={handleOpenSettings}
@@ -694,7 +849,7 @@ const App: React.FC = () => {
           onToggleSchedule={() => dispatch({ type: 'SHOW_SCHEDULE', show: !state.showSchedule })}
           totalChannels={totalChannels}
           syncing={syncing}
-          onSyncAll={handleSyncAll}
+          onSyncAll={handleSyncAllWithLocal}
         />
 
         {/* ── Main Body + Optional Desktop Right Schedule ── */}
@@ -702,6 +857,7 @@ const App: React.FC = () => {
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
             <WorkspaceHeader
               activeCategory={activeCategory}
+              activeSourceLabel={activeSourceLabel}
               smoothChannelsCount={smoothChannelsCount}
               ultraHdChannelsCount={ultraHdChannelsCount}
               liveMatchesCount={liveMatchesCount}
@@ -782,7 +938,7 @@ const App: React.FC = () => {
               wideGrid={!desktopScheduleOpen}
               liveEventByChannel={liveEventByChannel}
               lastPlayedKey={lastPlayedKey}
-              onSyncAll={handleSyncAll}
+              onSyncAll={handleSyncAllWithLocal}
               onOpenSources={handleOpenSources}
               onLoadDemo={handleLoadDemo}
               onResetFilters={handleResetFilters}
@@ -865,7 +1021,7 @@ const App: React.FC = () => {
         onAddSource={handleAddSource}
         onRemoveSource={handleRemoveSource}
         onToggleSource={id => dispatch({ type: 'TOGGLE_SOURCE', id })}
-        onSyncAll={handleSyncAll}
+        onSyncAll={handleSyncAllWithLocal}
         onSyncOne={handleSyncOne}
         onImportPaste={handleImportPaste}
         onImportStore={handleImportStore}

@@ -72,8 +72,40 @@ export interface FindBackupsResponse {
 
 export interface SyncAllExtendedResponse extends SyncAllResponse {
   localEngineCount?: number;
+  localConfigCount?: number;
+  localConfigResults?: {
+    sourceId: string;
+    name?: string;
+    status: 'ok' | 'timeout' | 'error';
+    extractedCount: number;
+    error?: string;
+  }[];
+  localConfigError?: string | null;
   prunedStreams?: number;
   prunedChannels?: number;
+}
+
+export interface LocalSourceSummary {
+  id: string;
+  name: string;
+  type: string;
+  enabled: boolean;
+  validUrl: boolean;
+  hasPattern: boolean;
+  lastSyncStatus?: string | null;
+  lastSyncAt?: string | null;
+  extractedCount?: number;
+  lastSyncError?: string | null;
+}
+
+export interface LocalSourcesStatusResponse {
+  ok?: boolean;
+  exists: boolean;
+  error: string | null;
+  count: number;
+  enabledCount: number;
+  lastSyncAt: string | null;
+  sources: LocalSourceSummary[];
 }
 
 export interface SyncOneResponse {
@@ -109,6 +141,34 @@ export async function fetchStore(): Promise<AppStore> {
   const res = await fetch('/api/store');
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
+}
+
+const EMPTY_LOCAL_SOURCES: LocalSourcesStatusResponse = {
+  exists: false,
+  error: null,
+  count: 0,
+  enabledCount: 0,
+  lastSyncAt: null,
+  sources: [],
+};
+
+export async function fetchLocalSources(): Promise<LocalSourcesStatusResponse> {
+  if (isNativePlatform()) {
+    return { ...EMPTY_LOCAL_SOURCES, sources: [], ok: true };
+  }
+  try {
+    const res = await fetch('/api/sources/local');
+    if (!res.ok) {
+      return { ...EMPTY_LOCAL_SOURCES, sources: [], ok: false };
+    }
+    const data = (await res.json()) as Partial<LocalSourcesStatusResponse> | null;
+    if (!data || typeof data !== 'object' || !Array.isArray(data.sources)) {
+      return { ...EMPTY_LOCAL_SOURCES, sources: [], ok: false };
+    }
+    return { ...(data as LocalSourcesStatusResponse), ok: true };
+  } catch {
+    return { ...EMPTY_LOCAL_SOURCES, sources: [], ok: false };
+  }
 }
 
 export async function postStore(store: AppStore): Promise<Response> {
@@ -232,7 +292,7 @@ export async function syncSingleSource(sourceId: string): Promise<SyncOneRespons
   if (isNativePlatform()) {
     return (await getStandaloneBackend()).standaloneSyncSingleSource(sourceId);
   }
-  const res = await fetch(`/api/sources/sync/${sourceId}`, { method: 'POST' });
+  const res = await fetch(`/api/sources/sync/${encodeURIComponent(sourceId)}`, { method: 'POST' });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }

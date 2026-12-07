@@ -18,6 +18,7 @@ export interface AppState {
   store: AppStore;
   engine: EngineStatus;
   activeCategory: CategoryKey;
+  activeSourceFilter: string | null;
   curationMode: CurationFilterMode;
   searchQuery: string;
   filterSmooth: boolean;
@@ -33,6 +34,7 @@ export type Action =
   | { type: 'SET_STORE'; store: AppStore }
   | { type: 'SET_ENGINE'; engine: EngineStatus }
   | { type: 'SET_CATEGORY'; category: CategoryKey }
+  | { type: 'SET_SOURCE_FILTER'; sourceId: string | null }
   | { type: 'SET_CURATION_MODE'; mode: CurationFilterMode }
   | { type: 'SET_SEARCH'; query: string }
   | { type: 'TOGGLE_SMOOTH' }
@@ -87,6 +89,7 @@ export const defaultState: AppState = {
   store: defaultStore,
   engine: { online: false, version: null, host: '127.0.0.1', port: 6878 },
   activeCategory: 'all',
+  activeSourceFilter: null,
   curationMode: 'curated',
   searchQuery: '',
   filterSmooth: false,
@@ -97,6 +100,9 @@ export const defaultState: AppState = {
   showSettings: false,
   showSchedule: false,
 };
+
+const RESERVED_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const isSafeKey = (k: string): boolean => Boolean(k) && !RESERVED_PROTO_KEYS.has(k);
 
 export function storeReducer(state: AppState, action: Action): AppState {
   const s = { ...state, store: { ...state.store } };
@@ -109,18 +115,41 @@ export function storeReducer(state: AppState, action: Action): AppState {
         !Array.isArray(action.store.hiddenChannels)
           ? Object.fromEntries(
               Object.entries(action.store.hiddenChannels).filter(
-                ([k, v]) => Boolean(k) && typeof v === 'string'
+                ([k, v]) => isSafeKey(k) && typeof v === 'string'
               )
+            )
+          : {};
+      const rawChannels =
+        action.store?.channels &&
+        typeof action.store.channels === 'object' &&
+        !Array.isArray(action.store.channels)
+          ? Object.fromEntries(
+              Object.entries(action.store.channels).filter(
+                ([k, ch]) => isSafeKey(k) && Boolean(ch) && typeof ch === 'object' && !Array.isArray(ch)
+              )
+            )
+          : {};
+      const safeSettings =
+        action.store?.settings &&
+        typeof action.store.settings === 'object' &&
+        !Array.isArray(action.store.settings)
+          ? Object.fromEntries(
+              Object.entries(action.store.settings).filter(([k]) => isSafeKey(k))
             )
           : {};
       return {
         ...state,
         store: {
           ...defaultStore,
-          ...action.store,
-          settings: { ...defaultStore.settings, ...(action.store?.settings || {}) },
+          ...(typeof action.store?.storeVersion === 'number'
+            ? { storeVersion: action.store.storeVersion }
+            : {}),
+          ...(action.store?.lastScheduleSyncAt !== undefined
+            ? { lastScheduleSyncAt: action.store.lastScheduleSyncAt }
+            : {}),
+          settings: { ...defaultStore.settings, ...safeSettings },
           sources: Array.isArray(action.store?.sources) ? action.store.sources : [],
-          channels: action.store?.channels && typeof action.store.channels === 'object' ? action.store.channels : {},
+          channels: rawChannels,
           schedule: Array.isArray(action.store?.schedule) ? action.store.schedule : [],
           hiddenChannels: rawHidden,
         },
@@ -129,7 +158,13 @@ export function storeReducer(state: AppState, action: Action): AppState {
     case 'SET_ENGINE':
       return { ...state, engine: action.engine };
     case 'SET_CATEGORY':
-      return { ...state, activeCategory: action.category };
+      return { ...state, activeCategory: action.category, activeSourceFilter: null };
+    case 'SET_SOURCE_FILTER':
+      return {
+        ...state,
+        activeSourceFilter: action.sourceId,
+        ...(action.sourceId ? { activeCategory: 'all' as CategoryKey } : {}),
+      };
     case 'SET_CURATION_MODE':
       return { ...state, curationMode: action.mode };
     case 'SET_SCHEDULE':
@@ -152,6 +187,7 @@ export function storeReducer(state: AppState, action: Action): AppState {
       return {
         ...state,
         activeCategory: 'all',
+        activeSourceFilter: null,
         curationMode: 'curated',
         searchQuery: '',
         filterSmooth: false,

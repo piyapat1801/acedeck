@@ -1,10 +1,11 @@
 // ── AceDeck Live Sports Schedule Fetcher & Smart Channel Auto-Linker ──
 
-import { fetchWithTimeout } from './fetch-polyfill.mjs';
+import { fetchSafeExternal } from './aggregator.mjs';
 import { curateChannel, isEventTitledChannel } from '../shared/channel-rules.mjs';
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const FEED_TIMEOUT_MS = 10_000;
+const MAX_SCHEDULE_BYTES = 5 * 1024 * 1024; // 5 MB cap for ESPN/Jolpi JSON feeds
 
 function formatESPNDate(d) {
   const y = d.getUTCFullYear();
@@ -181,10 +182,14 @@ const TEAM_SYNONYMS = {
   '76ers': ['76ers', 'philadelphia 76ers', 'sixers'],
 };
 
-export async function fetchAllSchedules(channels = {}) {
+export async function fetchAllSchedules(channels = {}, options = {}) {
+  const maxBytes =
+    typeof options?.maxBytes === 'number' && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? Math.round(options.maxBytes)
+      : MAX_SCHEDULE_BYTES;
   const range = getDateRange();
 
-  const tasks = ESPN_FEEDS.map(feed => fetchESPNFeed(feed, range));
+  const tasks = ESPN_FEEDS.map(feed => fetchESPNFeed(feed, range, maxBytes));
   const settled = await Promise.allSettled(tasks);
 
   const feedResults = [];
@@ -215,7 +220,7 @@ export async function fetchAllSchedules(channels = {}) {
 
   if (f1Count === 0) {
     try {
-      const f1Fallback = await fetchJolpiF1Fallback();
+      const f1Fallback = await fetchJolpiF1Fallback(maxBytes);
       if (f1Fallback.length > 0) {
         events.push(...f1Fallback);
         const f1Res = feedResults.find(r => r.league === 'F1');
@@ -240,7 +245,7 @@ function getEnv(key) {
   return typeof process !== 'undefined' && process && process.env ? process.env[key] : undefined;
 }
 
-async function fetchESPNFeed(feed, range) {
+async function fetchESPNFeed(feed, range, maxBytes = MAX_SCHEDULE_BYTES) {
   const espnRoot = (getEnv('ACEDECK_ESPN_BASE_URL') || 'https://site.api.espn.com/apis/site/v2/sports').replace(/\/+$/, '');
   const baseUrl = `${espnRoot}/${feed.path}/scoreboard`;
   const urlsToTry = [`${baseUrl}?dates=${range}`, baseUrl];
@@ -250,19 +255,28 @@ async function fetchESPNFeed(feed, range) {
 
   for (const url of urlsToTry) {
     try {
-      const r = await fetchWithTimeout(
-        url,
-        { headers: { 'User-Agent': BROWSER_UA, 'Accept': 'application/json' } },
-        FEED_TIMEOUT_MS
-      );
+      const r = await fetchSafeExternal(url, {
+        headers: { 'User-Agent': BROWSER_UA, 'Accept': 'application/json' },
+        timeoutMs: FEED_TIMEOUT_MS,
+        maxBytes,
+      });
       res = r;
-      if (r.ok) break;
+      lastErr = null;
+      if (r.blocked) break;
+      if (r.ok && !r.capped) break;
     } catch (err) {
+      res = null;
       lastErr = err;
     }
   }
 
-  if (!res || !res.ok) {
+  if (!res || !res.ok || res.capped) {
+    if (res?.blocked) {
+      return { status: 'error', events: [], error: res.statusText || 'Invalid or blocked redirect URL' };
+    }
+    if (res?.capped) {
+      return { status: 'error', events: [], error: 'JSON response exceeded size limit' };
+    }
     if (lastErr) {
       const isTimeout = lastErr?.name === 'AbortError' || lastErr?.name === 'TimeoutError';
       return {
@@ -271,11 +285,12 @@ async function fetchESPNFeed(feed, range) {
         error: isTimeout ? 'Timeout (10s)' : String(lastErr?.message || lastErr),
       };
     }
-    return { status: 'error', events: [], error: `HTTP ${res?.status || 'error'}` };
+    const statusLabel = res?.status ? `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}` : (res?.statusText || 'HTTP error');
+    return { status: 'error', events: [], error: statusLabel };
   }
 
   try {
-    const data = await res.json();
+    const data = JSON.parse(res.body);
     const rawEvents = Array.isArray(data?.events) ? data.events : [];
     const parsed = [];
 
@@ -753,15 +768,15 @@ function parseGolfEvent(ev, feed) {
   return items;
 }
 
-async function fetchJolpiF1Fallback() {
+async function fetchJolpiF1Fallback(maxBytes = MAX_SCHEDULE_BYTES) {
   const jolpiUrl = getEnv('ACEDECK_JOLPI_F1_URL') || 'https://api.jolpi.ca/ergast/f1/current.json';
-  const res = await fetchWithTimeout(
-    jolpiUrl,
-    { headers: { 'User-Agent': BROWSER_UA, 'Accept': 'application/json' } },
-    FEED_TIMEOUT_MS
-  );
-  if (!res.ok) return [];
-  const data = await res.json();
+  const res = await fetchSafeExternal(jolpiUrl, {
+    headers: { 'User-Agent': BROWSER_UA, 'Accept': 'application/json' },
+    timeoutMs: FEED_TIMEOUT_MS,
+    maxBytes,
+  });
+  if (!res.ok || res.blocked || res.capped) return [];
+  const data = JSON.parse(res.body);
   const races = data?.MRData?.RaceTable?.Races || [];
   const now = Date.now();
   const minMs = now - 24 * 3600 * 1000;

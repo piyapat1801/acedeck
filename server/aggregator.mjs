@@ -1,11 +1,210 @@
 // ── AceDeck Aggregator — Multi-Source Fetcher, HTML/M3U/JSON Extractors & Multi-Engine Live Search ──
 
 import { fetch, fetchWithTimeout } from './fetch-polyfill.mjs';
+import { isValidExternalHttpUrl } from './validation.mjs';
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const SOURCE_TIMEOUT = 15_000;
 const MULTI_KEYWORD_SOURCE_TIMEOUT = 35_000;
 const PER_ATTEMPT_TIMEOUT = 8_000;
+const MAX_AGGREGATOR_REDIRECTS = 5;
+const MAX_AGGREGATOR_BYTES = 10 * 1024 * 1024; // 10 MB cap (fits large IPTV M3Us, prevents OOM)
+
+const utf8Decoder = new TextDecoder('utf-8');
+const utf8Encoder = new TextEncoder();
+
+function toUint8Array(chunk) {
+  if (chunk instanceof Uint8Array) return chunk;
+  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  if (typeof chunk === 'string') return utf8Encoder.encode(chunk);
+  return new Uint8Array(0);
+}
+
+async function readBoundedText(res, controller, maxBytes) {
+  if (res.body && typeof res.body[Symbol.asyncIterator] === 'function') {
+    const chunks = [];
+    let total = 0;
+    let capped = false;
+    try {
+      for await (const chunk of res.body) {
+        const buf = toUint8Array(chunk);
+        const remaining = maxBytes - total;
+        if (buf.byteLength > remaining) {
+          if (remaining > 0) {
+            chunks.push(buf.subarray(0, remaining));
+            total += remaining;
+          }
+          capped = true;
+          break;
+        }
+        chunks.push(buf);
+        total += buf.byteLength;
+      }
+    } catch (readErr) {
+      if (!capped) throw readErr;
+    } finally {
+      if (capped) controller.abort();
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    return { text: utf8Decoder.decode(merged), capped };
+  }
+  if (typeof res.arrayBuffer === 'function') {
+    const ab = await res.arrayBuffer();
+    const bytes = new Uint8Array(ab);
+    const capped = bytes.byteLength > maxBytes;
+    return { text: utf8Decoder.decode(capped ? bytes.subarray(0, maxBytes) : bytes), capped };
+  }
+  const text = await res.text();
+  const capped = text.length > maxBytes;
+  return { text: capped ? text.slice(0, maxBytes) : text, capped };
+}
+
+/**
+ * SSRF-safe bounded external HTTP(S) text fetcher with manual per-hop redirect validation.
+ * Compatible with Node 16+ (fetch-polyfill) and Android Capacitor (nativeFetch).
+ */
+export async function fetchSafeExternal(
+  initialUrl,
+  { signal = null, headers = {}, timeoutMs = SOURCE_TIMEOUT, maxBytes = MAX_AGGREGATOR_BYTES } = {}
+) {
+  if (signal?.aborted) {
+    const abortErr = new Error('Aborted');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  if (timer.unref) timer.unref();
+  const onParentAbort = () => controller.abort();
+  if (signal) {
+    signal.addEventListener?.('abort', onParentAbort, { once: true });
+  }
+
+  try {
+    let currentUrl = String(initialUrl || '').trim();
+    for (let hop = 0; hop <= MAX_AGGREGATOR_REDIRECTS; hop++) {
+      if (!isValidExternalHttpUrl(currentUrl)) {
+        return {
+          ok: false,
+          blocked: true,
+          status: 400,
+          statusText: 'Invalid or blocked source URL',
+          headers: null,
+          body: '',
+          capped: false,
+          finalUrl: currentUrl,
+        };
+      }
+      const res = await fetch(currentUrl, {
+        signal: controller.signal,
+        headers,
+        redirect: 'manual',
+      });
+
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers?.get?.('location');
+        try {
+          res.body?.cancel?.().catch(() => {});
+          res.body?.destroy?.();
+        } catch {}
+        if (!location) {
+          return {
+            ok: false,
+            blocked: false,
+            status: res.status,
+            statusText: res.statusText || '',
+            headers: res.headers,
+            body: '',
+            capped: false,
+            finalUrl: currentUrl,
+          };
+        }
+        if (hop === MAX_AGGREGATOR_REDIRECTS) {
+          return {
+            ok: false,
+            blocked: false,
+            status: res.status,
+            statusText: 'Too many redirects',
+            headers: res.headers,
+            body: '',
+            capped: false,
+            finalUrl: currentUrl,
+          };
+        }
+        let nextUrl = null;
+        try {
+          nextUrl = new URL(String(location).trim(), currentUrl).toString();
+        } catch {
+          nextUrl = null;
+        }
+        if (!nextUrl || !isValidExternalHttpUrl(nextUrl)) {
+          return {
+            ok: false,
+            blocked: true,
+            status: 400,
+            statusText: 'Invalid or blocked redirect URL',
+            headers: res.headers,
+            body: '',
+            capped: false,
+            finalUrl: nextUrl || currentUrl,
+          };
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+
+      if (!res.ok) {
+        try {
+          res.body?.cancel?.().catch(() => {});
+          res.body?.destroy?.();
+        } catch {}
+        return {
+          ok: false,
+          blocked: false,
+          status: res.status,
+          statusText: res.statusText || '',
+          headers: res.headers,
+          body: '',
+          capped: false,
+          finalUrl: currentUrl,
+        };
+      }
+
+      const { text, capped } = await readBoundedText(res, controller, maxBytes);
+      return {
+        ok: true,
+        blocked: false,
+        status: res.status,
+        statusText: res.statusText || '',
+        headers: res.headers,
+        body: text,
+        capped,
+        finalUrl: currentUrl,
+      };
+    }
+
+    return {
+      ok: false,
+      blocked: false,
+      status: 0,
+      statusText: 'Too many redirects',
+      headers: null,
+      body: '',
+      capped: false,
+      finalUrl: currentUrl,
+    };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener?.('abort', onParentAbort);
+  }
+}
 
 const DEFAULT_DISCOVER_API_URL = 'https://api.acestream.me/search?api_version=1.0&api_key=test_api_key';
 const DEFAULT_DISCOVER_HTML_URL = 'https://search-ace.stream/';
@@ -122,18 +321,22 @@ async function fetchM3U(source, signal) {
 
   for (const tryUrl of urlsToTry) {
     try {
-      const res = await fetchWithTimeout(tryUrl, {
+      const res = await fetchSafeExternal(tryUrl, {
         signal,
         headers: { 'User-Agent': BROWSER_UA },
-      }, perTryTimeout);
+        timeoutMs: perTryTimeout,
+      });
 
+      if (res.blocked) {
+        lastError = res.statusText || 'Invalid or blocked redirect URL';
+        continue;
+      }
       if (!res.ok) {
         lastError = detectCloudflare(res) ? `HTTP ${res.status} Cloudflare` : `HTTP ${res.status} ${res.statusText || ''}`.trim();
         continue;
       }
 
-      const text = await res.text();
-      const items = parseM3UText(text);
+      const items = parseM3UText(res.body);
       return { status: 'ok', items };
     } catch (err) {
       if (signal?.aborted) throw err;
@@ -252,15 +455,24 @@ async function fetchJSON(source, signal) {
 
   for (const tryUrl of urlsToTry) {
     try {
-      const res = await fetchWithTimeout(tryUrl, {
+      const res = await fetchSafeExternal(tryUrl, {
         signal,
         headers: { 'User-Agent': BROWSER_UA, 'Accept': 'application/json' },
-      }, perTryTimeout);
+        timeoutMs: perTryTimeout,
+      });
+      if (res.blocked) {
+        lastError = res.statusText || 'Invalid or blocked redirect URL';
+        continue;
+      }
       if (!res.ok) {
         lastError = detectCloudflare(res) ? `HTTP ${res.status} Cloudflare` : `HTTP ${res.status} ${res.statusText || ''}`.trim();
         continue;
       }
-      const data = await res.json();
+      if (res.capped) {
+        lastError = 'JSON response exceeded size limit';
+        continue;
+      }
+      const data = JSON.parse(res.body);
       const items = extractFromJSON(data);
       return { status: 'ok', items };
     } catch (err) {
@@ -341,21 +553,28 @@ async function fetchAceStreamApi(source, signal) {
     return await fetchMultiKeyword(url, keywords, signal, 'json');
   }
 
-  const res = await fetch(url, {
+  const res = await fetchSafeExternal(url, {
     signal,
     headers: {
       'User-Agent': BROWSER_UA,
       'Accept': 'application/json',
       'Accept-Language': 'en-US,en;q=0.9',
     },
+    timeoutMs: SOURCE_TIMEOUT,
   });
 
+  if (res.blocked) {
+    return { status: 'error', items: [], error: res.statusText || 'Invalid or blocked redirect URL' };
+  }
   if (!res.ok) {
     const errText = detectCloudflare(res) ? `HTTP ${res.status} Cloudflare` : `HTTP ${res.status} ${res.statusText || ''}`.trim();
     return { status: 'error', items: [], error: errText };
   }
+  if (res.capped) {
+    return { status: 'error', items: [], error: 'JSON response exceeded size limit' };
+  }
 
-  const data = await res.json();
+  const data = JSON.parse(res.body);
   const items = extractAceStreamApiItems(data);
   return { status: 'ok', items };
 }
@@ -381,25 +600,28 @@ export async function searchAceStreamPublic(query) {
   const baseUrl = getEnv('ACEDECK_DISCOVER_API_URL') || DEFAULT_DISCOVER_API_URL;
   try {
     const url = buildKeywordQueryUrl(baseUrl, q);
-    const res = await fetchWithTimeout(
-      url,
-      {
-        headers: {
-          'User-Agent': BROWSER_UA,
-          'Accept': 'application/json',
-        },
+    const res = await fetchSafeExternal(url, {
+      headers: {
+        'User-Agent': BROWSER_UA,
+        'Accept': 'application/json',
       },
-      8000
-    );
+      timeoutMs: 8000,
+    });
 
+    if (res.blocked) {
+      return { ok: false, items: [], error: res.statusText || 'Invalid or blocked redirect URL' };
+    }
     if (!res.ok) {
       const errText = detectCloudflare(res)
         ? `HTTP ${res.status} Cloudflare`
         : `HTTP ${res.status} ${res.statusText || ''}`.trim();
       return { ok: false, items: [], error: errText };
     }
+    if (res.capped) {
+      return { ok: false, items: [], error: 'Response exceeded size limit' };
+    }
 
-    const data = await res.json();
+    const data = JSON.parse(res.body);
     const items = extractAceStreamApiItems(data).map(item => ({ ...item, sourceName: 'Ace Stream API' }));
     return { ok: true, items };
   } catch (err) {
@@ -426,18 +648,18 @@ export async function searchAceStreamHtml(query) {
   const baseUrl = getEnv('ACEDECK_DISCOVER_HTML_URL') || DEFAULT_DISCOVER_HTML_URL;
   try {
     const url = buildKeywordQueryUrl(baseUrl, q);
-    const res = await fetchWithTimeout(
-      url,
-      {
-        headers: {
-          'User-Agent': BROWSER_UA,
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'en-US,en;q=0.9',
-        },
+    const res = await fetchSafeExternal(url, {
+      headers: {
+        'User-Agent': BROWSER_UA,
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
       },
-      7500
-    );
+      timeoutMs: 7500,
+    });
 
+    if (res.blocked) {
+      return { ok: false, items: [], error: res.statusText || 'Invalid or blocked redirect URL', skipped: false };
+    }
     if (!res.ok) {
       const errText = detectCloudflare(res)
         ? `HTTP ${res.status} Cloudflare`
@@ -445,8 +667,7 @@ export async function searchAceStreamHtml(query) {
       return { ok: false, items: [], error: errText, skipped: false };
     }
 
-    const html = await res.text();
-    const items = extractFromHTMLText(html).map(item => ({ ...item, sourceName: 'search-ace.stream' }));
+    const items = extractFromHTMLText(res.body).map(item => ({ ...item, sourceName: 'search-ace.stream' }));
     return { ok: true, items, skipped: false };
   } catch (err) {
     if (err?.name === 'AbortError' || err?.name === 'TimeoutError') {
@@ -664,27 +885,29 @@ async function fetchMultiKeyword(baseUrl, keywords, signal, mode = 'json') {
           mode === 'json'
             ? 'application/json'
             : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
-        const res = await fetchWithTimeout(kwUrl, {
+        const res = await fetchSafeExternal(kwUrl, {
           signal,
           headers: { 'User-Agent': BROWSER_UA, 'Accept': accept },
-        }, PER_ATTEMPT_TIMEOUT);
+          timeoutMs: PER_ATTEMPT_TIMEOUT,
+        });
         if (!res.ok) continue;
-        succeededCount++;
 
         let items = [];
         if (mode === 'json') {
-          const data = await res.json();
+          if (res.capped) continue;
+          const data = JSON.parse(res.body);
           items = extractAceStreamApiItems(data);
         } else {
-          const contentType = res.headers.get('content-type') || '';
+          const contentType = res.headers?.get?.('content-type') || '';
           if (contentType.includes('json')) {
-            const data = await res.json();
+            if (res.capped) continue;
+            const data = JSON.parse(res.body);
             items = extractFromJSON(data);
           } else {
-            const html = await res.text();
-            items = extractFromHTMLText(html);
+            items = extractFromHTMLText(res.body);
           }
         }
+        succeededCount++;
 
         for (const item of items) {
           const key = item.cid || item.streamUrl || '';
@@ -769,22 +992,26 @@ async function fetchHTML(source, signal) {
   for (let i = 0; i < urlsToTry.length; i++) {
     const tryUrl = urlsToTry[i];
     try {
-      const res = await fetchWithTimeout(tryUrl, {
+      const res = await fetchSafeExternal(tryUrl, {
         signal,
         headers: {
           'User-Agent': BROWSER_UA,
           'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
           'Accept-Language': 'en-US,en;q=0.9',
         },
-      }, perTryTimeout);
+        timeoutMs: perTryTimeout,
+      });
 
+      if (res.blocked) {
+        lastError = res.statusText || 'Invalid or blocked redirect URL';
+        continue;
+      }
       if (!res.ok) {
         lastError = detectCloudflare(res) ? `HTTP ${res.status} Cloudflare` : `HTTP ${res.status} ${res.statusText || ''}`.trim();
         continue;
       }
 
-      const html = await res.text();
-      const items = extractFromHTMLText(html);
+      const items = extractFromHTMLText(res.body);
       return { status: 'ok', items };
     } catch (err) {
       if (signal?.aborted) throw err;
@@ -935,8 +1162,8 @@ export function extractFromHTMLText(html) {
 }
 
 function detectCloudflare(res) {
-  const cfRay = res.headers.get('cf-ray') || '';
-  const server = res.headers.get('server') || '';
+  const cfRay = res?.headers?.get?.('cf-ray') || '';
+  const server = res?.headers?.get?.('server') || '';
   return Boolean(cfRay) || server.toLowerCase().includes('cloudflare');
 }
 
@@ -949,22 +1176,26 @@ async function fetchSearch(source, signal) {
 
   const url = typeof source === 'string' ? source : source.url;
   try {
-    const res = await fetch(url, {
+    const res = await fetchSafeExternal(url, {
       signal,
       headers: { 'User-Agent': BROWSER_UA, 'Accept': 'text/html,application/json,*/*' },
+      timeoutMs: SOURCE_TIMEOUT,
     });
+    if (res.blocked) {
+      return { status: 'error', items: [], error: res.statusText || 'Invalid or blocked redirect URL' };
+    }
     if (!res.ok) {
       const errText = detectCloudflare(res) ? `HTTP ${res.status} Cloudflare` : `HTTP ${res.status} ${res.statusText || ''}`.trim();
       return { status: 'error', items: [], error: errText };
     }
 
-    const contentType = res.headers.get('content-type') || '';
+    const contentType = res.headers?.get?.('content-type') || '';
     if (contentType.includes('json')) {
-      const data = await res.json();
+      if (res.capped) return { status: 'error', items: [], error: 'JSON response exceeded size limit' };
+      const data = JSON.parse(res.body);
       return { status: 'ok', items: extractFromJSON(data) };
     } else {
-      const text = await res.text();
-      return { status: 'ok', items: extractFromHTMLText(text) };
+      return { status: 'ok', items: extractFromHTMLText(res.body) };
     }
   } catch (err) {
     if (err?.name === 'AbortError' || err?.name === 'TimeoutError') throw err;

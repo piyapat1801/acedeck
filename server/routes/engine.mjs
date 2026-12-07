@@ -5,7 +5,7 @@ import { fetchWithTimeout } from '../fetch-polyfill.mjs';
 import { asyncHandler } from '../middleware/security.mjs';
 import { probeHLSUrl, probeStream } from '../prober.mjs';
 import { loadStore } from '../store.mjs';
-import { buildEngineUrl, isAllowedEngineUrl, isValidExternalHttpUrl } from '../validation.mjs';
+import { buildEngineUrl, isAllowedEngineUrl, isValidExternalHttpUrl, resolveEngineCallbackUrl } from '../validation.mjs';
 
 export const engineRouter = Router();
 
@@ -209,8 +209,8 @@ engineRouter.post('/api/engine/play', asyncHandler(async (req, res) => {
         const checkData = await checkRes.json().catch(() => null);
         const rawStatUrl = checkData?.stat_url ?? checkData?.response?.stat_url ?? null;
         const rawCmdUrl = checkData?.command_url ?? checkData?.response?.command_url ?? null;
-        const statUrl = rawStatUrl && isAllowedEngineUrl(rawStatUrl, engineHost) ? rawStatUrl : null;
-        cmdUrl = rawCmdUrl && isAllowedEngineUrl(rawCmdUrl, engineHost) ? rawCmdUrl : null;
+        const statUrl = resolveEngineCallbackUrl(rawStatUrl, engineUrl);
+        cmdUrl = resolveEngineCallbackUrl(rawCmdUrl, engineUrl);
 
         if (!statUrl) continue;
 

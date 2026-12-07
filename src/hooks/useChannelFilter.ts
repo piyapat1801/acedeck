@@ -14,6 +14,7 @@ import {
 interface UseChannelFilterParams {
   channels: Record<string, Channel>;
   activeCategory: CategoryKey;
+  activeSourceFilter?: string | null;
   curationMode: CurationFilterMode;
   searchQuery: string;
   filterSmooth: boolean;
@@ -25,6 +26,7 @@ interface UseChannelFilterParams {
 export function useChannelFilter({
   channels,
   activeCategory,
+  activeSourceFilter = null,
   curationMode,
   searchQuery,
   filterSmooth,
@@ -37,7 +39,7 @@ export function useChannelFilter({
   // Reset pagination when filters/tab/search change
   useEffect(() => {
     setVisibleCount(60);
-  }, [activeCategory, curationMode, searchQuery, filterSmooth, filterUltraHd, filterHideDead, sortBy]);
+  }, [activeCategory, activeSourceFilter, curationMode, searchQuery, filterSmooth, filterUltraHd, filterHideDead, sortBy]);
 
   const loadMore = useCallback(() => {
     setVisibleCount(c => c + 60);
@@ -47,13 +49,14 @@ export function useChannelFilter({
     () =>
       filterChannels(channels, {
         activeCategory,
+        sourceFilter: activeSourceFilter,
         curationMode,
         searchQuery,
         filterSmooth,
         filterUltraHd,
         filterHideDead,
       }),
-    [channels, activeCategory, curationMode, searchQuery, filterSmooth, filterUltraHd, filterHideDead]
+    [channels, activeCategory, activeSourceFilter, curationMode, searchQuery, filterSmooth, filterUltraHd, filterHideDead]
   );
 
   const sortedKeys = useMemo(
@@ -80,6 +83,7 @@ export function useChannelFilter({
   const totalChannels = Object.keys(channels).length;
   const hasActiveFilters =
     activeCategory !== 'all' ||
+    Boolean(activeSourceFilter) ||
     curationMode !== 'curated' ||
     Boolean(searchQuery) ||
     filterSmooth ||

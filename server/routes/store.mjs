@@ -25,6 +25,9 @@ storeRouter.post('/api/store', (req, res) => {
     sources: req.body.sources,
     channels: req.body.channels,
     schedule: req.body.schedule,
+    ...(typeof req.body.lastScheduleSyncAt === 'string' && req.body.lastScheduleSyncAt
+      ? { lastScheduleSyncAt: req.body.lastScheduleSyncAt }
+      : {}),
     hiddenChannels: isPlainObject(req.body.hiddenChannels) ? req.body.hiddenChannels : {},
   });
   res.json({ ok: true });

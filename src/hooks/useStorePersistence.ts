@@ -33,6 +33,10 @@ export function useStorePersistence({
     skipNextSaveRef.current = true;
   }, []);
 
+  const hasPendingSave = useCallback(() => {
+    return Boolean(saveTimer.current || inFlightSaveRef.current);
+  }, []);
+
   const runSerializedSave = useCallback(async (payload: AppStore): Promise<Response> => {
     while (inFlightSaveRef.current) {
       try {
@@ -58,6 +62,8 @@ export function useStorePersistence({
     setLoadError(null);
     try {
       const data = await fetchStore();
+      clearTimeout(saveTimer.current);
+      saveTimer.current = undefined;
       isHydrated.current = true;
       skipNextSaveRef.current = true;
       dispatch({ type: 'SET_STORE', store: data });
@@ -162,6 +168,7 @@ export function useStorePersistence({
     fetchInitialStore,
     flushStoreNow,
     skipNextSave,
+    hasPendingSave,
     handleSaveSettings,
   };
 }

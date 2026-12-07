@@ -43,6 +43,7 @@ import {
   hasOwn,
   isAllowedEngineUrl,
   isValidExternalHttpUrl,
+  resolveEngineCallbackUrl,
 } from '../../server/validation.mjs';
 import { fetchWithTimeout } from './nativeFetch';
 import { AceDeckPlayer } from './platform';
@@ -231,6 +232,9 @@ export async function standaloneApplyEngineSettings(payload: {
   if (!Number.isFinite(liveBufferSec) || liveBufferSec < 5 || liveBufferSec > 60) {
     return { ok: false, supported: false, error: 'liveBufferSec must be between 5 and 60' };
   }
+  if (vodBufferSec !== undefined && (!Number.isFinite(vodBufferSec) || vodBufferSec < 5 || vodBufferSec > 60)) {
+    return { ok: false, supported: false, error: 'vodBufferSec must be between 5 and 60' };
+  }
 
   const store = await loadStandaloneStore();
   const { engineHost, enginePort } = store.settings;
@@ -274,26 +278,6 @@ export async function standaloneApplyEngineSettings(payload: {
     };
   } catch (err) {
     return { ok: false, supported: false, error: String((err as Error)?.message || err) };
-  }
-}
-
-function resolveEngineCallbackUrl(rawUrl: string | null | undefined, engineUrl: string): string | null {
-  if (!rawUrl || typeof rawUrl !== 'string') return null;
-  try {
-    const u = new URL(rawUrl);
-    const eng = new URL(engineUrl);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-    if (u.origin === eng.origin) return u.toString();
-    const isLoopback = u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '::1';
-    if (isLoopback && (u.port || '80') === (eng.port || '80')) {
-      u.protocol = eng.protocol;
-      u.hostname = eng.hostname;
-      u.port = eng.port;
-      return u.toString();
-    }
-    return null;
-  } catch {
-    return null;
   }
 }
 

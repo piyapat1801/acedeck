@@ -8,7 +8,7 @@ import {
   isValidStreamEntry,
   rankStreamIds,
 } from '../shared/channel-rules.mjs';
-import { hasOwn } from './validation.mjs';
+import { hasOwn, isReservedPrototypeKey } from './validation.mjs';
 
 function mergeUniqueStrings(existing, incoming) {
   const out = Array.isArray(existing) ? [...existing] : [];
@@ -38,6 +38,7 @@ export function mergeExtracted(channels, extracted, hiddenChannels = null, optio
     const rawName = item.name || uniqueKey;
     const { canonical, tags: qualityTags, regions: regionTags } = normalizeChannelName(rawName);
     const key = options.forceChannelKey || generateChannelKey(canonical, uniqueKey);
+    if (!key || isReservedPrototypeKey(key)) continue;
     if (!options.forceChannelKey && hiddenChannels && hasOwn(hiddenChannels, key)) continue;
 
     const itemTags = Array.isArray(item.tags) ? [...new Set(item.tags.filter(Boolean))] : [];
@@ -91,8 +92,8 @@ export function mergeExtracted(channels, extracted, hiddenChannels = null, optio
         });
       }
     } else {
-      const normCid = String(item.cid).toLowerCase();
-      const existing = ch.ids.find(id => (id.cid || '').toLowerCase() === normCid);
+      const normCid = uniqueKey.toLowerCase();
+      const existing = ch.ids.find(id => (id.cid || '').trim().toLowerCase() === normCid);
       if (existing) {
         if (item.sourceId && !existing.sources.includes(item.sourceId)) existing.sources.push(item.sourceId);
         if (item.streamKind === 'infohash') existing.streamKind = 'infohash';
@@ -157,8 +158,8 @@ export function pruneDeadStreams(channels, extracted, succeededSourceIds) {
   const seenCids = new Set();
   const seenUrls = new Set();
   for (const item of extracted || []) {
-    if (item.cid) seenCids.add(String(item.cid).toLowerCase());
-    if (item.streamUrl) seenUrls.add(item.streamUrl);
+    if (typeof item.cid === 'string' && item.cid.trim()) seenCids.add(item.cid.trim().toLowerCase());
+    if (typeof item.streamUrl === 'string' && item.streamUrl.trim()) seenUrls.add(item.streamUrl.trim());
   }
 
   const protectedOriginSources = new Set(['paste', 'discover', 'demo']);
@@ -227,7 +228,7 @@ export function reconcileAndMergeChannels(rawChannels) {
   const groups = new Map();
 
   for (const [oldKey, ch] of Object.entries(rawChannels || {})) {
-    if (!oldKey || !ch || typeof ch !== 'object') continue;
+    if (!oldKey || isReservedPrototypeKey(oldKey) || !ch || typeof ch !== 'object') continue;
     const { canonical: normChanName } = normalizeChannelName(ch.canonicalName || oldKey);
     const normKey = generateChannelKey(normChanName, oldKey);
     if (!groups.has(normKey)) groups.set(normKey, []);

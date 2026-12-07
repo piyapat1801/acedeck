@@ -7,8 +7,32 @@ import type { NotifyFn } from '@/hooks/useToast';
 import { Button } from '@/components/ui/button';
 import { isNativeAndroid } from '@/native/platform';
 import { saveTextExport } from '@/native/saveFile';
+import { validateStorePayload } from '../../../server/validation.mjs';
 
-const HTTP_URL_RE = /^https?:\/\/\S+$/i;
+function formatBackupValidationError(err?: string): string {
+  const msg = String(err || '');
+  if (/engineHost|enginePort/i.test(msg)) {
+    return 'ค่าการตั้งค่า Engine ไม่ถูกต้อง — engineHost ต้องเป็น loopback หรือ IP วงแลน และ enginePort ต้องเป็นจำนวนเต็ม 1–65535';
+  }
+  if (/source URL|mirrorUrls/i.test(msg)) {
+    return 'ข้อมูลแหล่งข้อมูลไม่ถูกต้อง — URL ทุกแหล่งต้องขึ้นต้นด้วย http:// หรือ https://';
+  }
+  if (/Store payload must be an object|Missing or invalid (settings|sources|channels)/i.test(msg)) {
+    return 'รูปแบบไฟล์ไม่ถูกต้อง — ต้องมี settings, sources และ channels';
+  }
+  if (/probeDurationSec|preferredPlayer|vlcNetworkCachingMs|autoSyncIntervalHours/i.test(msg)) {
+    return `ค่าการตั้งค่าไม่ถูกต้อง — ${msg}`;
+  }
+  if (/reserved prototype key/i.test(msg)) {
+    return `พบคีย์ระบบต้องห้ามในไฟล์สำรอง — ${msg}`;
+  }
+  if (/Invalid channels|schedule|lastScheduleSyncAt|hiddenChannels/i.test(msg)) {
+    return `ข้อมูลไฟล์สำรองไม่ถูกต้อง — ${msg}`;
+  }
+  return msg
+    ? `รูปแบบไฟล์สำรองไม่ถูกต้อง — ${msg}`
+    : 'รูปแบบไฟล์ไม่ถูกต้อง — ต้องมี settings, sources และ channels';
+}
 
 export interface BackupExportTabProps {
   store: AppStore;
@@ -58,57 +82,23 @@ export const BackupExportTab: React.FC<BackupExportTabProps> = ({
       try {
         const text = await file.text();
         const data = JSON.parse(text);
-        if (
-          data &&
-          typeof data === 'object' &&
-          data.settings &&
-          typeof data.settings === 'object' &&
-          Array.isArray(data.sources) &&
-          data.channels &&
-          typeof data.channels === 'object' &&
-          !Array.isArray(data.channels)
-        ) {
-          const host = data.settings.engineHost;
-          const port = data.settings.enginePort;
-          const validHost = typeof host === 'string' && /^[a-zA-Z0-9.-]+$/.test(host);
-          const validPort =
-            typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535;
-          if (!validHost || !validPort) {
-            setPendingImport(null);
-            setImportSuccess('');
-            setImportError(
-              'ค่าการตั้งค่า Engine ไม่ถูกต้อง — engineHost ต้องเป็นชื่อโฮสต์หรือ IP และ enginePort ต้องเป็นจำนวนเต็ม 1–65535'
-            );
-            return;
-          }
-
-          const hasInvalidSource = data.sources.some(
-            (s: unknown) =>
-              !s ||
-              typeof s !== 'object' ||
-              typeof (s as { url?: unknown }).url !== 'string' ||
-              !HTTP_URL_RE.test((s as { url: string }).url.trim())
-          );
-          if (hasInvalidSource) {
-            setPendingImport(null);
-            setImportSuccess('');
-            setImportError(
-              'ข้อมูลแหล่งข้อมูลไม่ถูกต้อง — URL ทุกแหล่งต้องขึ้นต้นด้วย http:// หรือ https://'
-            );
-            return;
-          }
-
-          setPendingImport({
-            ...data,
-            schedule: Array.isArray(data.schedule) ? data.schedule : [],
-          });
-          setImportError('');
-          setImportSuccess('');
-        } else {
+        const candidate =
+          data && typeof data === 'object' && !Array.isArray(data)
+            ? {
+                ...data,
+                schedule: data.schedule === undefined ? [] : data.schedule,
+              }
+            : data;
+        const check = validateStorePayload(candidate);
+        if (!check.ok) {
           setPendingImport(null);
           setImportSuccess('');
-          setImportError('รูปแบบไฟล์ไม่ถูกต้อง — ต้องมี settings, sources และ channels');
+          setImportError(formatBackupValidationError(check.error));
+          return;
         }
+        setPendingImport(candidate as AppStore);
+        setImportError('');
+        setImportSuccess('');
       } catch {
         setPendingImport(null);
         setImportSuccess('');
@@ -133,7 +123,8 @@ export const BackupExportTab: React.FC<BackupExportTabProps> = ({
   const smoothCount = useMemo(
     () =>
       Object.values(store.channels).filter(ch => {
-        const primary = ch.ids.find(id => id.isPrimary) || ch.ids[0];
+        const ids = Array.isArray(ch?.ids) ? ch.ids : [];
+        const primary = ids.find(id => id.isPrimary) || ids[0];
         return primary?.lastProbe?.rating === 'smooth';
       }).length,
     [store.channels]

@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { cn } from '@/lib/utils';
+import { isValidExternalHttpUrl } from '../../../server/validation.mjs';
 import { TYPE_LABELS } from './constants';
 
 const SOURCE_TYPES = ['m3u', 'html', 'acestream-api', 'json', 'search'] as const;
@@ -47,6 +48,10 @@ export const AddSourceTab: React.FC<AddSourceTabProps> = ({ existingUrls, onAdd 
     }
     if (!/^https?:\/\/\S+$/i.test(trimmedUrl)) {
       setError('URL ต้องขึ้นต้นด้วย http:// หรือ https://');
+      return;
+    }
+    if (!isValidExternalHttpUrl(trimmedUrl)) {
+      setError('URL ไม่ถูกต้องหรือถูกบล็อก (ห้ามใช้ที่อยู่ Cloud Metadata)');
       return;
     }
     if (existingUrls.some(u => u.trim().toLowerCase() === trimmedUrl.toLowerCase())) {

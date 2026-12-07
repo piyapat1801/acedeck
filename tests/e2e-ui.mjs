@@ -443,6 +443,8 @@ function startBackend() {
       ...process.env,
       ACEDECK_PORT: String(APP_PORT),
       ACEDECK_DATA_DIR: TEMP_DATA_DIR,
+      ACEDECK_DISABLE_BG_SYNC: '1',
+      ACEDECK_LOCAL_SOURCES_PATH: join(TEMP_DATA_DIR, 'sources.local.json'),
       ACEDECK_DISCOVER_API_URL: `${MOCK_SOURCE_URL}/discover-api`,
       ACEDECK_ESPN_BASE_URL: `${MOCK_SOURCE_URL}/espn`,
       ACEDECK_JOLPI_F1_URL: `${MOCK_SOURCE_URL}/jolpi-f1`,

@@ -19,7 +19,9 @@ export function buildStreamUrl(sid: StreamID, settings: Pick<Settings, 'engineHo
     return '';
   }
   const param = isInfohashStream(sid) ? 'infohash' : 'id';
-  return `http://${settings.engineHost}:${settings.enginePort}/ace/getstream?${param}=${sid.cid}`;
+  const rawHost = String(settings.engineHost || '127.0.0.1').trim().replace(/^\[|\]$/g, '');
+  const hostPart = rawHost.includes(':') ? `[${rawHost}]` : rawHost;
+  return `http://${hostPart}:${settings.enginePort}/ace/getstream?${param}=${sid.cid}`;
 }
 
 function getVlcCachingOptLine(settings: Partial<Pick<Settings, 'vlcNetworkCachingMs'>>): string {
@@ -50,7 +52,8 @@ export function buildSmoothM3U(
     if (!primary || primary.lastProbe?.rating !== 'smooth') continue;
     const url = buildStreamUrl(primary, settings);
     if (!url) continue;
-    m3u += `#EXTINF:-1,${ch.canonicalName}\n${vlcOpt}\n${url}\n`;
+    const safeName = String(ch.canonicalName || 'AceDeck Stream').replace(/[\r\n]+/g, ' ').trim();
+    m3u += `#EXTINF:-1,${safeName}\n${vlcOpt}\n${url}\n`;
   }
   return m3u;
 }
