@@ -9,7 +9,8 @@ import { buildSingleChannelM3U, downloadM3U, isHLSStream, isInfohashStream } fro
 import { playInEngine } from '@/api/acedeckApi';
 import type { NotifyFn } from './useToast';
 
-const HTTP_URL_RE = /^https?:\/\//i;
+const HTTP_URL_RE = /^https?:\/\/\S+$/i;
+const HEX40_RE = /^[a-fA-F0-9]{40}$/;
 
 interface UsePlaybackParams {
   storeRef: MutableRefObject<AppStore>;
@@ -29,9 +30,10 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
   /* ── Play HLS directly in built-in player ── */
   const handlePlayHls = useCallback(
     (title: string, streamUrl: string, channelKey?: string) => {
-      if (HTTP_URL_RE.test(streamUrl)) {
+      const cleanUrl = streamUrl.trim();
+      if (HTTP_URL_RE.test(cleanUrl)) {
         if (channelKey) setLastPlayedKey(channelKey);
-        setHlsTarget({ title, streamUrl });
+        setHlsTarget({ title, streamUrl: cleanUrl });
       } else {
         notify('ลิงก์สตรีม HLS ไม่ถูกต้อง', 'error');
       }
@@ -42,12 +44,13 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
   /* ── Download single HLS M3U (from HlsPlayerDialog) ── */
   const handleDownloadHlsM3U = useCallback(
     (title: string, streamUrl: string) => {
-      if (!HTTP_URL_RE.test(streamUrl)) {
+      const cleanUrl = streamUrl.trim();
+      if (!HTTP_URL_RE.test(cleanUrl)) {
         notify('ลิงก์สตรีม HLS ไม่ถูกต้อง', 'error');
         return;
       }
       const safeTitle = title.replace(/[\r\n]+/g, ' ').trim() || 'AceDeck Stream';
-      const m3u = `#EXTM3U\n#EXTINF:-1,${safeTitle}\n${streamUrl}\n`;
+      const m3u = `#EXTM3U\n#EXTINF:-1,${safeTitle}\n${cleanUrl}\n`;
       downloadM3U(m3u, `${safeTitle.replace(/[^a-zA-Z0-9]/g, '_') || 'stream'}.m3u`);
       notify(`ดาวน์โหลดไฟล์ .m3u สำหรับ ${safeTitle} แล้ว`, 'info');
     },
@@ -67,9 +70,10 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
       if (!primary) return;
 
       if (isHLSStream(primary)) {
-        if (primary.streamUrl && HTTP_URL_RE.test(primary.streamUrl)) {
+        const cleanUrl = (primary.streamUrl || '').trim();
+        if (cleanUrl && HTTP_URL_RE.test(cleanUrl)) {
           setLastPlayedKey(channelKey);
-          setHlsTarget({ title: ch.canonicalName, streamUrl: primary.streamUrl });
+          setHlsTarget({ title: ch.canonicalName, streamUrl: cleanUrl });
         } else {
           notify(`ไม่พบลิงก์สตรีม HLS ที่ถูกต้องสำหรับช่อง ${ch.canonicalName}`, 'error');
         }
@@ -95,7 +99,16 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
             if (data?.ok) {
               setLastPlayedKey(channelKey);
               if (attemptIdx > 0) {
-                dispatch({ type: 'PROMOTE', channelKey, cidIndex: candidate.idx });
+                const latestChannels = storeRef.current.channels;
+                const latestCh = Object.prototype.hasOwnProperty.call(latestChannels, channelKey)
+                  ? latestChannels[channelKey]
+                  : null;
+                const resolvedIdx = latestCh
+                  ? latestCh.ids.findIndex(id => id.cid === candidate.sid.cid)
+                  : -1;
+                if (resolvedIdx !== -1) {
+                  dispatch({ type: 'PROMOTE', channelKey, cidIndex: resolvedIdx });
+                }
                 notify(`เปิดช่อง ${ch.canonicalName} ด้วยลิงก์สำรองสำเร็จ`, 'info');
               } else {
                 notify(`กำลังเปิดช่อง ${ch.canonicalName}`, 'info');
@@ -114,9 +127,18 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
               notify(`ช่อง ${ch.canonicalName} ออฟไลน์ทุกลิงก์ในขณะนี้`, 'error');
               return;
             }
+            if (data && !data.ok && !data.dead) {
+              notify(
+                data.error
+                  ? `ไม่สามารถเปิดช่อง ${ch.canonicalName} ผ่าน Engine ได้ (${data.error})`
+                  : `ไม่สามารถเปิดช่อง ${ch.canonicalName} ผ่าน Engine ได้`,
+                'error'
+              );
+              return;
+            }
           } catch {
             notify('เชื่อมต่อ Ace Stream Engine ไม่สำเร็จ', 'error');
-            break;
+            return;
           }
         }
 
@@ -126,13 +148,23 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
         }
       }
 
-      setLastPlayedKey(channelKey);
       if (isInfohashStream(primary)) {
         const m3u = buildSingleChannelM3U(ch.canonicalName, primary, currentStore.settings);
+        if (!m3u) {
+          notify(`ลิงก์สตรีมของช่อง ${ch.canonicalName} ไม่ถูกต้อง`, 'error');
+          return;
+        }
+        setLastPlayedKey(channelKey);
         downloadM3U(m3u, `${ch.canonicalName.replace(/[^a-zA-Z0-9]/g, '_') || 'stream'}.m3u`);
         notify(`ดาวน์โหลดไฟล์ .m3u สำหรับช่อง ${ch.canonicalName} แล้ว`, 'info');
       } else {
-        window.open(`acestream://${primary.cid}`, '_blank', 'noopener,noreferrer');
+        const cid = (primary.cid || '').trim();
+        if (!HEX40_RE.test(cid)) {
+          notify(`Content ID ของช่อง ${ch.canonicalName} ไม่ถูกต้อง`, 'error');
+          return;
+        }
+        setLastPlayedKey(channelKey);
+        window.open(`acestream://${cid}`, '_blank', 'noopener,noreferrer');
         notify(`กำลังเปิดช่อง ${ch.canonicalName}`, 'info');
       }
     },
@@ -146,27 +178,37 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
       const isHls = item.protocol === 'hls' || (!item.cid && Boolean(item.streamUrl));
 
       if (isHls) {
-        if (item.streamUrl && HTTP_URL_RE.test(item.streamUrl)) {
-          setHlsTarget({ title: displayName, streamUrl: item.streamUrl });
+        const cleanUrl = (item.streamUrl || '').trim();
+        if (cleanUrl && HTTP_URL_RE.test(cleanUrl)) {
+          setHlsTarget({ title: displayName, streamUrl: cleanUrl });
         } else {
           notify('ไม่พบลิงก์สตรีม HLS ที่ถูกต้อง', 'error');
         }
         return;
       }
 
-      if (!item.cid) return;
+      const cid = (item.cid || '').trim();
+      if (!HEX40_RE.test(cid)) {
+        notify(`Content ID ของช่อง ${displayName} ไม่ถูกต้อง`, 'error');
+        return;
+      }
       const streamKind = item.streamKind || 'content_id';
       const isInfohash = streamKind === 'infohash';
 
       if (engineRef.current.online) {
         try {
-          const data = await playInEngine(item.cid, streamKind);
+          const data = await playInEngine(cid, streamKind);
           if (data?.ok) return;
           if (data?.dead) {
             notify(`ช่อง ${displayName} ออฟไลน์อยู่ในขณะนี้`, 'error');
             return;
           }
-          notify(`ไม่สามารถเปิดช่อง ${displayName} ผ่าน Engine ได้`, 'error');
+          notify(
+            data?.error
+              ? `ไม่สามารถเปิดช่อง ${displayName} ผ่าน Engine ได้ (${data.error})`
+              : `ไม่สามารถเปิดช่อง ${displayName} ผ่าน Engine ได้`,
+            'error'
+          );
           return;
         } catch {
           notify('เชื่อมต่อ Ace Stream Engine ไม่สำเร็จ', 'error');
@@ -176,7 +218,7 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
 
       if (isInfohash) {
         const tempSid: StreamID = {
-          cid: item.cid,
+          cid,
           streamUrl: null,
           protocol: 'acestream',
           streamKind: 'infohash',
@@ -190,7 +232,7 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
         const m3u = buildSingleChannelM3U(displayName, tempSid, storeRef.current.settings);
         downloadM3U(m3u, `${displayName.replace(/[^a-zA-Z0-9]/g, '_') || 'stream'}.m3u`);
       } else {
-        window.open(`acestream://${item.cid}`, '_blank', 'noopener,noreferrer');
+        window.open(`acestream://${cid}`, '_blank', 'noopener,noreferrer');
       }
     },
     [engineRef, notify, storeRef]

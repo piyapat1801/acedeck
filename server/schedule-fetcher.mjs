@@ -1,10 +1,15 @@
 // ── AceDeck Live Sports Schedule Fetcher & Smart Channel Auto-Linker ──
 
-import { fetchWithTimeout } from './fetch-polyfill.mjs';
+import {
+  safeFetchExternal as defaultSafeFetchExternal,
+  releaseResponse as defaultReleaseResponse,
+  readResponseJsonWithLimit as defaultReadResponseJsonWithLimit,
+} from './fetch-polyfill.mjs';
 import { curateChannel } from '../shared/channel-rules.mjs';
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const FEED_TIMEOUT_MS = 10_000;
+const MAX_SCHEDULE_BYTES = 5 * 1024 * 1024;
 
 function formatESPNDate(d) {
   const y = d.getUTCFullYear();
@@ -28,6 +33,29 @@ function safeEndTime(startTime, durationHours) {
 
 function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function compareStartTime(a, b) {
+  const tA = new Date(a?.startTime).getTime();
+  const tB = new Date(b?.startTime).getTime();
+  const validA = Number.isFinite(tA);
+  const validB = Number.isFinite(tB);
+  if (validA && validB) return tA - tB;
+  if (validA) return -1;
+  if (validB) return 1;
+  return 0;
+}
+
+const SHORT_TERM_REGEX_CACHE = new Map();
+function getShortTermRegex(term) {
+  let re = SHORT_TERM_REGEX_CACHE.get(term);
+  if (!re) {
+    re = new RegExp(`\\b${escapeRegExp(term)}\\b`, 'i');
+    if (SHORT_TERM_REGEX_CACHE.size < 500) {
+      SHORT_TERM_REGEX_CACHE.set(term, re);
+    }
+  }
+  return re;
 }
 
 const ESPN_FEEDS = [
@@ -85,15 +113,37 @@ const LEAGUE_NETWORKS = {
   ],
 };
 
-export async function fetchAllSchedules(channels = {}) {
+export async function fetchAllSchedules(channels = {}, options = {}) {
+  const shouldLink = options.linkChannels !== false;
+  const io = {
+    safeFetchExternal: options.safeFetchExternal || defaultSafeFetchExternal,
+    releaseResponse: options.releaseResponse || defaultReleaseResponse,
+    readResponseJsonWithLimit: options.readResponseJsonWithLimit || defaultReadResponseJsonWithLimit,
+  };
   const range = getDateRange();
 
-  const tasks = ESPN_FEEDS.map(feed => fetchESPNFeed(feed, range));
+  const tasks = ESPN_FEEDS.map(feed => {
+    if (feed.league !== 'F1') {
+      return fetchESPNFeed(feed, range, io);
+    }
+    // Run Jolpi F1 fallback inside the F1 task so it executes concurrently with other feeds
+    return fetchESPNFeed(feed, range, io).then(async (f1Res) => {
+      if (f1Res.events.length > 0) return f1Res;
+      try {
+        const f1Fallback = await fetchJolpiF1Fallback(io);
+        if (f1Fallback.length > 0) {
+          return { status: 'ok', events: f1Fallback, error: undefined };
+        }
+      } catch {
+        // Ignore fallback error and preserve original ESPN status
+      }
+      return f1Res;
+    });
+  });
   const settled = await Promise.allSettled(tasks);
 
   const feedResults = [];
   let events = [];
-  let f1Count = 0;
 
   for (let i = 0; i < settled.length; i++) {
     const feed = ESPN_FEEDS[i];
@@ -105,7 +155,6 @@ export async function fetchAllSchedules(channels = {}) {
         count: s.value.events.length,
         error: s.value.error,
       });
-      if (feed.league === 'F1') f1Count = s.value.events.length;
       events.push(...s.value.events);
     } else {
       feedResults.push({
@@ -117,30 +166,15 @@ export async function fetchAllSchedules(channels = {}) {
     }
   }
 
-  if (f1Count === 0) {
-    try {
-      const f1Fallback = await fetchJolpiF1Fallback();
-      if (f1Fallback.length > 0) {
-        events.push(...f1Fallback);
-        const f1Res = feedResults.find(r => r.league === 'F1');
-        if (f1Res) {
-          f1Res.status = 'ok';
-          f1Res.count = f1Fallback.length;
-          f1Res.error = undefined;
-        }
-      }
-    } catch {
-      // Ignore fallback error
-    }
+  if (shouldLink) {
+    events = linkEventsToChannels(events, channels);
   }
-
-  events = linkEventsToChannels(events, channels);
-  events.sort((a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime());
+  events.sort(compareStartTime);
 
   return { events, feedResults };
 }
 
-async function fetchESPNFeed(feed, range) {
+async function fetchESPNFeed(feed, range, io) {
   const espnRoot = (process.env.ACEDECK_ESPN_BASE_URL || 'https://site.api.espn.com/apis/site/v2/sports').replace(/\/+$/, '');
   const baseUrl = `${espnRoot}/${feed.path}/scoreboard`;
   const urlsToTry = [`${baseUrl}?dates=${range}`, baseUrl];
@@ -149,14 +183,19 @@ async function fetchESPNFeed(feed, range) {
   let lastErr = null;
 
   for (const url of urlsToTry) {
+    lastErr = null;
     try {
-      const r = await fetchWithTimeout(
+      const r = await io.safeFetchExternal(
         url,
         { headers: { 'User-Agent': BROWSER_UA, 'Accept': 'application/json' } },
         FEED_TIMEOUT_MS
       );
+      if (r.ok) {
+        res = r;
+        break;
+      }
+      io.releaseResponse(r);
       res = r;
-      if (r.ok) break;
     } catch (err) {
       lastErr = err;
     }
@@ -175,7 +214,7 @@ async function fetchESPNFeed(feed, range) {
   }
 
   try {
-    const data = await res.json();
+    const data = await io.readResponseJsonWithLimit(res, MAX_SCHEDULE_BYTES);
     const rawEvents = Array.isArray(data?.events) ? data.events : [];
     const parsed = [];
 
@@ -250,7 +289,9 @@ function parseTeamEvent(ev, feed) {
   const status = mapESPNStatus(statusObj);
 
   let scoreText = '';
-  if (status !== 'upcoming' && home?.score !== undefined && away?.score !== undefined) {
+  const hasHomeScore = home?.score !== undefined && home?.score !== null && home?.score !== '';
+  const hasAwayScore = away?.score !== undefined && away?.score !== null && away?.score !== '';
+  if (status !== 'upcoming' && hasHomeScore && hasAwayScore) {
     scoreText = `${homeAbbr} ${home.score} - ${away.score} ${awayAbbr}`;
   }
 
@@ -286,6 +327,7 @@ function parseF1Event(ev) {
   const comps = Array.isArray(ev?.competitions) ? ev.competitions : [];
   if (comps.length === 0) {
     const startTime = ev.date || new Date().toISOString();
+    const status = mapESPNStatus(ev.status);
     return [{
       id: `auto-f1-${ev.id}`,
       title: gpName,
@@ -293,8 +335,8 @@ function parseF1Event(ev) {
       league: 'F1',
       startTime,
       endTime: safeEndTime(startTime, 2),
-      status: mapESPNStatus(ev.status),
-      clockText: ev.status?.type?.shortDetail || undefined,
+      status,
+      clockText: status !== 'upcoming' ? (ev.status?.type?.shortDetail || undefined) : undefined,
       broadcastHints: [],
       linkedChannels: [],
       source: 'epg',
@@ -317,7 +359,7 @@ function parseF1Event(ev) {
       startTime,
       endTime: safeEndTime(startTime, 2),
       status,
-      clockText: status !== 'upcoming' ? (statusObj?.type?.shortDetail || '') : undefined,
+      clockText: status !== 'upcoming' ? (statusObj?.type?.shortDetail || undefined) : undefined,
       broadcastHints: extractBroadcastHints(comp),
       linkedChannels: [],
       source: 'epg',
@@ -593,7 +635,9 @@ function parseGolfEvent(ev, feed) {
       }
     }
 
-    const clockText = statusObj?.type?.shortDetail || (status === 'live' ? 'LIVE' : '');
+    const clockText = status !== 'upcoming'
+      ? (statusObj?.type?.shortDetail || (status === 'live' ? 'LIVE' : ''))
+      : '';
     const broadcastHints = Array.from(new Set([
       ...extractBroadcastHints(comp),
       ...eventHints,
@@ -628,7 +672,9 @@ function parseGolfEvent(ev, feed) {
     const statusObj = comp?.status || ev?.status;
     const status = mapESPNStatus(statusObj);
     const startTime = comp?.date || ev?.date || new Date().toISOString();
-    const clockText = statusObj?.type?.shortDetail || (status === 'live' ? 'LIVE' : '');
+    const clockText = status !== 'upcoming'
+      ? (statusObj?.type?.shortDetail || (status === 'live' ? 'LIVE' : ''))
+      : '';
     const broadcastHints = Array.from(new Set([
       ...extractBroadcastHints(comp),
       ...eventHints,
@@ -653,15 +699,18 @@ function parseGolfEvent(ev, feed) {
   return items;
 }
 
-async function fetchJolpiF1Fallback() {
+async function fetchJolpiF1Fallback(io) {
   const jolpiUrl = process.env.ACEDECK_JOLPI_F1_URL || 'https://api.jolpi.ca/ergast/f1/current.json';
-  const res = await fetchWithTimeout(
+  const res = await io.safeFetchExternal(
     jolpiUrl,
     { headers: { 'User-Agent': BROWSER_UA, 'Accept': 'application/json' } },
     FEED_TIMEOUT_MS
   );
-  if (!res.ok) return [];
-  const data = await res.json();
+  if (!res.ok) {
+    io.releaseResponse(res);
+    return [];
+  }
+  const data = await io.readResponseJsonWithLimit(res, MAX_SCHEDULE_BYTES);
   const races = data?.MRData?.RaceTable?.Races || [];
   const now = Date.now();
   const minMs = now - 24 * 3600 * 1000;
@@ -682,7 +731,11 @@ async function fetchJolpiF1Fallback() {
     for (const s of sessions) {
       const obj = s.key === 'Race' ? { date: s.date, time: s.time } : race[s.key];
       if (!obj?.date) continue;
-      const iso = `${obj.date}T${obj.time || '12:00:00Z'}`;
+      let timePart = typeof obj.time === 'string' && obj.time.trim() ? obj.time.trim() : '12:00:00Z';
+      if (!/(Z|[+-]\d{2}:?\d{2})$/i.test(timePart)) {
+        timePart += 'Z';
+      }
+      const iso = `${obj.date}T${timePart}`;
       const ms = new Date(iso).getTime();
       if (isNaN(ms) || ms < minMs || ms > maxMs) continue;
 
@@ -714,12 +767,14 @@ async function fetchJolpiF1Fallback() {
 export function linkEventsToChannels(events, channels) {
   const eligible = [];
   for (const [key, ch] of Object.entries(channels || {})) {
+    if (!ch || typeof ch !== 'object' || Array.isArray(ch)) continue;
     const { tier, curationScore } = ch.tier && typeof ch.curationScore === 'number'
       ? { tier: ch.tier, curationScore: ch.curationScore }
       : curateChannel(ch);
 
     if (tier === 'junk') continue;
-    const primary = ch.ids?.find(i => i.isPrimary) || ch.ids?.[0];
+    const ids = Array.isArray(ch.ids) ? ch.ids.filter(i => i && typeof i === 'object') : [];
+    const primary = ids.find(i => i.isPrimary) || ids[0];
     const rating = primary?.lastProbe?.rating;
     if (rating === 'dead') continue;
 
@@ -741,7 +796,7 @@ export function linkEventsToChannels(events, channels) {
     (b.curationScore - a.curationScore)
   );
 
-  return events.map(ev => {
+  return (Array.isArray(events) ? events : []).filter(ev => ev && typeof ev === 'object').map(ev => {
     // Preserve manually linked channels on manual/paste events (supports legacy events without `origin`)
     const isManual = ev.origin === 'manual' || ev.source === 'manual' || ev.source === 'paste';
     if (isManual && Array.isArray(ev.linkedChannels) && ev.linkedChannels.length > 0) {
@@ -761,7 +816,7 @@ export function linkEventsToChannels(events, channels) {
       const term = rawTerm.toLowerCase().replace(/\s+/g, ' ').trim();
       if (term.length < 2) continue;
 
-      const shortRe = term.length <= 4 ? new RegExp(`\\b${escapeRegExp(term)}\\b`, 'i') : null;
+      const shortRe = term.length <= 4 ? getShortTermRegex(term) : null;
 
       const match = eligible.find(ch => {
         if (seen.has(ch.key)) return false;

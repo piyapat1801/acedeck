@@ -1,5 +1,7 @@
 /* ── AceDeck Core Type Definitions ── */
 
+import { curateChannel } from '../shared/channel-rules.mjs';
+
 export interface TelemetryResult {
   score: number;
   rating: 'smooth' | 'unstable' | 'dead' | 'untested';
@@ -200,9 +202,8 @@ export function generateDemoData(): { channels: Record<string, Channel>; schedul
   const ch = (
     key: string, name: string, cat: CategoryKey,
     ids: { cid: string; oname: string; tags: string[]; score: number }[]
-  ): [string, Channel] => [
-    key,
-    {
+  ): [string, Channel] => {
+    const channel: Channel = {
       canonicalName: name, category: cat, favorite: false, manualCategory: null,
       ids: ids.map((x, i) => ({
         cid: x.cid,
@@ -213,8 +214,12 @@ export function generateDemoData(): { channels: Record<string, Channel>; schedul
         isPinned: false,
         lastProbe: mockProbe(x.score),
       })),
-    },
-  ];
+    };
+    const { tier, curationScore } = curateChannel(channel);
+    channel.tier = tier;
+    channel.curationScore = curationScore;
+    return [key, channel];
+  };
 
   const channels: Record<string, Channel> = Object.fromEntries([
     ch('sky-sports-premier', 'Sky Sports Premier League', 'football', [

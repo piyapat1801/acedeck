@@ -1,6 +1,6 @@
 /* ── SchedulePanel — Live Sports Schedule Board (ICT GMT+7, shadcn/ui) ── */
 
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { Calendar, RefreshCw, Plus, ClipboardPaste, X } from 'lucide-react';
 import type { ScheduleEvent, ScheduleLeague, Channel } from '@/types';
 import { isEventLive } from '@/utils/parser';
@@ -24,6 +24,7 @@ interface SchedulePanelProps {
   channels: Record<string, Channel>;
   engineOnline: boolean;
   syncingSchedule: boolean;
+  nowMs?: number;
   showTimezoneInHeader?: boolean;
   onCloseSheet?: () => void;
   onSyncSchedule: () => void;
@@ -51,31 +52,36 @@ const LEAGUE_FILTERS: { key: 'ALL' | ScheduleLeague; label: string }[] = [
   { key: 'Golf', label: 'Golf' },
 ];
 
-export const SchedulePanel: React.FC<SchedulePanelProps> = ({
-  schedule,
-  channels,
-  engineOnline,
-  syncingSchedule,
-  showTimezoneInHeader = false,
-  onCloseSheet,
-  onSyncSchedule,
-  onAddEvent,
-  onUpdateEvent,
-  onRemoveEvent,
-  onBulkAddEvents,
-  onPlayChannel,
-  onDiscoverQuery,
-}) => {
-  const [showAddForm, setShowAddForm] = useState(false);
-  const [editingEvent, setEditingEvent] = useState<ScheduleEvent | null>(null);
-  const [showPaste, setShowPaste] = useState(false);
-  const [leagueFilter, setLeagueFilter] = useState<'ALL' | ScheduleLeague>('ALL');
-  const [nowMs, setNowMs] = useState(() => Date.now());
+export const SchedulePanel: React.NamedExoticComponent<SchedulePanelProps> = React.memo(
+  function SchedulePanel({
+    schedule,
+    channels,
+    engineOnline,
+    syncingSchedule,
+    nowMs: externalNowMs,
+    showTimezoneInHeader = false,
+    onCloseSheet,
+    onSyncSchedule,
+    onAddEvent,
+    onUpdateEvent,
+    onRemoveEvent,
+    onBulkAddEvents,
+    onPlayChannel,
+    onDiscoverQuery,
+  }: SchedulePanelProps) {
+    const [showAddForm, setShowAddForm] = useState(false);
+    const [editingEvent, setEditingEvent] = useState<ScheduleEvent | null>(null);
+    const [showPaste, setShowPaste] = useState(false);
+    const [leagueFilter, setLeagueFilter] = useState<'ALL' | ScheduleLeague>('ALL');
+    const [fallbackNowMs, setFallbackNowMs] = useState(() => Date.now());
 
-  useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 60000);
-    return () => clearInterval(id);
-  }, []);
+    useEffect(() => {
+      if (externalNowMs !== undefined) return;
+      const id = setInterval(() => setFallbackNowMs(Date.now()), 60000);
+      return () => clearInterval(id);
+    }, [externalNowMs]);
+
+    const nowMs = externalNowMs ?? fallbackNowMs;
 
   const sorted = useMemo(() => {
     const filtered =
@@ -85,7 +91,14 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
       const aLive = isEventLive(a, nowMs) ? 1 : 0;
       const bLive = isEventLive(b, nowMs) ? 1 : 0;
       if (aLive !== bLive) return bLive - aLive;
-      return new Date(a.startTime).getTime() - new Date(b.startTime).getTime();
+      const tA = new Date(a.startTime).getTime();
+      const tB = new Date(b.startTime).getTime();
+      const validA = Number.isFinite(tA);
+      const validB = Number.isFinite(tB);
+      if (validA && validB) return tA - tB;
+      if (validA) return -1;
+      if (validB) return 1;
+      return 0;
     });
   }, [schedule, leagueFilter, nowMs]);
 
@@ -122,15 +135,23 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
     return [allItem, ...withEvents, ...empty];
   }, [leagueCounts]);
 
-  const handleOpenCreate = () => {
+  const handleOpenCreate = useCallback(() => {
     setEditingEvent(null);
     setShowAddForm(true);
-  };
+  }, []);
 
-  const handleOpenEdit = (ev: ScheduleEvent) => {
+  const handleOpenEdit = useCallback((ev: ScheduleEvent) => {
     setEditingEvent(ev);
     setShowAddForm(true);
-  };
+  }, []);
+
+  const handleDiscoverFromRow = useCallback(
+    (q: string) => {
+      onCloseSheet?.();
+      onDiscoverQuery?.(q);
+    },
+    [onCloseSheet, onDiscoverQuery]
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -297,16 +318,9 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
                     channels={channels}
                     engineOnline={engineOnline}
                     nowMs={nowMs}
-                    onEdit={() => handleOpenEdit(ev)}
-                    onDiscover={
-                      onDiscoverQuery
-                        ? q => {
-                            onCloseSheet?.();
-                            onDiscoverQuery(q);
-                          }
-                        : undefined
-                    }
-                    onRemove={() => onRemoveEvent(ev.id)}
+                    onEdit={handleOpenEdit}
+                    onDiscover={onDiscoverQuery ? handleDiscoverFromRow : undefined}
+                    onRemove={onRemoveEvent}
                     onPlayChannel={onPlayChannel}
                   />
                 ))}
@@ -347,4 +361,4 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
       />
     </div>
   );
-};
+});

@@ -5,6 +5,8 @@ import { CATEGORIES } from '../types';
 import { getChannelCuration, getHealthPriority, TIER_ORDER } from './curator';
 import { isHLSStream } from './m3u';
 
+const NAME_COLLATOR = new Intl.Collator();
+
 export interface ChannelFilterOptions {
   activeCategory: CategoryKey;
   curationMode: CurationFilterMode;
@@ -25,6 +27,7 @@ export function filterChannels(
   opts: ChannelFilterOptions
 ): Record<string, Channel> {
   const { activeCategory, curationMode, searchQuery, filterSmooth, filterHideDead } = opts;
+  const q = searchQuery.trim().toLowerCase();
   const entries = Object.entries(channels);
 
   return Object.fromEntries(
@@ -35,8 +38,7 @@ export function filterChannels(
         const effectiveCat = ch.manualCategory || ch.category;
         if (effectiveCat !== activeCategory) return false;
       }
-      if (searchQuery) {
-        const q = searchQuery.toLowerCase();
+      if (q) {
         const match =
           ch.canonicalName.toLowerCase().includes(q) ||
           ch.ids.some(
@@ -92,10 +94,10 @@ export function sortChannelKeys(
         const sA = primaryA?.lastProbe?.score ?? -1;
         const sB = primaryB?.lastProbe?.score ?? -1;
         if (sB !== sA) return sB - sA;
-        return chA.canonicalName.localeCompare(chB.canonicalName);
+        return NAME_COLLATOR.compare(chA.canonicalName, chB.canonicalName);
       }
       case 'name':
-        return chA.canonicalName.localeCompare(chB.canonicalName);
+        return NAME_COLLATOR.compare(chA.canonicalName, chB.canonicalName);
       case 'peers': {
         const pA = primaryA?.lastProbe?.peers ?? -1;
         const pB = primaryB?.lastProbe?.peers ?? -1;
@@ -119,7 +121,7 @@ export function computeCategoryCounts(
     if (!matchesCurationMode(ch, curationMode)) continue;
     counts['all']++;
     const effectiveCat = ch.manualCategory || ch.category;
-    if (counts[effectiveCat] !== undefined) counts[effectiveCat]++;
+    if (Object.prototype.hasOwnProperty.call(counts, effectiveCat)) counts[effectiveCat]++;
   }
 
   return counts;

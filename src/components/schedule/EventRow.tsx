@@ -14,9 +14,9 @@ export interface EventRowProps {
   channels: Record<string, Channel>;
   engineOnline: boolean;
   nowMs: number;
-  onEdit?: () => void;
+  onEdit?: (event: ScheduleEvent) => void;
   onDiscover?: (query: string) => void;
-  onRemove: () => void;
+  onRemove: (id: string) => void;
   onPlayChannel: (key: string) => void;
 }
 
@@ -46,7 +46,7 @@ function buildEventDiscoverQuery(ev: ScheduleEvent): string {
   return firstSegment.slice(0, 40);
 }
 
-export const EventRow: React.FC<EventRowProps> = ({
+export const EventRow: React.NamedExoticComponent<EventRowProps> = React.memo(function EventRow({
   event,
   channels,
   engineOnline,
@@ -55,7 +55,7 @@ export const EventRow: React.FC<EventRowProps> = ({
   onDiscover,
   onRemove,
   onPlayChannel,
-}) => {
+}: EventRowProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const live = isEventLive(event, nowMs);
@@ -93,7 +93,7 @@ export const EventRow: React.FC<EventRowProps> = ({
           </span>
           {leagueOrCompetition && (
             <span
-              className="truncate font-mono text-xs font-medium text-muted-foreground"
+              className="truncate py-0.5 font-mono text-xs font-medium leading-normal text-muted-foreground"
               title={event.competition || event.league}
             >
               {leagueOrCompetition}
@@ -113,7 +113,7 @@ export const EventRow: React.FC<EventRowProps> = ({
             <Button
               variant="destructive"
               size="icon-sm"
-              onClick={onRemove}
+              onClick={() => onRemove(event.id)}
               aria-label="ยืนยันลบรายการ"
               title="ยืนยันลบ"
               className="h-8 w-8"
@@ -137,7 +137,7 @@ export const EventRow: React.FC<EventRowProps> = ({
               <Button
                 variant="ghost"
                 size="icon-sm"
-                onClick={onEdit}
+                onClick={() => onEdit(event)}
                 aria-label="แก้ไขหรือเชื่อมช่อง"
                 title="แก้ไขรายการ / เชื่อมโยงช่อง"
                 className="h-8 w-8 text-muted-foreground hover:text-foreground"
@@ -194,7 +194,7 @@ export const EventRow: React.FC<EventRowProps> = ({
                 className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-xs leading-normal text-foreground transition-colors hover:border-zinc-600 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <Play className="h-3 w-3 shrink-0 fill-current text-primary" />
-                <span className="max-w-[140px] truncate py-0.5">{ch.canonicalName}</span>
+                <span className="max-w-[140px] truncate py-0.5 leading-normal">{ch.canonicalName}</span>
                 {typeof score === 'number' && (
                   <span
                     className={cn(
@@ -228,7 +228,7 @@ export const EventRow: React.FC<EventRowProps> = ({
           {onEdit && (
             <button
               type="button"
-              onClick={onEdit}
+              onClick={() => onEdit(event)}
               className="inline-flex items-center gap-1 rounded-md border border-dashed border-border px-2 py-1 text-[11px] leading-normal text-muted-foreground transition-colors hover:border-zinc-500 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <Link2 className="h-3 w-3" />
@@ -249,4 +249,4 @@ export const EventRow: React.FC<EventRowProps> = ({
       ) : null}
     </div>
   );
-};
+});

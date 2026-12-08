@@ -2,33 +2,41 @@
 
 import { Router } from 'express';
 import { curateChannelMap } from '../../shared/channel-rules.mjs';
+import { asyncHandler } from '../middleware/security.mjs';
 import { linkEventsToChannels } from '../schedule-fetcher.mjs';
-import { loadPresets, loadStore, saveStore } from '../store.mjs';
-import { isPlainObject, validateStorePayload } from '../validation.mjs';
+import { loadPresets, loadStore, saveStore, withStoreLock } from '../store.mjs';
+import {
+  sanitizeChannelsMap,
+  sanitizeHiddenChannels,
+  validateStorePayload,
+} from '../validation.mjs';
 
 export const storeRouter = Router();
 
-// Get full store
-storeRouter.get('/api/store', (req, res) => {
-  res.json(loadStore());
-});
+// Get full store (serialized via store lock so first-boot / v1 migration writes cannot race)
+storeRouter.get('/api/store', asyncHandler(async (req, res) => {
+  const store = await withStoreLock(() => loadStore());
+  res.json(store);
+}));
 
-// Save full store (with schema validation + strip unknown top-level keys)
-storeRouter.post('/api/store', (req, res) => {
+// Save full store (with schema validation, prototype-safe maps, serialized via write lock)
+storeRouter.post('/api/store', asyncHandler(async (req, res) => {
   const check = validateStorePayload(req.body);
   if (!check.ok) {
     return res.status(400).json({ ok: false, error: check.error });
   }
-  saveStore({
-    storeVersion: 2,
-    settings: req.body.settings,
-    sources: req.body.sources,
-    channels: req.body.channels,
-    schedule: req.body.schedule,
-    hiddenChannels: isPlainObject(req.body.hiddenChannels) ? req.body.hiddenChannels : {},
+  await withStoreLock(() => {
+    saveStore({
+      storeVersion: 2,
+      settings: req.body.settings,
+      sources: req.body.sources,
+      channels: sanitizeChannelsMap(req.body.channels),
+      schedule: req.body.schedule,
+      hiddenChannels: sanitizeHiddenChannels(req.body.hiddenChannels),
+    });
   });
   res.json({ ok: true });
-});
+}));
 
 // Verified presets endpoint
 storeRouter.get('/api/presets', (req, res) => {
@@ -36,14 +44,17 @@ storeRouter.get('/api/presets', (req, res) => {
 });
 
 // Curate store channels (tag tiers + optionally purge junk)
-storeRouter.post('/api/store/curate', (req, res) => {
+storeRouter.post('/api/store/curate', asyncHandler(async (req, res) => {
   const purgeJunk = req.body?.purgeJunk !== false; // default true
-  const store = loadStore();
-  const { channels, stats } = curateChannelMap(store.channels, { purgeJunk });
-  store.channels = channels;
-  if (Array.isArray(store.schedule) && store.schedule.length > 0) {
-    store.schedule = linkEventsToChannels(store.schedule, store.channels);
-  }
-  saveStore(store);
-  res.json({ channels, stats, schedule: store.schedule });
-});
+  const result = await withStoreLock(() => {
+    const store = loadStore();
+    const { channels, stats } = curateChannelMap(store.channels, { purgeJunk });
+    store.channels = channels;
+    if (Array.isArray(store.schedule) && store.schedule.length > 0) {
+      store.schedule = linkEventsToChannels(store.schedule, store.channels);
+    }
+    saveStore(store);
+    return { channels, stats, schedule: store.schedule };
+  });
+  res.json(result);
+}));

@@ -29,6 +29,11 @@ app.use(sourcesRouter);
 app.use(scheduleRouter);
 app.use(discoverRouter);
 
+// JSON 404 for unknown API endpoints
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API route not found' });
+});
+
 // Production static serving (built Vite SPA in dist/)
 if (existsSync(join(DIST_DIR, 'index.html'))) {
   app.use(express.static(DIST_DIR));
@@ -53,10 +58,12 @@ if (isDirectRun) {
 // Re-export core helpers for backward compatibility with unit tests
 export {
   isAllowedEngineHost,
+  isAllowedEngineOrigin,
+  isSameOriginUrl,
   isValidHttpUrl,
   isValidExternalHttpUrl,
   validateStorePayload,
 } from './validation.mjs';
-export { migrateStoreIfNeeded } from './store.mjs';
+export { migrateStoreIfNeeded, loadStore, saveStore, withStoreLock } from './store.mjs';
 export { mergeExtracted, crossPollinateLogos } from './channel-merge.mjs';
 export { app };

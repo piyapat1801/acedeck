@@ -3,6 +3,7 @@
 import React from 'react';
 import { Radio, RefreshCw, Compass } from 'lucide-react';
 import type { CategoryKey, Channel, ScheduleEvent, Settings } from '@/types';
+import { isHLSStream } from '@/utils/m3u';
 import { ChannelCard } from '@/components/ChannelCard';
 import { ChannelListRow } from '@/components/channel-card/ChannelListRow';
 import type { ChannelViewMode } from '@/components/layout/ChannelFilterToolbar';
@@ -91,6 +92,15 @@ export const ChannelGrid: React.FC<ChannelGridProps> = ({
   const gridColsClass = wideGrid
     ? 'grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3'
     : 'grid grid-cols-1 gap-3 md:grid-cols-2 2xl:grid-cols-3';
+
+  const getChannelTestingCid = (ch: Channel | undefined): string | null => {
+    if (!testingCid || !ch || !Array.isArray(ch.ids)) return null;
+    for (const sid of ch.ids) {
+      const k = isHLSStream(sid) ? (sid.streamUrl ?? 'hls-unknown') : (sid.cid || 'ace-unknown');
+      if (k === testingCid) return testingCid;
+    }
+    return null;
+  };
 
   return (
     <main className="flex-1 overflow-y-auto p-4">
@@ -204,53 +214,65 @@ export const ChannelGrid: React.FC<ChannelGridProps> = ({
         <div>
           {viewMode === 'list' ? (
             <div className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
-              {sortedKeys.slice(0, visibleCount).map(key => (
-                <ChannelListRow
-                  key={key}
-                  channelKey={key}
-                  channel={filteredChannels[key]}
-                  settings={settings}
-                  engineOnline={engineOnline}
-                  testingCid={testingCid}
-                  liveEvent={liveEventByChannel[key]}
-                  isLastPlayed={lastPlayedKey === key}
-                  onToggleFavorite={onToggleFavorite}
-                  onTestId={onTestId}
-                  onPinPrimary={onPinPrimary}
-                  onPromote={onPromote}
-                  onUpdateBanner={onUpdateBanner}
-                  onSetManualCategory={onSetManualCategory}
-                  onHideChannel={onHideChannel}
-                  onNotify={onNotify}
-                  onPlayHls={onPlayHls}
-                  onPlayPrimary={onPlayPrimary}
-                />
-              ))}
+              {sortedKeys.slice(0, visibleCount).map(key => {
+                const ch = filteredChannels[key];
+                const liveEv = Object.prototype.hasOwnProperty.call(liveEventByChannel, key)
+                  ? liveEventByChannel[key]
+                  : undefined;
+                return (
+                  <ChannelListRow
+                    key={key}
+                    channelKey={key}
+                    channel={ch}
+                    settings={settings}
+                    engineOnline={engineOnline}
+                    testingCid={getChannelTestingCid(ch)}
+                    liveEvent={liveEv}
+                    isLastPlayed={lastPlayedKey === key}
+                    onToggleFavorite={onToggleFavorite}
+                    onTestId={onTestId}
+                    onPinPrimary={onPinPrimary}
+                    onPromote={onPromote}
+                    onUpdateBanner={onUpdateBanner}
+                    onSetManualCategory={onSetManualCategory}
+                    onHideChannel={onHideChannel}
+                    onNotify={onNotify}
+                    onPlayHls={onPlayHls}
+                    onPlayPrimary={onPlayPrimary}
+                  />
+                );
+              })}
             </div>
           ) : (
             <div className={gridColsClass}>
-              {sortedKeys.slice(0, visibleCount).map(key => (
-                <ChannelCard
-                  key={key}
-                  channelKey={key}
-                  channel={filteredChannels[key]}
-                  settings={settings}
-                  engineOnline={engineOnline}
-                  testingCid={testingCid}
-                  liveEvent={liveEventByChannel[key]}
-                  isLastPlayed={lastPlayedKey === key}
-                  onToggleFavorite={onToggleFavorite}
-                  onTestId={onTestId}
-                  onPinPrimary={onPinPrimary}
-                  onPromote={onPromote}
-                  onUpdateBanner={onUpdateBanner}
-                  onSetManualCategory={onSetManualCategory}
-                  onHideChannel={onHideChannel}
-                  onNotify={onNotify}
-                  onPlayHls={onPlayHls}
-                  onPlayPrimary={onPlayPrimary}
-                />
-              ))}
+              {sortedKeys.slice(0, visibleCount).map(key => {
+                const ch = filteredChannels[key];
+                const liveEv = Object.prototype.hasOwnProperty.call(liveEventByChannel, key)
+                  ? liveEventByChannel[key]
+                  : undefined;
+                return (
+                  <ChannelCard
+                    key={key}
+                    channelKey={key}
+                    channel={ch}
+                    settings={settings}
+                    engineOnline={engineOnline}
+                    testingCid={getChannelTestingCid(ch)}
+                    liveEvent={liveEv}
+                    isLastPlayed={lastPlayedKey === key}
+                    onToggleFavorite={onToggleFavorite}
+                    onTestId={onTestId}
+                    onPinPrimary={onPinPrimary}
+                    onPromote={onPromote}
+                    onUpdateBanner={onUpdateBanner}
+                    onSetManualCategory={onSetManualCategory}
+                    onHideChannel={onHideChannel}
+                    onNotify={onNotify}
+                    onPlayHls={onPlayHls}
+                    onPlayPrimary={onPlayPrimary}
+                  />
+                );
+              })}
             </div>
           )}
           {visibleCount < sortedKeys.length && (

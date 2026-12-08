@@ -13,6 +13,12 @@ import type {
 } from '../types';
 import { generateDemoData } from '../types';
 import { curateChannel } from '../utils/curator';
+import {
+  isAllowedEngineHost,
+  isPlainObject,
+  sanitizeChannelsMap,
+  sanitizeHiddenChannels,
+} from '../../shared/validation.mjs';
 
 export interface AppState {
   store: AppStore;
@@ -90,26 +96,52 @@ export function storeReducer(state: AppState, action: Action): AppState {
 
   switch (action.type) {
     case 'SET_STORE': {
-      const rawHidden =
-        action.store?.hiddenChannels &&
-        typeof action.store.hiddenChannels === 'object' &&
-        !Array.isArray(action.store.hiddenChannels)
-          ? Object.fromEntries(
-              Object.entries(action.store.hiddenChannels).filter(
-                ([k, v]) => Boolean(k) && typeof v === 'string'
-              )
-            )
-          : {};
+      const rawStore = isPlainObject(action.store) ? action.store : {};
+      const rawSettings: Record<string, unknown> = isPlainObject(action.store?.settings)
+        ? action.store.settings
+        : {};
+      const safeSettings: Settings = {
+        engineHost:
+          typeof rawSettings.engineHost === 'string' && isAllowedEngineHost(rawSettings.engineHost)
+            ? rawSettings.engineHost.trim()
+            : defaultStore.settings.engineHost,
+        enginePort:
+          typeof rawSettings.enginePort === 'number' &&
+          Number.isInteger(rawSettings.enginePort) &&
+          rawSettings.enginePort >= 1 &&
+          rawSettings.enginePort <= 65535
+            ? rawSettings.enginePort
+            : defaultStore.settings.enginePort,
+        probeDurationSec:
+          typeof rawSettings.probeDurationSec === 'number' &&
+          Number.isFinite(rawSettings.probeDurationSec) &&
+          rawSettings.probeDurationSec >= 1 &&
+          rawSettings.probeDurationSec <= 60
+            ? rawSettings.probeDurationSec
+            : defaultStore.settings.probeDurationSec,
+        autoPromote:
+          typeof rawSettings.autoPromote === 'boolean'
+            ? rawSettings.autoPromote
+            : defaultStore.settings.autoPromote,
+      };
+      const safeChannels = sanitizeChannelsMap<Record<string, Channel>>(action.store?.channels);
+      const safeHidden = sanitizeHiddenChannels(action.store?.hiddenChannels);
+      const safeSources = Array.isArray(action.store?.sources)
+        ? (action.store.sources.filter(isPlainObject) as unknown as Source[])
+        : [];
+      const safeSchedule = Array.isArray(action.store?.schedule)
+        ? (action.store.schedule.filter(isPlainObject) as unknown as ScheduleEvent[])
+        : [];
       return {
         ...state,
         store: {
           ...defaultStore,
-          ...action.store,
-          settings: { ...defaultStore.settings, ...(action.store?.settings || {}) },
-          sources: Array.isArray(action.store?.sources) ? action.store.sources : [],
-          channels: action.store?.channels && typeof action.store.channels === 'object' ? action.store.channels : {},
-          schedule: Array.isArray(action.store?.schedule) ? action.store.schedule : [],
-          hiddenChannels: rawHidden,
+          ...rawStore,
+          settings: safeSettings,
+          sources: safeSources,
+          channels: safeChannels,
+          schedule: safeSchedule,
+          hiddenChannels: safeHidden,
         },
       };
     }

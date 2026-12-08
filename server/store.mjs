@@ -1,6 +1,6 @@
-// ── AceDeck Server — Store Persistence, Presets & v2 Auto-Migration ──
+// ── AceDeck Server — Store Persistence, Presets, Write Mutex & v2 Auto-Migration ──
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync, renameSync, copyFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync, renameSync, copyFileSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -9,7 +9,13 @@ import {
   categorizeChannel,
   curateChannel,
 } from '../shared/channel-rules.mjs';
-import { hasOwn, isPlainObject } from './validation.mjs';
+import {
+  hasOwn,
+  isPlainObject,
+  isForbiddenKey,
+  sanitizeHiddenChannels,
+  sanitizeChannelsMap,
+} from './validation.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = process.env.ACEDECK_DATA_DIR || join(__dirname, '..', 'data');
@@ -21,7 +27,70 @@ const OBSOLETE_PRESET_IDS = new Set([
   'preset-acestream-api-bein',
 ]);
 
+const TRANSIENT_READ_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'EMFILE', 'ENFILE', 'EAGAIN']);
+const TRANSIENT_RENAME_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+const DEFAULT_READ_RETRY_DELAYS = [15, 30, 60, 120];
+const DEFAULT_RENAME_RETRY_DELAYS = [15, 30, 60, 120, 240];
+
+const defaultFsOps = {
+  readFileSync,
+  writeFileSync,
+  existsSync,
+  mkdirSync,
+  unlinkSync,
+  renameSync,
+  copyFileSync,
+  statSync,
+};
+
+const storeCache = new Map(); // storePath -> { mtimeMs, ctimeMs, size, ino, data }
+let cachedPresets = null;
+
+function cloneJson(v) {
+  if (v === null || typeof v !== 'object') return v;
+  if (Array.isArray(v)) {
+    const len = v.length;
+    const out = new Array(len);
+    for (let i = 0; i < len; i++) out[i] = cloneJson(v[i]);
+    return out;
+  }
+  const out = {};
+  for (const k in v) {
+    if (hasOwn(v, k)) out[k] = cloneJson(v[k]);
+  }
+  return out;
+}
+
+export function clearStoreCache() {
+  storeCache.clear();
+  cachedPresets = null;
+}
+
+const sleepBuf = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
+function sleepSync(ms) {
+  if (ms <= 0) return;
+  if (sleepBuf) {
+    Atomics.wait(sleepBuf, 0, 0, ms);
+  } else {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {}
+  }
+}
+
 let writeSeq = 0;
+let storeLockTail = Promise.resolve();
+
+/**
+ * FIFO async mutex serializing all mutating read-modify-write store operations
+ * so concurrent POST /api/store, /api/store/curate, /api/sources/sync-*, and
+ * /api/schedule/sync calls never lose updates.
+ */
+export function withStoreLock(fn) {
+  const run = storeLockTail.then(() => fn(), () => fn());
+  storeLockTail = run.then(() => undefined, () => undefined);
+  return run;
+}
 
 export function defaultStore() {
   return {
@@ -34,52 +103,85 @@ export function defaultStore() {
   };
 }
 
-function sanitizeHiddenChannels(raw) {
-  if (!isPlainObject(raw)) return {};
-  const out = {};
-  for (const [k, v] of Object.entries(raw)) {
-    if (k && typeof v === 'string') out[k] = v.slice(0, 200);
-  }
-  return out;
-}
-
 export function loadPresets() {
+  if (cachedPresets !== null) {
+    return cloneJson(cachedPresets);
+  }
   try {
     if (!existsSync(PRESETS_PATH)) return [];
     const presets = JSON.parse(readFileSync(PRESETS_PATH, 'utf-8'));
-    return Array.isArray(presets) ? presets : [];
+    if (!Array.isArray(presets)) return [];
+    cachedPresets = presets;
+    return cloneJson(cachedPresets);
   } catch {
     return [];
   }
 }
 
-export function migrateStoreIfNeeded(parsed, storePath = null) {
+function readFileWithRetry(filePath, fsOps, retryDelaysMs) {
+  let attempt = 0;
+  while (true) {
+    try {
+      return fsOps.readFileSync(filePath, 'utf-8');
+    } catch (err) {
+      if (err?.code && TRANSIENT_READ_CODES.has(err.code) && attempt < retryDelaysMs.length) {
+        sleepSync(retryDelaysMs[attempt++]);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+function renameWithRetry(src, dest, fsOps, retryDelaysMs) {
+  let attempt = 0;
+  while (true) {
+    try {
+      fsOps.renameSync(src, dest);
+      return;
+    } catch (err) {
+      if (err?.code && TRANSIENT_RENAME_CODES.has(err.code) && attempt < retryDelaysMs.length) {
+        sleepSync(retryDelaysMs[attempt++]);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+export function migrateStoreIfNeeded(parsed, storePath = null, options = {}) {
   if (!isPlainObject(parsed)) return parsed;
+  const fsOps = options.fsOps || defaultFsOps;
   const currentVersion = typeof parsed.storeVersion === 'number' ? parsed.storeVersion : 0;
   const rawChannels = isPlainObject(parsed.channels) ? parsed.channels : {};
   const hasEmptyKey = hasOwn(rawChannels, '');
 
   if (currentVersion >= 2 && !hasEmptyKey) {
-    return parsed;
+    return {
+      ...parsed,
+      channels: sanitizeChannelsMap(rawChannels),
+      hiddenChannels: sanitizeHiddenChannels(parsed.hiddenChannels),
+    };
   }
 
   // 1. Back up existing file on disk before migrating
-  if (storePath && existsSync(storePath)) {
+  if (storePath && fsOps.existsSync(storePath)) {
     try {
       const backupPath = `${storePath}.pre-migration.${Date.now()}`;
-      copyFileSync(storePath, backupPath);
+      fsOps.copyFileSync(storePath, backupPath);
     } catch (err) {
       console.error('[store] Failed to create pre-migration backup:', err.message);
     }
   }
 
-  // 2. Copy all non-empty channel entries and split any legacy channels[''] bucket
+  // 2. Copy all non-empty, non-forbidden channel entries and split any legacy channels[''] bucket
   const migratedChannels = {};
   for (const [k, ch] of Object.entries(rawChannels)) {
-    if (k === '' || !isPlainObject(ch)) continue;
+    if (isForbiddenKey(k) || !isPlainObject(ch)) continue;
     migratedChannels[k] = {
       ...ch,
-      ids: Array.isArray(ch.ids) ? ch.ids.map(id => ({ ...id })) : [],
+      canonicalName: typeof ch.canonicalName === 'string' ? ch.canonicalName : k,
+      ids: Array.isArray(ch.ids) ? ch.ids.filter(isPlainObject).map(id => ({ ...id })) : [],
     };
   }
 
@@ -89,6 +191,7 @@ export function migrateStoreIfNeeded(parsed, storePath = null) {
       const rawName = id.originalName || id.cid || id.streamUrl || 'unknown';
       const { canonical, tags: qualityTags } = normalizeChannelName(rawName);
       const newKey = generateChannelKey(canonical, id.cid || id.streamUrl || rawName);
+      if (isForbiddenKey(newKey)) continue;
       const idTags = Array.isArray(id.tags) ? id.tags : [];
 
       if (!hasOwn(migratedChannels, newKey)) {
@@ -156,55 +259,148 @@ export function migrateStoreIfNeeded(parsed, storePath = null) {
   };
 
   if (storePath) {
-    saveStore(migrated, storePath);
+    saveStore(migrated, storePath, options);
   }
   return migrated;
 }
 
-export function loadStore() {
+export function loadStore(storePath = STORE_PATH, options = {}) {
+  const useCache = !options.fsOps;
+  const fsOps = options.fsOps || defaultFsOps;
+  const retryDelaysMs = options.readRetryDelaysMs || DEFAULT_READ_RETRY_DELAYS;
+  const dir = dirname(storePath);
+
+  if (useCache) {
+    const cached = storeCache.get(storePath);
+    if (cached) {
+      try {
+        const st = statSync(storePath);
+        if (
+          st.mtimeMs === cached.mtimeMs &&
+          st.ctimeMs === cached.ctimeMs &&
+          st.size === cached.size &&
+          st.ino === cached.ino
+        ) {
+          return cloneJson(cached.data);
+        }
+      } catch (err) {
+        if (err?.code === 'ENOENT') {
+          storeCache.delete(storePath);
+        }
+      }
+    }
+  }
+
+  let raw;
   try {
-    if (!existsSync(DATA_DIR)) mkdirSync(DATA_DIR, { recursive: true });
-    if (!existsSync(STORE_PATH)) {
+    raw = readFileWithRetry(storePath, fsOps, retryDelaysMs);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      if (!fsOps.existsSync(dir)) fsOps.mkdirSync(dir, { recursive: true });
       const defaults = defaultStore();
-      saveStore(defaults);
+      saveStore(defaults, storePath, options);
       return defaults;
     }
-    const parsed = JSON.parse(readFileSync(STORE_PATH, 'utf-8'));
-    if (!isPlainObject(parsed)) throw new Error('store.json root is not an object');
-    const base = {
-      ...defaultStore(),
-      ...parsed,
-      storeVersion: typeof parsed.storeVersion === 'number' ? parsed.storeVersion : 0,
-      settings: { ...defaultStore().settings, ...(parsed.settings || {}) },
-      sources: Array.isArray(parsed.sources) ? parsed.sources : [],
-      channels: isPlainObject(parsed.channels) ? parsed.channels : {},
-      schedule: Array.isArray(parsed.schedule) ? parsed.schedule : [],
-      hiddenChannels: sanitizeHiddenChannels(parsed.hiddenChannels),
-    };
-    return migrateStoreIfNeeded(base, STORE_PATH);
+    // Transient or OS-level I/O error (EBUSY/EPERM/EMFILE/EIO): NEVER wipe or reset store.json
+    console.error('[store] Failed to read store:', err?.code || err?.message);
+    throw err;
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
   } catch (err) {
-    console.error('[store] Failed to load:', err.message);
-    try {
-      if (existsSync(STORE_PATH)) {
-        const backupPath = `${STORE_PATH}.corrupt.${Date.now()}`;
-        copyFileSync(STORE_PATH, backupPath);
-        console.error('[store] Backed up corrupt store to:', backupPath);
-      }
-    } catch {}
+    console.error('[store] Corrupt JSON in store:', err.message);
+    backupCorruptStore(storePath, fsOps);
+    if (useCache) storeCache.delete(storePath);
     return defaultStore();
   }
+
+  if (!isPlainObject(parsed)) {
+    console.error('[store] Corrupt store root: expected JSON object');
+    backupCorruptStore(storePath, fsOps);
+    if (useCache) storeCache.delete(storePath);
+    return defaultStore();
+  }
+
+  const base = {
+    ...defaultStore(),
+    ...parsed,
+    storeVersion: typeof parsed.storeVersion === 'number' ? parsed.storeVersion : 0,
+    settings: { ...defaultStore().settings, ...(isPlainObject(parsed.settings) ? parsed.settings : {}) },
+    sources: Array.isArray(parsed.sources) ? parsed.sources.filter(isPlainObject) : [],
+    channels: isPlainObject(parsed.channels) ? parsed.channels : {},
+    schedule: Array.isArray(parsed.schedule) ? parsed.schedule.filter(isPlainObject) : [],
+    hiddenChannels: sanitizeHiddenChannels(parsed.hiddenChannels),
+  };
+
+  const result = migrateStoreIfNeeded(base, storePath, options);
+
+  if (useCache) {
+    try {
+      const st = statSync(storePath);
+      storeCache.set(storePath, {
+        mtimeMs: st.mtimeMs,
+        ctimeMs: st.ctimeMs,
+        size: st.size,
+        ino: st.ino,
+        data: cloneJson(result),
+      });
+    } catch {
+      storeCache.delete(storePath);
+    }
+  }
+
+  return result;
 }
 
-export function saveStore(store, targetPath = STORE_PATH) {
-  const dir = dirname(targetPath);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-  const tmp = `${targetPath}.${process.pid}.${++writeSeq}.tmp`;
+function backupCorruptStore(storePath, fsOps) {
   try {
-    writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf-8');
-    renameSync(tmp, targetPath);
+    if (fsOps.existsSync(storePath)) {
+      const backupPath = `${storePath}.corrupt.${Date.now()}`;
+      fsOps.copyFileSync(storePath, backupPath);
+      console.error('[store] Backed up corrupt store to:', backupPath);
+    }
+  } catch {}
+}
+
+export function saveStore(store, targetPath = STORE_PATH, options = {}) {
+  const useCache = !options.fsOps;
+  const fsOps = options.fsOps || defaultFsOps;
+  const retryDelaysMs = options.renameRetryDelaysMs || DEFAULT_RENAME_RETRY_DELAYS;
+  const dir = dirname(targetPath);
+  if (!fsOps.existsSync(dir)) fsOps.mkdirSync(dir, { recursive: true });
+  const tmp = `${targetPath}.${process.pid}.${++writeSeq}.tmp`;
+  const serialized = JSON.stringify(store, null, 2);
+  try {
+    fsOps.writeFileSync(tmp, serialized, 'utf-8');
+    renameWithRetry(tmp, targetPath, fsOps, retryDelaysMs);
+    const canCacheSaved =
+      useCache &&
+      isPlainObject(store) &&
+      typeof store.storeVersion === 'number' &&
+      store.storeVersion >= 2 &&
+      isPlainObject(store.channels) &&
+      !hasOwn(store.channels, '');
+    if (canCacheSaved) {
+      try {
+        const st = statSync(targetPath);
+        storeCache.set(targetPath, {
+          mtimeMs: st.mtimeMs,
+          ctimeMs: st.ctimeMs,
+          size: st.size,
+          ino: st.ino,
+          data: JSON.parse(serialized),
+        });
+      } catch {
+        storeCache.delete(targetPath);
+      }
+    } else {
+      storeCache.delete(targetPath);
+    }
   } catch (err) {
     try {
-      if (existsSync(tmp)) unlinkSync(tmp);
+      if (fsOps.existsSync(tmp)) fsOps.unlinkSync(tmp);
     } catch {}
     console.error('[store] Failed to save:', err.message);
     throw err;

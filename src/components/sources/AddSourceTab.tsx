@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { cn } from '@/lib/utils';
+import { isValidExternalHttpUrl } from '../../../shared/validation.mjs';
 import { TYPE_LABELS } from './constants';
 
 const SOURCE_TYPES = ['m3u', 'html', 'acestream-api', 'json', 'search'] as const;
@@ -49,6 +50,10 @@ export const AddSourceTab: React.FC<AddSourceTabProps> = ({ existingUrls, onAdd 
       setError('URL ต้องขึ้นต้นด้วย http:// หรือ https://');
       return;
     }
+    if (!isValidExternalHttpUrl(trimmedUrl)) {
+      setError('URL ไม่ถูกต้องหรือไม่รองรับปลายทางนี้ (ห้ามใช้ IP เมตาดาต้าหรือที่อยู่ต้องห้าม)');
+      return;
+    }
     if (existingUrls.some(u => u.trim().toLowerCase() === trimmedUrl.toLowerCase())) {
       setError('URL นี้มีอยู่ในแหล่งข้อมูลแล้ว');
       return;
@@ -89,6 +94,7 @@ export const AddSourceTab: React.FC<AddSourceTabProps> = ({ existingUrls, onAdd 
               type="button"
               size="sm"
               variant={type === t ? 'secondary' : 'outline'}
+              aria-pressed={type === t}
               onClick={() => setType(t)}
               className={cn(type === t && 'border-primary/40 text-foreground')}
             >

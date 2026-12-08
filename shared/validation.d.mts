@@ -1,0 +1,18 @@
+export const FORBIDDEN_OBJECT_KEYS: Set<string>;
+export function hasOwn(obj: object, k: string): boolean;
+export function isPlainObject(v: unknown): v is Record<string, unknown>;
+export function isForbiddenKey(k: unknown): boolean;
+export function buildEngineUrl(engineHost: string, enginePort: number): string;
+export function isAllowedEngineHost(host: string): boolean;
+export function isValidHttpUrl(urlStr: string): boolean;
+export function isValidExternalHttpUrl(urlStr: string): boolean;
+export function sanitizeHiddenChannels(raw: unknown): Record<string, string>;
+export function sanitizeChannelsMap<T extends Record<string, unknown>>(raw: unknown): T;
+export function validateStorePayload(body: unknown): { ok: true } | { ok: false; error: string };
+export function isAllowedEngineUrl(urlStr: string, configuredHost?: string): boolean;
+export function isAllowedEngineOrigin(
+  urlStr: string,
+  configuredHost?: string,
+  configuredPort?: number
+): boolean;
+export function isSameOriginUrl(urlStr: string, baseUrl: string): boolean;

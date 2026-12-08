@@ -6,34 +6,90 @@ import {
   categorizeChannel,
   curateChannel,
 } from '../../shared/channel-rules.mjs';
-import { searchAceStreamPublic } from '../aggregator.mjs';
+import { searchAceStreamPublic as defaultSearchAceStreamPublic } from '../aggregator.mjs';
 import { asyncHandler } from '../middleware/security.mjs';
-import { loadStore } from '../store.mjs';
+import { loadStore as defaultLoadStore } from '../store.mjs';
 import { hasOwn } from '../validation.mjs';
 
-export const discoverRouter = Router();
+const DEFAULT_DISCOVER_CACHE_TTL_MS = 45_000;
+const DEFAULT_DISCOVER_CACHE_MAX_ENTRIES = 50;
 
-// Live stream discovery (Ace Stream public search API + local library search)
-discoverRouter.post('/api/discover', asyncHandler(async (req, res) => {
-  const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
-  if (query.length < 2 || query.length > 80) {
-    return res.status(400).json({ error: 'Query must be 2–80 characters' });
-  }
+export function createDiscoverRouter(deps = {}) {
+  const router = Router();
+  const searchAceStreamPublic = deps.searchAceStreamPublic || defaultSearchAceStreamPublic;
+  const loadStore = deps.loadStore || defaultLoadStore;
+  const cacheTtlMs = deps.cacheTtlMs ?? DEFAULT_DISCOVER_CACHE_TTL_MS;
+  const cacheMaxEntries = deps.cacheMaxEntries ?? DEFAULT_DISCOVER_CACHE_MAX_ENTRIES;
+  const nowFn = deps.now || Date.now;
 
-  const store = loadStore();
-  const libraryChannels = store.channels || {};
+  const discoverCache = new Map(); // normalizedQuery -> { expiresAt, value }
+  const inFlightDiscover = new Map(); // normalizedQuery -> Promise
 
-  // Build quick lookup across ALL IDs (primary + backups) -> channelKey
-  const libraryByCid = new Map();
-  const libraryByUrl = new Map();
-  for (const [chKey, ch] of Object.entries(libraryChannels)) {
-    for (const id of ch.ids || []) {
-      if (id.cid) libraryByCid.set(id.cid.toLowerCase(), chKey);
-      if (id.streamUrl) libraryByUrl.set(id.streamUrl, chKey);
+  async function searchPublicCached(query) {
+    const cacheKey = query.toLowerCase();
+    const now = nowFn();
+    const cached = discoverCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.value;
     }
+    if (cached) {
+      discoverCache.delete(cacheKey);
+    }
+
+    const existing = inFlightDiscover.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = searchAceStreamPublic(query)
+      .then(liveRes => {
+        if (liveRes?.ok) {
+          // Evict expired entries first, then oldest if at capacity
+          const ts = nowFn();
+          for (const [k, entry] of discoverCache.entries()) {
+            if (entry.expiresAt <= ts) discoverCache.delete(k);
+          }
+          while (discoverCache.size >= cacheMaxEntries) {
+            const oldestKey = discoverCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            discoverCache.delete(oldestKey);
+          }
+          discoverCache.set(cacheKey, {
+            expiresAt: ts + cacheTtlMs,
+            value: liveRes,
+          });
+        }
+        return liveRes;
+      })
+      .finally(() => {
+        if (inFlightDiscover.get(cacheKey) === promise) {
+          inFlightDiscover.delete(cacheKey);
+        }
+      });
+
+    inFlightDiscover.set(cacheKey, promise);
+    return promise;
   }
 
-  const liveRes = await searchAceStreamPublic(query);
+  // Live stream discovery (Ace Stream public search API + local library search)
+  router.post('/api/discover', asyncHandler(async (req, res) => {
+    const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+    if (query.length < 2 || query.length > 80) {
+      return res.status(400).json({ error: 'Query must be 2–80 characters' });
+    }
+
+    // Fetch remote results first, then read store so inLibrary & local matches are always fresh
+    const liveRes = await searchPublicCached(query);
+    const store = loadStore();
+    const libraryChannels = store.channels || {};
+
+    // Build quick lookup across ALL IDs (primary + backups) -> channelKey
+    const libraryByCid = new Map();
+    for (const [chKey, ch] of Object.entries(libraryChannels)) {
+      for (const id of ch.ids || []) {
+        if (id.cid) libraryByCid.set(id.cid.toLowerCase(), chKey);
+      }
+    }
   const seenKeys = new Set();
   const seenChannelKeys = new Set();
   const results = [];
@@ -154,9 +210,14 @@ discoverRouter.post('/api/discover', asyncHandler(async (req, res) => {
     return a.name.localeCompare(b.name);
   });
 
-  res.json({
-    query,
-    results: results.slice(0, 60),
-    liveError: liveRes.ok ? null : (liveRes.error || 'Live search unavailable'),
-  });
-}));
+    res.json({
+      query,
+      results: results.slice(0, 60),
+      liveError: liveRes.ok ? null : (liveRes.error || 'Live search unavailable'),
+    });
+  }));
+
+  return router;
+}
+
+export const discoverRouter = createDiscoverRouter();

@@ -3,28 +3,56 @@
 // Run: npm run test:unit
 
 import assert from 'node:assert/strict';
-import { writeFileSync, unlinkSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { readdirSync, writeFileSync, unlinkSync } from 'node:fs';
+import { Readable } from 'node:stream';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import express from 'express';
 import esbuild from 'esbuild';
 import {
   normalizeChannelName,
   generateChannelKey,
   categorizeChannel,
   curateChannel,
+  curateChannelMap,
 } from '../shared/channel-rules.mjs';
-import { parseM3UText, extractFromHTMLText, buildKeywordQueryUrl } from '../server/aggregator.mjs';
-import { linkEventsToChannels } from '../server/schedule-fetcher.mjs';
+import {
+  parseM3UText,
+  extractFromHTMLText,
+  extractFromJSON,
+  buildKeywordQueryUrl,
+  fetchAllSources,
+} from '../server/aggregator.mjs';
+import { fetchAllSchedules, linkEventsToChannels } from '../server/schedule-fetcher.mjs';
+import { calculateScore, createProber, probeStream, probeHLSUrl } from '../server/prober.mjs';
+import { clearStoreCache, loadPresets } from '../server/store.mjs';
+import { createDiscoverRouter } from '../server/routes/discover.mjs';
+import { createSourcesRouter } from '../server/routes/sources.mjs';
+import { createScheduleRouter } from '../server/routes/schedule.mjs';
+import { createEngineRouter } from '../server/routes/engine.mjs';
 import {
   mergeExtracted,
   crossPollinateLogos,
   validateStorePayload,
   isValidHttpUrl,
   isAllowedEngineHost,
+  isAllowedEngineOrigin,
+  isSameOriginUrl,
   isValidExternalHttpUrl,
   migrateStoreIfNeeded,
+  loadStore,
+  saveStore,
+  withStoreLock,
+  app,
 } from '../server/index.mjs';
 import { buildEngineUrl, isAllowedEngineUrl } from '../server/validation.mjs';
+import { createFetchHelpers } from '../server/fetch-polyfill.mjs';
+import {
+  isAllowedHostHeader,
+  originAndCsrfGuard,
+  errorHandler,
+} from '../server/middleware/security.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = join(__dirname, '..');
@@ -52,6 +80,17 @@ let failed = 0;
 function test(name, fn) {
   try {
     fn();
+    console.log(`  ✅ ${name}`);
+    passed++;
+  } catch (err) {
+    console.error(`  ❌ ${name}\n     ${err.message}`);
+    failed++;
+  }
+}
+
+async function asyncTest(name, fn) {
+  try {
+    await fn();
     console.log(`  ✅ ${name}`);
     passed++;
   } catch (err) {
@@ -673,6 +712,1487 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
     });
     assert.equal(st.store.schedule[0].title, 'Team A vs Team B (Updated)');
     assert.deepEqual(st.store.schedule[0].linkedChannels, ['hbo']);
+  });
+
+  // ── Wave 1 — B2: Shared Engine Host Allowlist & SET_STORE Defensive Guards ──
+  test('Wave1-B2: isAllowedEngineHost matches loopback/IPv6/RFC1918 and rejects external/metadata/non-RFC1918', () => {
+    assert.equal(isAllowedEngineHost('localhost'), true);
+    assert.equal(isAllowedEngineHost('127.0.0.1'), true);
+    assert.equal(isAllowedEngineHost('::1'), true);
+    assert.equal(isAllowedEngineHost('[::1]'), true);
+    assert.equal(isAllowedEngineHost('10.0.0.5'), true);
+    assert.equal(isAllowedEngineHost('172.16.0.1'), true);
+    assert.equal(isAllowedEngineHost('172.31.255.254'), true);
+    assert.equal(isAllowedEngineHost('192.168.1.50'), true);
+    assert.equal(isAllowedEngineHost('172.15.0.1'), false);
+    assert.equal(isAllowedEngineHost('172.32.0.1'), false);
+    assert.equal(isAllowedEngineHost('169.254.169.254'), false);
+    assert.equal(isAllowedEngineHost('8.8.8.8'), false);
+    assert.equal(isAllowedEngineHost('evil.example.com'), false);
+    assert.equal(isAllowedEngineHost('0127.0.0.1'), false);
+    assert.equal(isAllowedEngineHost(''), false);
+  });
+
+  test('Wave1-B2: SET_STORE rejects array channels, forbidden keys, and malformed channel entries', () => {
+    // Array channels must collapse to {}
+    const sArr = reducerMod.storeReducer(reducerMod.defaultState, {
+      type: 'SET_STORE',
+      store: {
+        settings: ['not-an-object'],
+        sources: [],
+        channels: [{ canonicalName: 'Bad', ids: [] }],
+        schedule: [],
+      },
+    });
+    assert.equal(Array.isArray(sArr.store.channels), false);
+    assert.deepEqual(sArr.store.channels, {});
+    assert.equal(sArr.store.settings.engineHost, '127.0.0.1');
+
+    // Malformed channel entries & forbidden keys (__proto__/constructor/prototype) stripped safely
+    const malicious = JSON.parse(
+      '{"__proto__":{"polluted":true,"canonicalName":"X","ids":[]},"constructor":{"canonicalName":"Y","ids":[]},"nullCh":null,"good":{"canonicalName":"Sky F1","ids":[null,"bad",{"cid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}}'
+    );
+    const maliciousHidden = JSON.parse('{"__proto__":"evil","constructor":"evil","ok":"BBC"}');
+    const sSan = reducerMod.storeReducer(reducerMod.defaultState, {
+      type: 'SET_STORE',
+      store: {
+        settings: { engineHost: '127.0.0.1', enginePort: 6878, probeDurationSec: 10, autoPromote: true },
+        sources: [],
+        channels: malicious,
+        schedule: [],
+        hiddenChannels: maliciousHidden,
+      },
+    });
+    assert.equal(({}).polluted, undefined);
+    assert.deepEqual(Object.keys(sSan.store.channels), ['good']);
+    assert.equal(sSan.store.channels.good.ids.length, 1);
+    assert.deepEqual(Object.keys(sSan.store.hiddenChannels), ['ok']);
+  });
+
+  // ── Wave 1 — H2: Prototype Mutation & Malformed Channel Hardening ──
+  test('Wave1-H2: validateStorePayload rejects __proto__/constructor/prototype and malformed channel entries', () => {
+    const base = {
+      settings: { engineHost: '127.0.0.1', enginePort: 6878 },
+      sources: [],
+      schedule: [],
+    };
+    const protoChannels = JSON.parse('{"__proto__":{"canonicalName":"X","ids":[]}}');
+    const ctorChannels = { constructor: { canonicalName: 'X', ids: [] } };
+    const protoHidden = JSON.parse('{"__proto__":"x"}');
+    assert.equal(validateStorePayload({ ...base, channels: protoChannels }).ok, false);
+    assert.equal(validateStorePayload({ ...base, channels: ctorChannels }).ok, false);
+    assert.equal(validateStorePayload({ ...base, channels: { prototype: { canonicalName: 'X', ids: [] } } }).ok, false);
+    assert.equal(validateStorePayload({ ...base, channels: {}, hiddenChannels: protoHidden }).ok, false);
+    assert.equal(validateStorePayload({ ...base, channels: { bad: null } }).ok, false);
+    assert.equal(validateStorePayload({ ...base, channels: { bad: { canonicalName: 42, ids: [] } } }).ok, false);
+    assert.equal(validateStorePayload({ ...base, channels: { bad: { canonicalName: 'OK', ids: 'bad' } } }).ok, false);
+    assert.equal(validateStorePayload({ ...base, channels: { bad: { canonicalName: 'OK', ids: [null] } } }).ok, false);
+    assert.equal(
+      validateStorePayload({
+        ...base,
+        channels: { ok: { canonicalName: 'Sky F1', ids: [{ cid: 'a'.repeat(40) }] } },
+      }).ok,
+      true
+    );
+  });
+
+  test('Wave1-H2: curateChannelMap & migrateStoreIfNeeded survive null/malformed channels and forbidden keys', () => {
+    const raw = JSON.parse(
+      '{"__proto__":{"canonicalName":"Sky F1","ids":[]},"nullCh":null,"badIds":{"canonicalName":"Sky Sports F1","ids":[null,"x",{"cid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tags":["Sports"]}]}}'
+    );
+    const curated = curateChannelMap(raw, { purgeJunk: false });
+    assert.equal(({}).canonicalName, undefined);
+    assert.deepEqual(Object.keys(curated.channels), ['badIds']);
+    assert.equal(curated.channels.badIds.ids.length, 1);
+    assert.equal(curated.channels.badIds.tier, 'S');
+
+    const migrated = migrateStoreIfNeeded({
+      storeVersion: 1,
+      settings: { engineHost: '127.0.0.1', enginePort: 6878 },
+      sources: [],
+      channels: raw,
+      schedule: [],
+    }, null);
+    assert.equal(({}).canonicalName, undefined);
+    assert.deepEqual(Object.keys(migrated.channels), ['badIds']);
+    assert.equal(migrated.channels.badIds.ids.length, 1);
+  });
+
+  // ── Wave 1 — B3: Store Load Transient I/O Protection, Windows Rename Retry & Write Mutex ──
+  test('Wave1-B3: loadStore retries transient EBUSY and rethrows persistent I/O errors without wiping store', () => {
+    // 1. Transient EBUSY twice then succeeds -> returns real store without corrupt backup
+    let reads = 0;
+    let backupCalls = 0;
+    const validJson = JSON.stringify({
+      storeVersion: 2,
+      settings: { engineHost: '127.0.0.1', enginePort: 6878, probeDurationSec: 10, autoPromote: true },
+      sources: [],
+      channels: { keep: { canonicalName: 'Keep Me', ids: [] } },
+      schedule: [],
+      hiddenChannels: {},
+    });
+    const transientFs = {
+      readFileSync() {
+        reads++;
+        if (reads <= 2) {
+          const e = new Error('resource busy');
+          e.code = 'EBUSY';
+          throw e;
+        }
+        return validJson;
+      },
+      existsSync: () => true,
+      mkdirSync: () => {},
+      writeFileSync: () => {},
+      renameSync: () => {},
+      unlinkSync: () => {},
+      copyFileSync() { backupCalls++; },
+    };
+    const loaded = loadStore('mock-store.json', { fsOps: transientFs, readRetryDelaysMs: [0, 0, 0] });
+    assert.equal(reads, 3);
+    assert.equal(backupCalls, 0);
+    assert.equal(loaded.channels.keep.canonicalName, 'Keep Me');
+
+    // 2. Persistent EMFILE -> MUST rethrow, never create corrupt backup or return empty defaults
+    let emfileBackups = 0;
+    const emfileFs = {
+      ...transientFs,
+      readFileSync() {
+        const e = new Error('too many open files');
+        e.code = 'EMFILE';
+        throw e;
+      },
+      copyFileSync() { emfileBackups++; },
+    };
+    assert.throws(
+      () => loadStore('mock-store.json', { fsOps: emfileFs, readRetryDelaysMs: [0, 0] }),
+      err => err.code === 'EMFILE'
+    );
+    assert.equal(emfileBackups, 0);
+
+    // 3. Genuine SyntaxError -> backs up as .corrupt.* and returns defaultStore
+    let corruptBackups = 0;
+    const corruptFs = {
+      ...transientFs,
+      readFileSync: () => '{broken json',
+      copyFileSync() { corruptBackups++; },
+    };
+    const recovered = loadStore('mock-store.json', { fsOps: corruptFs, readRetryDelaysMs: [0] });
+    assert.equal(corruptBackups, 1);
+    assert.deepEqual(recovered.channels, {});
+  });
+
+  test('Wave1-B3: saveStore retries Windows EPERM/EBUSY on renameSync and cleans up tmp on permanent failure', () => {
+    let renameAttempts = 0;
+    let unlinked = [];
+    const retryFs = {
+      existsSync: () => true,
+      mkdirSync: () => {},
+      writeFileSync: () => {},
+      renameSync() {
+        renameAttempts++;
+        if (renameAttempts <= 2) {
+          const e = new Error('operation not permitted');
+          e.code = renameAttempts === 1 ? 'EPERM' : 'EBUSY';
+          throw e;
+        }
+      },
+      unlinkSync(p) { unlinked.push(p); },
+    };
+    saveStore({ ok: true }, 'mock-store.json', { fsOps: retryFs, renameRetryDelaysMs: [0, 0, 0] });
+    assert.equal(renameAttempts, 3);
+    assert.equal(unlinked.length, 0);
+
+    // Permanent failure unlinks temp file and rethrows
+    const failFs = {
+      ...retryFs,
+      renameSync() {
+        const e = new Error('still locked');
+        e.code = 'EPERM';
+        throw e;
+      },
+    };
+    assert.throws(
+      () => saveStore({ ok: true }, 'mock-store.json', { fsOps: failFs, renameRetryDelaysMs: [0, 0] }),
+      err => err.code === 'EPERM'
+    );
+    assert.equal(unlinked.length, 1);
+  });
+
+  await asyncTest('Wave1-B3: withStoreLock serializes concurrent mutations and recovers after errors', async () => {
+    const order = [];
+    let counter = 0;
+    const t1 = withStoreLock(async () => {
+      order.push('t1-start');
+      const v = counter;
+      await new Promise(r => setTimeout(r, 25));
+      counter = v + 1;
+      order.push('t1-end');
+      return counter;
+    });
+    const t2 = withStoreLock(async () => {
+      order.push('t2-fail');
+      throw new Error('boom');
+    });
+    const t3 = withStoreLock(async () => {
+      order.push('t3-start');
+      const v = counter;
+      await new Promise(r => setTimeout(r, 5));
+      counter = v + 1;
+      order.push('t3-end');
+      return counter;
+    });
+
+    const r1 = await t1;
+    await assert.rejects(t2, /boom/);
+    const r3 = await t3;
+
+    assert.equal(r1, 1);
+    assert.equal(r3, 2);
+    assert.deepEqual(order, ['t1-start', 't1-end', 't2-fail', 't3-start', 't3-end']);
+  });
+
+  // ── Wave 2 — B1: External URL SSRF Bypasses & safeFetchExternal Redirect Validation ──
+  test('Wave2-B1: isValidExternalHttpUrl blocks trailing dots, IPv6 metadata/link-local, Alibaba metadata, and 0.0.0.0/::', () => {
+    // Blocked targets
+    assert.equal(isValidExternalHttpUrl('http://metadata.google.internal./computeMetadata/v1/'), false);
+    assert.equal(isValidExternalHttpUrl('http://metadata.goog./'), false);
+    assert.equal(isValidExternalHttpUrl('http://[fd00:ec2::254]/latest/meta-data/'), false);
+    assert.equal(isValidExternalHttpUrl('http://[fd00:0ec2:0:0:0:0:0:254]/latest/meta-data/'), false);
+    assert.equal(isValidExternalHttpUrl('http://[fe80::1]/'), false);
+    assert.equal(isValidExternalHttpUrl('http://[febf:ffff::1]/'), false);
+    assert.equal(isValidExternalHttpUrl('http://[::a9fe:a9fe]/latest/meta-data/'), false);
+    assert.equal(isValidExternalHttpUrl('http://[::ffff:169.254.169.254]/'), false);
+    assert.equal(isValidExternalHttpUrl('http://[::ffff:100.100.100.200]/'), false);
+    assert.equal(isValidExternalHttpUrl('http://[::ffff:0.0.0.0]/'), false);
+    assert.equal(isValidExternalHttpUrl('http://100.100.100.200/latest/meta-data/'), false);
+    assert.equal(isValidExternalHttpUrl('http://0.0.0.0/'), false);
+    assert.equal(isValidExternalHttpUrl('http://0.1.2.3/'), false);
+    assert.equal(isValidExternalHttpUrl('http://[::]/'), false);
+    assert.equal(isValidExternalHttpUrl('http://[0:0:0:0:0:0:0:0]/'), false);
+    // Allowed targets (public + loopback for local E2E mocks)
+    assert.equal(isValidExternalHttpUrl('https://example.com/playlist.m3u'), true);
+    assert.equal(isValidExternalHttpUrl('http://[2606:4700:4700::1111]/stream.m3u8'), true);
+    assert.equal(isValidExternalHttpUrl('http://127.0.0.1:13070/playlist.m3u'), true);
+    assert.equal(isValidExternalHttpUrl('http://[::1]:13070/playlist.m3u'), true);
+  });
+
+  await asyncTest('Wave2-B1: safeFetchExternal validates every redirect hop, strips cross-origin auth, and caps hops at 5', async () => {
+    // 1. Redirect to cloud metadata must be blocked before hitting metadata host
+    const calledUrls = [];
+    const redirectToMeta = createFetchHelpers(async (url, opts) => {
+      calledUrls.push({ url, redirect: opts.redirect, headers: opts.headers });
+      if (url === 'https://evil.example/start') {
+        return {
+          status: 302,
+          ok: false,
+          headers: new Map([['location', 'http://169.254.169.254/latest/meta-data/']]),
+          body: null,
+        };
+      }
+      throw new Error('Should never fetch blocked metadata URL');
+    });
+    await assert.rejects(
+      redirectToMeta.safeFetchExternal('https://evil.example/start'),
+      err => err.code === 'ERR_BLOCKED_URL'
+    );
+    assert.equal(calledUrls.length, 1);
+    assert.equal(calledUrls[0].redirect, 'manual');
+
+    // 2. Redirect to IPv6 IMDSv2 blocked
+    const redirectToV6Meta = createFetchHelpers(async () => ({
+      status: 301,
+      ok: false,
+      headers: new Map([['location', 'http://[fd00:ec2::254]/latest/meta-data/']]),
+      body: null,
+    }));
+    await assert.rejects(
+      redirectToV6Meta.safeFetchExternal('https://evil.example/v6'),
+      err => err.code === 'ERR_BLOCKED_URL'
+    );
+
+    // 3. Valid cross-origin redirect strips Authorization & Cookie headers
+    const seenHeaders = [];
+    const crossOriginRedirect = createFetchHelpers(async (url, opts) => {
+      seenHeaders.push({ url, headers: opts.headers });
+      if (url === 'https://a.example/go') {
+        return {
+          status: 302,
+          ok: false,
+          headers: new Map([['location', 'https://b.example/final']]),
+          body: null,
+        };
+      }
+      return {
+        status: 200,
+        ok: true,
+        headers: new Map(),
+        text: async () => 'ok',
+      };
+    });
+    const finalRes = await crossOriginRedirect.safeFetchExternal('https://a.example/go', {
+      headers: { Authorization: 'Bearer secret', Cookie: 'sid=1', 'User-Agent': 'AceDeck' },
+    });
+    assert.equal(await finalRes.text(), 'ok');
+    assert.equal(seenHeaders[1].headers.Authorization, undefined);
+    assert.equal(seenHeaders[1].headers.Cookie, undefined);
+    assert.equal(seenHeaders[1].headers['User-Agent'], 'AceDeck');
+
+    // 4. Up to 5 redirects succeed; 6th redirect throws ERR_TOO_MANY_REDIRECTS
+    let reqCount5 = 0;
+    const fiveHopOk = createFetchHelpers(async () => {
+      reqCount5++;
+      if (reqCount5 <= 5) {
+        return {
+          status: 302,
+          ok: false,
+          headers: new Map([['location', `https://ok.example/hop-${reqCount5}`]]),
+          body: null,
+        };
+      }
+      return { status: 200, ok: true, headers: new Map(), text: async () => 'done' };
+    });
+    const res5 = await fiveHopOk.safeFetchExternal('https://ok.example/hop-0');
+    assert.equal(await res5.text(), 'done');
+    assert.equal(reqCount5, 6); // 1 initial request + 5 followed redirects
+
+    let reqCount6 = 0;
+    const loopHelper = createFetchHelpers(async () => ({
+      status: 302,
+      ok: false,
+      headers: new Map([['location', `https://loop.example/hop-${++reqCount6}`]]),
+      body: null,
+    }));
+    await assert.rejects(
+      loopHelper.safeFetchExternal('https://loop.example/hop-0'),
+      err => err.code === 'ERR_TOO_MANY_REDIRECTS'
+    );
+    assert.equal(reqCount6, 6); // stopped after 5 redirects without following the 6th
+  });
+
+  // ── Wave 2 — H1: Strict Engine Origin & Exact Same-Origin Enforcement ──
+  test('Wave2-H1: isAllowedEngineOrigin rejects path/query/hash/userinfo/wrong-port/LAN-pivot; isSameOriginUrl enforces exact origin', () => {
+    assert.equal(isAllowedEngineOrigin('http://127.0.0.1:6878', '127.0.0.1', 6878), true);
+    assert.equal(isAllowedEngineOrigin('http://127.0.0.1:6878/', '127.0.0.1', 6878), true);
+    assert.equal(isAllowedEngineOrigin('http://localhost:6878', '127.0.0.1', 6878), true);
+    assert.equal(isAllowedEngineOrigin('http://[::1]:6878', '127.0.0.1', 6878), true);
+    assert.equal(isAllowedEngineOrigin('http://192.168.1.50:6878', '192.168.1.50', 6878), true);
+
+    // Reject path, query, hash, userinfo, arbitrary port, and LAN->localhost pivot
+    assert.equal(isAllowedEngineOrigin('http://127.0.0.1:9222', '127.0.0.1', 6878), false);
+    assert.equal(isAllowedEngineOrigin('http://127.0.0.1:6878/stat', '127.0.0.1', 6878), false);
+    assert.equal(isAllowedEngineOrigin('http://127.0.0.1:6878/..', '127.0.0.1', 6878), false);
+    assert.equal(isAllowedEngineOrigin('http://127.0.0.1:6878//', '127.0.0.1', 6878), false);
+    assert.equal(isAllowedEngineOrigin('http://127.0.0.1:6878?x=1', '127.0.0.1', 6878), false);
+    assert.equal(isAllowedEngineOrigin('http://127.0.0.1:6878#', '127.0.0.1', 6878), false);
+    assert.equal(isAllowedEngineOrigin('http://user:pass@127.0.0.1:6878', '127.0.0.1', 6878), false);
+    assert.equal(isAllowedEngineOrigin('http://127.0.0.1:6878', '192.168.1.50', 6878), false);
+
+    // Exact same-origin check for /api/engine/play stat_url/command_url
+    assert.equal(isSameOriginUrl('http://192.168.1.50:6878/stat/abc', 'http://192.168.1.50:6878'), true);
+    assert.equal(isSameOriginUrl('http://127.0.0.1:6878/stat/abc', 'http://192.168.1.50:6878'), false);
+    assert.equal(isSameOriginUrl('http://127.0.0.1:9222/json', 'http://127.0.0.1:6878'), false);
+    assert.equal(isSameOriginUrl('http://user@127.0.0.1:6878/stat/abc', 'http://127.0.0.1:6878'), false);
+  });
+
+  // ── Wave 2 — H3: fetchWithTimeout Keeps Timeout & Parent Abort Active Through Body Read ──
+  await asyncTest('Wave2-H3: fetchWithTimeout aborts hanging body reads on timeout and parent AbortSignal', async () => {
+    const slowBodyHelper = createFetchHelpers(async (_url, opts) => ({
+      status: 200,
+      ok: true,
+      headers: new Map(),
+      text: () =>
+        new Promise((_resolve, reject) => {
+          // Simulate an active open socket keeping the event loop alive while reading body
+          const socketKeepAlive = setTimeout(() => {}, 5000);
+          const onAbort = () => {
+            clearTimeout(socketKeepAlive);
+            const err = new Error('Body aborted');
+            err.name = 'AbortError';
+            reject(err);
+          };
+          if (opts.signal?.aborted) return onAbort();
+          opts.signal?.addEventListener('abort', onAbort, { once: true });
+        }),
+    }));
+
+    // 1. Timeout fires AFTER headers resolved, while awaiting res.text()
+    const res1 = await slowBodyHelper.fetchWithTimeout('https://example.com/slow', {}, 40);
+    await assert.rejects(res1.text(), err => err.name === 'AbortError');
+
+    // 2. Parent AbortSignal fires AFTER headers resolved, while awaiting res.text()
+    const parent = new AbortController();
+    const res2 = await slowBodyHelper.fetchWithTimeout('https://example.com/slow', { signal: parent.signal }, 5000);
+    setTimeout(() => parent.abort(), 30);
+    await assert.rejects(res2.text(), err => err.name === 'AbortError');
+  });
+
+  // ── Wave 2 — H4: Bounded Body Reads & Stack-Safe extractFromJSON ──
+  await asyncTest('Wave2-H4: readResponseTextWithLimit enforces byte cap on Content-Length & streaming bodies; extractFromJSON handles huge/deep inputs', async () => {
+    const helpers = createFetchHelpers(async () => ({}));
+
+    // 1. Oversized Content-Length rejected immediately
+    const bigHeaderRes = {
+      headers: new Map([['content-length', '999999']]),
+      body: null,
+      text: async () => 'x',
+    };
+    await assert.rejects(
+      helpers.readResponseTextWithLimit(bigHeaderRes, 1024),
+      err => err.code === 'ERR_BODY_TOO_LARGE'
+    );
+
+    // 2. Streaming body exceeding cap throws ERR_BODY_TOO_LARGE when truncate=false
+    async function* makeStream(chunkCount, chunkSize) {
+      for (let i = 0; i < chunkCount; i++) {
+        yield Buffer.alloc(chunkSize, 'a');
+      }
+    }
+    await assert.rejects(
+      helpers.readResponseTextWithLimit({ headers: new Map(), body: makeStream(10, 200) }, 500),
+      err => err.code === 'ERR_BODY_TOO_LARGE'
+    );
+
+    // 3. Streaming body cleanly caps when truncate=true (HLS/TS live probe mode)
+    const truncated = await helpers.readResponseTextWithLimit(
+      { headers: new Map(), body: makeStream(10, 200) },
+      500,
+      { truncate: true }
+    );
+    assert.equal(Buffer.byteLength(truncated, 'utf-8'), 500);
+
+    // 4. extractFromJSON handles 100,000 items without spread stack overflow
+    const cid = 'a'.repeat(40);
+    const largeArr = Array.from({ length: 100_000 }, (_, i) => ({
+      name: `Ch ${i}`,
+      content_id: cid,
+    }));
+    const extractedLarge = extractFromJSON(largeArr);
+    assert.equal(extractedLarge.length, 100_000);
+
+    // 5. extractFromJSON handles 200-level deep nesting without RangeError
+    let deep = { name: 'Too Deep', content_id: cid };
+    for (let i = 0; i < 200; i++) {
+      deep = { child: deep };
+    }
+    const extractedDeep = extractFromJSON(deep);
+    assert.equal(extractedDeep.length, 0);
+  });
+
+  // ── Wave 2 — H7: Host Header DNS Rebinding Guard, Exact MIME Check & Safe Error Handler ──
+  test('Wave2-H7: originAndCsrfGuard blocks DNS rebinding & MIME spoofing; errorHandler preserves 400/413 without leaking err.message', () => {
+    assert.equal(isAllowedHostHeader('localhost:3069'), true);
+    assert.equal(isAllowedHostHeader('127.0.0.1:3069'), true);
+    assert.equal(isAllowedHostHeader('[::1]:3069'), true);
+    assert.equal(isAllowedHostHeader('evil.example.com:3069'), false);
+    assert.equal(isAllowedHostHeader('127.0.0.1.evil.com:3069'), false);
+    assert.equal(isAllowedHostHeader('localhost:99999'), false);
+    assert.equal(isAllowedHostHeader(undefined), false);
+
+    function runGuard(req) {
+      let nextCalled = false;
+      let statusCode = 200;
+      let body = null;
+      const res = {
+        status(code) { statusCode = code; return this; },
+        json(payload) { body = payload; return this; },
+      };
+      originAndCsrfGuard(req, res, () => { nextCalled = true; });
+      return { nextCalled, statusCode, body };
+    }
+
+    // DNS rebinding Host rejected with 403
+    const rebind = runGuard({ method: 'GET', path: '/api/store', headers: { host: 'rebind.evil:3069' } });
+    assert.equal(rebind.nextCalled, false);
+    assert.equal(rebind.statusCode, 403);
+
+    // MIME substring spoof (text/plain; x=application/json) rejected with 415
+    const spoofMime = runGuard({
+      method: 'POST',
+      path: '/api/store',
+      headers: {
+        host: '127.0.0.1:3069',
+        origin: 'http://localhost:5173',
+        'content-type': 'text/plain; x=application/json',
+        'content-length': '20',
+      },
+    });
+    assert.equal(spoofMime.nextCalled, false);
+    assert.equal(spoofMime.statusCode, 415);
+
+    // Valid application/json; charset=utf-8 allowed
+    const okPost = runGuard({
+      method: 'POST',
+      path: '/api/store',
+      headers: {
+        host: '127.0.0.1:3069',
+        origin: 'http://localhost:5173',
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': '20',
+      },
+    });
+    assert.equal(okPost.nextCalled, true);
+
+    // errorHandler: 400 JSON parse, 413 payload too large, 500 hides raw err.message
+    function runErr(err) {
+      let statusCode = 0;
+      let body = null;
+      const res = {
+        headersSent: false,
+        status(code) { statusCode = code; return this; },
+        json(payload) { body = payload; return this; },
+      };
+      errorHandler(err, {}, res, () => {});
+      return { statusCode, body };
+    }
+
+    const parseErr = Object.assign(new SyntaxError('Unexpected token } in C:\\secret'), {
+      status: 400,
+      type: 'entity.parse.failed',
+    });
+    const r400 = runErr(parseErr);
+    assert.equal(r400.statusCode, 400);
+    assert.equal(r400.body.error, 'Invalid JSON payload');
+    assert.equal(r400.body.error.includes('C:\\secret'), false);
+
+    const largeErr = Object.assign(new Error('request entity too large'), {
+      status: 413,
+      type: 'entity.too.large',
+    });
+    const r413 = runErr(largeErr);
+    assert.equal(r413.statusCode, 413);
+    assert.equal(r413.body.error, 'Request payload too large');
+
+    const r500 = runErr(new Error('EACCES: permission denied C:\\Users\\secret\\store.json'));
+    assert.equal(r500.statusCode, 500);
+    assert.equal(r500.body.error, 'Internal server error');
+    assert.equal(r500.body.error.includes('secret'), false);
+
+    // headersSent delegates to next(err)
+    let delegatedErr = null;
+    const sentErr = new Error('late failure');
+    errorHandler(sentErr, {}, { headersSent: true }, (e) => { delegatedErr = e; });
+    assert.equal(delegatedErr, sentErr);
+
+    // Leading-zero port rejected in Host header
+    assert.equal(isAllowedHostHeader('localhost:00080'), false);
+    assert.equal(isAllowedHostHeader('localhost:0'), false);
+  });
+
+  // ── Review Hardening: Brackets, Type Coercion, NAT64, Fragments, Pre-Aborted Signal & Full Express Pipeline ──
+  test('Review-Hardening: bracket/coercion validation, SET_STORE settings fallback, NAT64 & # fragment blocking', () => {
+    // Unbalanced or non-IPv6 brackets rejected in isAllowedEngineHost
+    assert.equal(isAllowedEngineHost('[127.0.0.1]'), false);
+    assert.equal(isAllowedEngineHost('[localhost]'), false);
+    assert.equal(isAllowedEngineHost('[192.168.1.5]'), false);
+    assert.equal(isAllowedEngineHost('[::1'), false);
+    assert.equal(isAllowedEngineHost('::1]'), false);
+
+    // Boolean/string coercion for enginePort / probeDurationSec & null schedule entries rejected
+    const baseStore = {
+      settings: { engineHost: '127.0.0.1', enginePort: 6878, probeDurationSec: 10 },
+      sources: [],
+      channels: {},
+      schedule: [],
+    };
+    assert.equal(
+      validateStorePayload({ ...baseStore, settings: { engineHost: '127.0.0.1', enginePort: true } }).ok,
+      false
+    );
+    assert.equal(
+      validateStorePayload({ ...baseStore, settings: { engineHost: '127.0.0.1', enginePort: [6878] } }).ok,
+      false
+    );
+    assert.equal(
+      validateStorePayload({ ...baseStore, settings: { engineHost: '127.0.0.1', enginePort: 6878, probeDurationSec: true } }).ok,
+      false
+    );
+    assert.equal(validateStorePayload({ ...baseStore, schedule: [null] }).ok, false);
+
+    // SET_STORE falls back invalid settings fields to safe defaults and filters non-object schedule/sources
+    const sanitizedState = reducerMod.storeReducer(reducerMod.defaultState, {
+      type: 'SET_STORE',
+      store: {
+        settings: { engineHost: 'evil.example.com', enginePort: true, probeDurationSec: 999, autoPromote: 'yes' },
+        sources: [null, { id: 's1', name: 'Valid', type: 'm3u', url: 'https://example.com/a.m3u', enabled: true }],
+        channels: {},
+        schedule: [null, { id: 'e1', title: 'Match' }],
+      },
+    });
+    assert.equal(sanitizedState.store.settings.engineHost, '127.0.0.1');
+    assert.equal(sanitizedState.store.settings.enginePort, 6878);
+    assert.equal(sanitizedState.store.settings.probeDurationSec, 10);
+    assert.equal(sanitizedState.store.settings.autoPromote, true);
+    assert.equal(sanitizedState.store.sources.length, 1);
+    assert.equal(sanitizedState.store.schedule.length, 1);
+
+    // RFC 8215 local-use NAT64 metadata bypass blocked
+    assert.equal(isValidExternalHttpUrl('http://[64:ff9b:1::169.254.169.254]/latest/meta-data/'), false);
+
+    // isSameOriginUrl rejects # fragments (would break ?method=stop)
+    assert.equal(isSameOriginUrl('http://192.168.1.50:6878/cmd/1#frag', 'http://192.168.1.50:6878'), false);
+
+    // linkEventsToChannels survives null entries in channels or events
+    const linked = linkEventsToChannels([null, { id: 'e1', title: 'Test', league: 'EPL', origin: 'auto' }], {
+      bad: null,
+      good: { canonicalName: 'Sky Sports Premier League', category: 'football', tier: 'S', curationScore: 80, ids: [null, { cid: '1'.repeat(40), isPrimary: true }] },
+    });
+    assert.equal(linked.length, 1);
+    assert.deepEqual(linked[0].linkedChannels, ['good']);
+  });
+
+  await asyncTest('Review-Hardening: fetchWithTimeout aborts before fetchImpl on pre-aborted signal; Express pipeline enforces 400/403/413/415', async () => {
+    // 1. Pre-aborted parent signal must NOT invoke fetchImpl
+    let invoked = false;
+    const preAbortedHelper = createFetchHelpers(async () => {
+      invoked = true;
+      return { status: 200, ok: true, headers: new Map(), text: async () => 'ok' };
+    });
+    const aborted = new AbortController();
+    aborted.abort();
+    await assert.rejects(
+      preAbortedHelper.fetchWithTimeout('https://example.com/', { signal: aborted.signal }, 5000),
+      err => err.name === 'AbortError'
+    );
+    assert.equal(invoked, false);
+
+    // 2. Full in-memory Express app middleware pipeline checks (no TCP socket required)
+    function invokeApp(method, path, headers, bodyStr = '') {
+      return new Promise((resolve) => {
+        const buf = Buffer.from(bodyStr);
+        const req = Readable.from(bodyStr ? [buf] : []);
+        req.method = method;
+        req.url = path;
+        req.headers = {
+          host: '127.0.0.1:3069',
+          ...(bodyStr ? { 'content-length': String(buf.length) } : {}),
+          ...headers,
+        };
+        req.connection = { remoteAddress: '127.0.0.1' };
+        req.socket = req.connection;
+        let statusCode = 200;
+        const resHeaders = {};
+        const chunks = [];
+        const res = {
+          headersSent: false,
+          get statusCode() { return statusCode; },
+          set statusCode(v) { statusCode = v; },
+          setHeader(k, v) { resHeaders[k.toLowerCase()] = v; },
+          getHeader(k) { return resHeaders[k.toLowerCase()]; },
+          removeHeader(k) { delete resHeaders[k.toLowerCase()]; },
+          writeHead(code, hdrs) { statusCode = code; if (hdrs) Object.assign(resHeaders, hdrs); },
+          write(chunk) { chunks.push(Buffer.from(chunk)); },
+          end(chunk) {
+            if (chunk) chunks.push(Buffer.from(chunk));
+            this.headersSent = true;
+            resolve({ status: statusCode, headers: resHeaders, body: Buffer.concat(chunks).toString('utf-8') });
+          },
+          on() {}, once() {}, emit() {},
+        };
+        app(req, res, (err) => resolve({ status: 500, headers: resHeaders, body: String(err) }));
+      });
+    }
+
+    const badJson = await invokeApp('POST', '/api/store', { 'content-type': 'application/json' }, '{malformed');
+    assert.equal(badJson.status, 400);
+    assert.deepEqual(JSON.parse(badJson.body), { error: 'Invalid JSON payload' });
+
+    const tooLarge = await invokeApp('POST', '/api/store', { 'content-type': 'application/json' }, 'x'.repeat(11 * 1024 * 1024));
+    assert.equal(tooLarge.status, 413);
+    assert.deepEqual(JSON.parse(tooLarge.body), { error: 'Request payload too large' });
+
+    const rebind = await invokeApp('GET', '/api/presets', { host: 'evil.rebind:3069' });
+    assert.equal(rebind.status, 403);
+
+    const mimeSpoof = await invokeApp(
+      'POST',
+      '/api/store',
+      { origin: 'http://localhost:5173', 'content-type': 'text/plain; x=application/json' },
+      '{}'
+    );
+    assert.equal(mimeSpoof.status, 415);
+
+    const protoStore = await invokeApp(
+      'POST',
+      '/api/store',
+      { 'content-type': 'application/json' },
+      '{"settings":{"engineHost":"127.0.0.1","enginePort":6878},"sources":[],"channels":{"__proto__":{"canonicalName":"x","ids":[]}},"schedule":[]}'
+    );
+    assert.equal(protoStore.status, 400);
+    assert.equal(JSON.parse(protoStore.body).error, 'Invalid channel key');
+
+    const badProbeOrigin = await invokeApp(
+      'POST',
+      '/api/probe',
+      { 'content-type': 'application/json' },
+      JSON.stringify({ cid: 'a'.repeat(40), engineUrl: 'http://127.0.0.1:6878/evil-path' })
+    );
+    assert.equal(badProbeOrigin.status, 400);
+
+    // Wave5-M4: unknown /api/* route returns JSON 404
+    const notFoundApi = await invokeApp('GET', '/api/non-existent-endpoint', {});
+    assert.equal(notFoundApi.status, 404);
+    assert.deepEqual(JSON.parse(notFoundApi.body), { error: 'API route not found' });
+  });
+
+  // ── Wave 3 Tests: H9a Manual Category Curation & H10 Parser Fixes ──
+  test('Wave3-H9a: curateChannel & storeReducer preserve non-junk tier for manualCategory channels', () => {
+    const baseCh = {
+      canonicalName: 'My Custom Feed',
+      category: 'international',
+      manualCategory: 'sports',
+      favorite: false,
+      ids: [{ cid: 'a'.repeat(40), originalName: 'My Custom Feed', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null }],
+    };
+    const curated = curateChannel(baseCh);
+    assert.equal(curated.tier, 'B');
+    assert.ok(curated.curationScore >= 24);
+
+    // Verify SET_MANUAL_CATEGORY -> UPDATE_PROBE -> PROMOTE never demotes back to junk
+    const initialState = {
+      ...reducerMod.defaultState,
+      store: {
+        ...reducerMod.defaultStore,
+        channels: {
+          'my-custom-feed': {
+            ...baseCh,
+            manualCategory: null,
+            ids: [
+              ...baseCh.ids,
+              { cid: 'b'.repeat(40), originalName: 'Backup Feed', qualityTags: [], sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: null },
+            ],
+          },
+        },
+      },
+    };
+    const s1 = reducerMod.storeReducer(initialState, {
+      type: 'SET_MANUAL_CATEGORY',
+      channelKey: 'my-custom-feed',
+      category: 'movies',
+    });
+    assert.equal(s1.store.channels['my-custom-feed'].tier, 'B');
+
+    const s2 = reducerMod.storeReducer(s1, {
+      type: 'UPDATE_PROBE',
+      channelKey: 'my-custom-feed',
+      cidIndex: 1,
+      telemetry: { score: 85, rating: 'smooth', startupMs: 1200, avgSpeedKbps: 600, peakSpeedKbps: 800, peers: 12, rebufferCount: 0, finalStatus: 'dl', testedAt: new Date().toISOString() },
+    });
+    assert.equal(s2.store.channels['my-custom-feed'].tier, 'B');
+
+    const s3 = reducerMod.storeReducer(s2, {
+      type: 'PROMOTE',
+      channelKey: 'my-custom-feed',
+      cidIndex: 1,
+    });
+    assert.equal(s3.store.channels['my-custom-feed'].tier, 'B');
+  });
+
+  test('Wave3-H10: parseRawText keeps trailing label after acestream://; parseMatchlistText enforces ICT +07:00 & rejects rollover dates', () => {
+    const cidA = 'a'.repeat(40);
+    const cidB = 'b'.repeat(40);
+    const rawItems = parser.parseRawText(
+      `acestream://${cidA} Sky Sports F1 HD\n  ---  ${cidB}  ---  beIN SPORTS 1`
+    );
+    assert.equal(rawItems.length, 2);
+    assert.equal(rawItems[0].label, 'Sky Sports F1 HD');
+    assert.equal(rawItems[1].label, 'beIN SPORTS 1');
+
+    // Rollover calendar dates (Feb 31, Apr 31, non-leap Feb 29) must be rejected
+    const matchEvs = parser.parseMatchlistText(
+      [
+        '2026-02-31 21:00 Fake Rollover Match - EPL',
+        '2026-04-31 20:00 Fake April Match - UCL',
+        '2025-02-29 19:00 Non-Leap Match - NBA',
+        '2024-02-29 21:30 Valid Leap Match - EPL',
+        '20:15 Tonight Match - UFC',
+      ].join('\n')
+    );
+    assert.equal(matchEvs.length, 2);
+    assert.equal(matchEvs[0].title, 'Valid Leap Match');
+    // 2024-02-29 21:30 ICT (+07:00) === 2024-02-29T14:30:00.000Z
+    assert.equal(matchEvs[0].startTime, '2024-02-29T14:30:00.000Z');
+    assert.equal(timeFormat.formatTimeICT(matchEvs[0].startTime), '21:30');
+    assert.equal(matchEvs[1].title, 'Tonight Match');
+    assert.equal(timeFormat.formatTimeICT(matchEvs[1].startTime), '20:15');
+  });
+
+  // ── Wave 4 Tests: H5 Store Cache & Concurrency Pool, H6 Prober Reliability, H11 Demo & Query ──
+  await asyncTest('Wave4-H5: loadStore caches with isolated clones & mtime invalidation; fetchAllSources bounds global & per-host concurrency', async () => {
+    // 1. Store cache isolation & mtime/size refresh
+    const tmpStorePath = join(PROJECT_ROOT, 'data', `.tmp-cache-test-${Date.now()}.json`);
+    clearStoreCache();
+    try {
+      const initial = {
+        storeVersion: 2,
+        settings: { engineHost: '127.0.0.1', enginePort: 6878, probeDurationSec: 10, autoPromote: true },
+        sources: [],
+        channels: {},
+        schedule: [],
+        hiddenChannels: {},
+      };
+      saveStore(initial, tmpStorePath);
+      const first = loadStore(tmpStorePath);
+      first.settings.enginePort = 9999; // mutate returned object
+      const second = loadStore(tmpStorePath);
+      assert.equal(second.settings.enginePort, 6878, 'cache must return isolated clone');
+
+      // External file edit with different size must invalidate cache
+      const updated = { ...initial, settings: { ...initial.settings, enginePort: 6879, probeDurationSec: 15 } };
+      writeFileSync(tmpStorePath, JSON.stringify(updated, null, 2) + '\n', 'utf-8');
+      const third = loadStore(tmpStorePath);
+      assert.equal(third.settings.enginePort, 6879);
+
+      // loadPresets returns cloned arrays
+      const p1 = loadPresets();
+      if (p1.length > 0) {
+        const origName = p1[0].name;
+        p1[0].name = 'MUTATED';
+        const p2 = loadPresets();
+        assert.equal(p2[0].name, origName);
+      }
+    } finally {
+      try { unlinkSync(tmpStorePath); } catch {}
+      clearStoreCache();
+    }
+
+    // 2. fetchAllSources concurrency pool (global <= 5, per-host <= 2)
+    const mockSources = [
+      { id: 'a1', enabled: true, url: 'https://alpha.example/1' },
+      { id: 'a2', enabled: true, url: 'https://alpha.example/2' },
+      { id: 'a3', enabled: true, url: 'https://alpha.example/3' },
+      { id: 'a4', enabled: true, url: 'https://alpha.example/4' },
+      { id: 'b1', enabled: true, url: 'https://beta.example/1' },
+      { id: 'b2', enabled: true, url: 'https://beta.example/2' },
+      { id: 'c1', enabled: true, url: 'https://gamma.example/1' },
+      { id: 'd1', enabled: true, url: 'https://delta.example/1' },
+      { id: 'e1', enabled: true, url: 'https://epsilon.example/1' },
+      { id: 'off', enabled: false, url: 'https://disabled.example/1' },
+    ];
+    let activeTotal = 0;
+    let peakTotal = 0;
+    const activeByHost = new Map();
+    const peakByHost = new Map();
+
+    const poolRes = await fetchAllSources(mockSources, {
+      maxConcurrent: 5,
+      maxPerHost: 2,
+      fetcher: async (src) => {
+        const host = new URL(src.url).hostname;
+        activeTotal++;
+        peakTotal = Math.max(peakTotal, activeTotal);
+        const hc = (activeByHost.get(host) || 0) + 1;
+        activeByHost.set(host, hc);
+        peakByHost.set(host, Math.max(peakByHost.get(host) || 0, hc));
+        await new Promise(r => setTimeout(r, 25));
+        activeTotal--;
+        activeByHost.set(host, activeByHost.get(host) - 1);
+        return { status: 'ok', items: [{ cid: '1'.repeat(40), name: src.id }] };
+      },
+    });
+    assert.equal(poolRes.results.length, 9);
+    assert.deepEqual(poolRes.results.map(r => r.sourceId), ['a1', 'a2', 'a3', 'a4', 'b1', 'b2', 'c1', 'd1', 'e1']);
+    assert.ok(peakTotal <= 5, `global concurrency exceeded 5: ${peakTotal}`);
+    assert.ok(peakTotal >= 3, `expected parallel execution, saw peakTotal=${peakTotal}`);
+    assert.ok((peakByHost.get('alpha.example') || 0) <= 2, `per-host concurrency exceeded 2: ${peakByHost.get('alpha.example')}`);
+  });
+
+  await asyncTest('Wave4-H6: calculateScore gates rebuffer bonus on reachedDl; probeStream tears down command_url, early-exits on err, and honors AbortSignal', async () => {
+    // 1. Dead stream with high peers but never reached 'dl' must stay 'dead' (< 30)
+    const deadWithPeers = calculateScore(
+      [{ status: 'prebuf', speed_down: 0, peers: 12 }, { status: 'err', speed_down: 0, peers: 10 }],
+      null
+    );
+    assert.equal(deadWithPeers.rating, 'dead');
+    assert.ok(deadWithPeers.score < 30, `expected score < 30, got ${deadWithPeers.score}`);
+
+    // 2. Pre-aborted AbortSignal returns 'aborted' immediately
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const abortedAce = await probeStream('a'.repeat(40), 'http://127.0.0.1:6878', 5, 'content_id', preAborted.signal);
+    assert.equal(abortedAce.finalStatus, 'aborted');
+    const abortedHls = await probeHLSUrl('https://example.com/live.m3u8', preAborted.signal);
+    assert.equal(abortedHls.finalStatus, 'aborted');
+
+    // 3. In-memory mock engine verifying:
+    //    (a) command_url teardown when stat_url is rejected/missing
+    //    (b) ECONNREFUSED returns 'error' without invoking doomed fallbackByteProbe
+    //    (c) early exit on terminal 'err' status
+    //    (d) AbortSignal stops in-flight polling AND still executes command_url?method=stop
+    const engineOrigin = 'http://127.0.0.1:16878';
+    const stops = [];
+    const seenUrls = [];
+    let statPolls = 0;
+    let mode = 'no_stat';
+
+    const makeJsonRes = (obj, status = 200) => {
+      const bodyStr = JSON.stringify(obj);
+      return {
+        status,
+        ok: status >= 200 && status < 300,
+        headers: new Map([['content-type', 'application/json']]),
+        text: async () => bodyStr,
+        json: async () => obj,
+      };
+    };
+
+    const mockFetchImpl = async (url, init = {}) => {
+      seenUrls.push(url);
+      if (init.signal?.aborted) {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      const u = new URL(url);
+      if (mode === 'refused') {
+        const err = new Error('connect ECONNREFUSED 127.0.0.1:16878');
+        err.code = 'ECONNREFUSED';
+        throw err;
+      }
+      if (u.pathname === '/ace/getstream') {
+        if (!u.searchParams.has('format')) {
+          // fallbackByteProbe hit!
+          return { status: 404, ok: false, headers: new Map(), body: null, text: async () => '' };
+        }
+        if (mode === 'no_stat') {
+          return makeJsonRes({
+            stat_url: 'http://169.254.169.254/bad', // blocked cross-origin stat_url
+            command_url: `${engineOrigin}/cmd/orphan`,
+          });
+        }
+        if (mode === 'terminal_err') {
+          return makeJsonRes({
+            stat_url: `${engineOrigin}/stat/err`,
+            command_url: `${engineOrigin}/cmd/err`,
+          });
+        }
+        if (mode === 'slow_prebuf') {
+          return makeJsonRes({
+            stat_url: `${engineOrigin}/stat/prebuf`,
+            command_url: `${engineOrigin}/cmd/prebuf`,
+          });
+        }
+      }
+      if (u.pathname === '/stat/err') {
+        statPolls++;
+        return makeJsonRes({ status: 'err', speed_down: 0, peers: 8 });
+      }
+      if (u.pathname === '/stat/prebuf') {
+        statPolls++;
+        return makeJsonRes({ status: 'prebuf', speed_down: 0, peers: 1 });
+      }
+      if (u.pathname.startsWith('/cmd/')) {
+        stops.push(u.pathname + u.search);
+        return makeJsonRes({});
+      }
+      return makeJsonRes({}, 404);
+    };
+
+    const mockHelpers = createFetchHelpers(mockFetchImpl);
+    const mockProber = createProber({ fetch: mockFetchImpl, ...mockHelpers });
+
+    // (a) Even when stat_url is rejected/missing, safe command_url must be stopped
+    mode = 'no_stat';
+    await mockProber.probeStream('c'.repeat(40), engineOrigin, 1, 'content_id');
+    assert.ok(stops.some(s => s === '/cmd/orphan?method=stop'), `expected orphan teardown, got ${JSON.stringify(stops)}`);
+
+    // (b) ECONNREFUSED returns 'error' directly without falling back to raw byte probe
+    mode = 'refused';
+    seenUrls.length = 0;
+    const refusedRes = await mockProber.probeStream('e'.repeat(40), engineOrigin, 5, 'content_id');
+    assert.equal(refusedRes.rating, 'dead');
+    assert.equal(refusedRes.finalStatus, 'error');
+    assert.equal(seenUrls.every(u => u.includes('format=json')), true, 'must not call fallbackByteProbe when engine unreachable');
+
+    // (c) Terminal 'err' exits poll loop after 1 poll (not 8s) and tears down command_url
+    mode = 'terminal_err';
+    statPolls = 0;
+    const tStart = Date.now();
+    const errRes = await mockProber.probeStream('d'.repeat(40), engineOrigin, 8, 'content_id');
+    const elapsed = Date.now() - tStart;
+    assert.equal(statPolls, 1, `expected early exit after 1 poll, got ${statPolls}`);
+    assert.equal(errRes.rating, 'dead');
+    assert.ok(elapsed < 2000, `expected fast early exit, took ${elapsed}ms`);
+    assert.ok(stops.some(s => s === '/cmd/err?method=stop'));
+
+    // (d) In-flight AbortSignal interrupts poll delay, returns 'aborted', AND still tears down command_url
+    mode = 'slow_prebuf';
+    statPolls = 0;
+    const abortCtrl = new AbortController();
+    setTimeout(() => abortCtrl.abort(), 80);
+    const tAbort = Date.now();
+    const abortRes = await mockProber.probeStream('f'.repeat(40), engineOrigin, 10, 'content_id', abortCtrl.signal);
+    assert.ok(Date.now() - tAbort < 1500, 'abort must interrupt 1000ms poll sleep promptly');
+    assert.equal(abortRes.finalStatus, 'aborted', 'mid-poll abort must return aborted finalStatus');
+    assert.ok(stops.some(s => s === '/cmd/prebuf?method=stop'), 'teardown must still fire after client abort');
+  });
+
+  test('Wave4-H11: generateDemoData populates tier/curationScore; channelQuery trims search & guards prototype keys', () => {
+    const demo = reducerMod.storeReducer(reducerMod.defaultState, { type: 'LOAD_DEMO' });
+    const demoChannels = Object.values(demo.store.channels);
+    assert.ok(demoChannels.length > 0);
+    for (const ch of demoChannels) {
+      assert.ok(['S', 'A', 'B', 'junk'].includes(ch.tier), `missing tier on ${ch.canonicalName}`);
+      assert.equal(typeof ch.curationScore, 'number', `missing curationScore on ${ch.canonicalName}`);
+    }
+
+    // Search trimming & prototype-safe category counting
+    const filtered = channelQuery.filterChannels(demo.store.channels, {
+      activeCategory: 'all',
+      curationMode: 'all',
+      searchQuery: '  sky sports f1  ',
+      filterSmooth: false,
+      filterHideDead: false,
+    });
+    assert.deepEqual(Object.keys(filtered), ['sky-sports-f1']);
+
+    const counts = channelQuery.computeCategoryCounts(
+      {
+        weird: {
+          canonicalName: 'Sky Sports 1',
+          category: 'toString',
+          manualCategory: 'constructor',
+          favorite: false,
+          ids: [],
+        },
+      },
+      'all'
+    );
+    assert.equal(counts.all, 1);
+    assert.equal(typeof counts.toString, 'function');
+  });
+
+  // ── Wave 5 Tests: M1 M3U IPv6/CRLF Hygiene & M3 Merge/HTML Extraction ──
+  test('Wave5-M1 & M3: M3U brackets IPv6 & strips CRLF; mergeExtracted lowercases cid; HTML Phase 2/3 keeps closest name & infohash', () => {
+    const sid = {
+      cid: 'a'.repeat(40),
+      originalName: 'Sky Sports',
+      qualityTags: [],
+      sources: ['s1'],
+      isPrimary: true,
+      isPinned: false,
+      lastProbe: null,
+    };
+    assert.equal(
+      m3u.buildStreamUrl(sid, { engineHost: '::1', enginePort: 6878 }),
+      `http://[::1]:6878/ace/getstream?id=${'a'.repeat(40)}`
+    );
+    assert.equal(
+      m3u.buildStreamUrl(sid, { engineHost: '[::1]', enginePort: 6878 }),
+      `http://[::1]:6878/ace/getstream?id=${'a'.repeat(40)}`
+    );
+
+    const single = m3u.buildSingleChannelM3U('Sky\r\n#EXTINF:-1,Injected', sid, { engineHost: '127.0.0.1', enginePort: 6878 });
+    const lines = single.trim().split('\n');
+    assert.equal(lines.length, 3, 'CRLF in title must not inject extra M3U lines');
+    assert.equal(lines[1], '#EXTINF:-1,Sky #EXTINF:-1,Injected');
+
+    // Invalid HLS URL with whitespace/CRLF rejected
+    assert.equal(
+      m3u.buildStreamUrl({ ...sid, cid: '', protocol: 'hls', streamUrl: 'https://cdn.test/live.m3u8\nhttp://evil' }, { engineHost: '127.0.0.1', enginePort: 6878 }),
+      ''
+    );
+
+    // M3: mergeExtracted deduplicates mixed-case CIDs
+    const chMap = {};
+    const upperCid = 'AB'.repeat(20);
+    mergeExtracted(chMap, [
+      { cid: upperCid, name: 'beIN SPORTS 1 HD', protocol: 'acestream', sourceId: 's1' },
+      { cid: upperCid.toLowerCase(), name: 'beIN SPORTS 1 FHD', protocol: 'acestream', sourceId: 's2' },
+    ]);
+    const beinKey = Object.keys(chMap)[0];
+    assert.equal(chMap[beinKey].ids.length, 1);
+    assert.equal(chMap[beinKey].ids[0].cid, upperCid.toLowerCase());
+    assert.deepEqual(chMap[beinKey].ids[0].sources, ['s1', 's2']);
+
+    // M3: HTML Phase 2 picks closest/last "name" and preserves infohash streamKind; Phase 3 preserves data-infohash
+    const h1 = '1'.repeat(40);
+    const h2 = '2'.repeat(40);
+    const html = `
+      <script>
+        var items = [
+          {"name":"Wrong Earlier Channel","other":1,"name":"Sky Sports Main Event","infohash":"${h1}"}
+        ];
+      </script>
+      <div data-infohash="${h2}">TNT Sports 1</div>
+    `;
+    const extracted = extractFromHTMLText(html);
+    const item1 = extracted.find(i => i.cid === h1);
+    const item2 = extracted.find(i => i.cid === h2);
+    assert.ok(item1);
+    assert.equal(item1.name, 'Sky Sports Main Event');
+    assert.equal(item1.streamKind, 'infohash');
+    assert.ok(item2);
+    assert.equal(item2.streamKind, 'infohash');
+  });
+
+  // ── Deep Review Tests: Store Cache v1 Safety, Route Coalescing/Cache/Abort, Schedule Fetcher Edge Cases ──
+  await asyncTest('Review-Wave4-Routes: Discover cache/coalescing/fresh-store, sync single-flight, and /api/probe res.close abort', async () => {
+    function invokeRouterApp(targetApp, method, path, bodyObj = {}, onCreatedRes = null) {
+      return new Promise((resolve) => {
+        const bodyStr = method === 'GET' ? '' : JSON.stringify(bodyObj);
+        const buf = Buffer.from(bodyStr);
+        const req = Readable.from(bodyStr ? [buf] : []);
+        req.method = method;
+        req.url = path;
+        req.headers = {
+          host: '127.0.0.1:3069',
+          ...(bodyStr ? { 'content-type': 'application/json', 'content-length': String(buf.length) } : {}),
+        };
+        req.connection = { remoteAddress: '127.0.0.1' };
+        req.socket = req.connection;
+        const emitter = new EventEmitter();
+        let statusCode = 200;
+        const resHeaders = {};
+        const chunks = [];
+        const res = {
+          headersSent: false,
+          writableEnded: false,
+          get statusCode() { return statusCode; },
+          set statusCode(v) { statusCode = v; },
+          setHeader(k, v) { resHeaders[k.toLowerCase()] = v; },
+          getHeader(k) { return resHeaders[k.toLowerCase()]; },
+          removeHeader(k) { delete resHeaders[k.toLowerCase()]; },
+          writeHead(code, hdrs) { statusCode = code; if (hdrs) Object.assign(resHeaders, hdrs); },
+          write(chunk) { chunks.push(Buffer.from(chunk)); },
+          end(chunk) {
+            if (chunk) chunks.push(Buffer.from(chunk));
+            this.headersSent = true;
+            this.writableEnded = true;
+            emitter.emit('close');
+            resolve({ status: statusCode, headers: resHeaders, body: Buffer.concat(chunks).toString('utf-8') });
+          },
+          on(ev, fn) { emitter.on(ev, fn); },
+          once(ev, fn) { emitter.once(ev, fn); },
+          removeListener(ev, fn) { emitter.removeListener(ev, fn); },
+          emit(ev, ...args) { return emitter.emit(ev, ...args); },
+        };
+        if (onCreatedRes) onCreatedRes(res, resolve);
+        targetApp(req, res, (err) => resolve({ status: 500, headers: resHeaders, body: String(err) }));
+      });
+    }
+
+    // 1. Store cache must NOT skip v1 migration when saveStore writes unmigrated v1 payload
+    const tmpV1Path = join(PROJECT_ROOT, 'data', `.tmp-v1-cache-${Date.now()}.json`);
+    clearStoreCache();
+    try {
+      saveStore(
+        {
+          storeVersion: 1,
+          settings: { engineHost: '127.0.0.1', enginePort: 6878, probeDurationSec: 10, autoPromote: true },
+          sources: [],
+          channels: {
+            '': {
+              canonicalName: '',
+              category: 'international',
+              ids: [{ cid: 'a'.repeat(40), originalName: 'Sky Sports F1 HD', sources: ['s1'], isPrimary: true }],
+            },
+          },
+          schedule: [],
+        },
+        tmpV1Path
+      );
+      const loaded = loadStore(tmpV1Path);
+      assert.equal(loaded.storeVersion, 2);
+      assert.equal(Object.prototype.hasOwnProperty.call(loaded.channels, ''), false);
+      assert.ok(Object.keys(loaded.channels).length === 1);
+    } finally {
+      try { unlinkSync(tmpV1Path); } catch {}
+      try {
+        const dataDir = join(PROJECT_ROOT, 'data');
+        for (const f of readdirSync(dataDir)) {
+          if (f.startsWith('.tmp-v1-cache-')) unlinkSync(join(dataDir, f));
+        }
+      } catch {}
+      clearStoreCache();
+    }
+
+    // 2. Discover cache: in-flight coalescing, fresh inLibrary after store mutation, no caching of ok:false, maxEntries eviction
+    let fakeNow = 1000;
+    let searchCalls = 0;
+    let searchShouldFail = false;
+    const cidUfc = 'a'.repeat(40);
+    const liveStore = { channels: {} };
+    const discoverApp = express();
+    discoverApp.use(express.json());
+    discoverApp.use(
+      createDiscoverRouter({
+        now: () => fakeNow,
+        cacheTtlMs: 30_000,
+        cacheMaxEntries: 2,
+        loadStore: () => liveStore,
+        searchAceStreamPublic: async (q) => {
+          searchCalls++;
+          await new Promise(r => setTimeout(r, 20));
+          if (searchShouldFail) return { ok: false, items: [], error: 'Upstream 503' };
+          return {
+            ok: true,
+            items: [{ cid: cidUfc, name: `${q} Live UFC`, tags: ['Sports'], availability: 0.9 }],
+          };
+        },
+      })
+    );
+
+    // Concurrent calls coalesce into 1 upstream search, AND adding channel to store while in-flight reflects fresh inLibrary:true
+    const pA = invokeRouterApp(discoverApp, 'POST', '/api/discover', { query: 'UFC' });
+    const pB = invokeRouterApp(discoverApp, 'POST', '/api/discover', { query: 'ufc' });
+    setTimeout(() => {
+      liveStore.channels['ufc-live'] = {
+        canonicalName: 'UFC Live',
+        category: 'combat',
+        tier: 'S',
+        curationScore: 80,
+        ids: [{ cid: cidUfc, originalName: 'UFC Live', isPrimary: true }],
+      };
+    }, 5);
+    const [dA, dB] = await Promise.all([pA, pB]);
+    assert.equal(searchCalls, 1, 'concurrent identical discover queries must coalesce');
+    assert.equal(JSON.parse(dA.body).results[0].inLibrary, true, 'store must be read after remote fetch for fresh inLibrary');
+    assert.equal(JSON.parse(dB.body).results[0].inLibrary, true);
+
+    // Cached hit within TTL
+    const dCached = await invokeRouterApp(discoverApp, 'POST', '/api/discover', { query: 'UFC' });
+    assert.equal(searchCalls, 1, 'second call within TTL must hit cache');
+    assert.equal(dCached.status, 200);
+
+    // Failed upstream response must NOT be cached
+    searchShouldFail = true;
+    const dFail1 = await invokeRouterApp(discoverApp, 'POST', '/api/discover', { query: 'F1' });
+    assert.equal(JSON.parse(dFail1.body).liveError, 'Upstream 503');
+    searchShouldFail = false;
+    const dFail2 = await invokeRouterApp(discoverApp, 'POST', '/api/discover', { query: 'F1' });
+    assert.equal(JSON.parse(dFail2.body).liveError, null, 'failed discover response must not be cached');
+
+    // Eviction when exceeding cacheMaxEntries=2 (cached: ufc, f1 -> add nba evicts ufc)
+    await invokeRouterApp(discoverApp, 'POST', '/api/discover', { query: 'NBA' });
+    const callsBeforeEvicted = searchCalls;
+    await invokeRouterApp(discoverApp, 'POST', '/api/discover', { query: 'UFC' });
+    assert.equal(searchCalls, callsBeforeEvicted + 1, 'oldest cache entry must be evicted at capacity');
+
+    // 3. Single-flight coalescing for POST /api/sources/sync-all and POST /api/schedule/sync
+    let srcFetchCalls = 0;
+    const memStore = {
+      settings: { engineHost: '127.0.0.1', enginePort: 6878, probeDurationSec: 5 },
+      sources: [{ id: 's1', name: 'S1', type: 'm3u', url: 'https://example.com/a.m3u', enabled: true }],
+      channels: {},
+      schedule: [{ id: 'manual-1', title: 'Manual Match', startTime: '2026-05-01T12:00:00Z', origin: 'manual', linkedChannels: [] }],
+      hiddenChannels: {},
+    };
+    const syncApp = express();
+    syncApp.use(express.json());
+    syncApp.use(
+      createSourcesRouter({
+        loadStore: () => memStore,
+        saveStore: (s) => Object.assign(memStore, s),
+        withStoreLock: async (fn) => fn(),
+        fetchAllSources: async () => {
+          srcFetchCalls++;
+          await new Promise(r => setTimeout(r, 25));
+          return {
+            results: [{ sourceId: 's1', status: 'ok', extractedCount: 1 }],
+            extracted: [{ cid: cidUfc, name: 'Sky Sports F1 HD', protocol: 'acestream', sourceId: 's1' }],
+          };
+        },
+      })
+    );
+    let schedFetchCalls = 0;
+    let passedLinkOpt = null;
+    syncApp.use(
+      createScheduleRouter({
+        loadStore: () => memStore,
+        saveStore: (s) => Object.assign(memStore, s),
+        withStoreLock: async (fn) => fn(),
+        fetchAllSchedules: async (_ch, opts) => {
+          schedFetchCalls++;
+          passedLinkOpt = opts?.linkChannels;
+          await new Promise(r => setTimeout(r, 25));
+          return {
+            events: [{ id: 'auto-f1-1', title: 'GP Race', league: 'F1', startTime: '2026-05-01T14:00:00Z', origin: 'auto', linkedChannels: [] }],
+            feedResults: [{ league: 'F1', status: 'ok', count: 1 }],
+          };
+        },
+      })
+    );
+
+    const [sr1, sr2] = await Promise.all([
+      invokeRouterApp(syncApp, 'POST', '/api/sources/sync-all'),
+      invokeRouterApp(syncApp, 'POST', '/api/sources/sync-all'),
+    ]);
+    assert.equal(srcFetchCalls, 1, 'concurrent sync-all calls must coalesce');
+    assert.equal(sr1.status, 200);
+    assert.equal(sr2.status, 200);
+    await invokeRouterApp(syncApp, 'POST', '/api/sources/sync-all');
+    assert.equal(srcFetchCalls, 2, 'subsequent sync-all after completion must run fresh');
+
+    const [sc1, sc2] = await Promise.all([
+      invokeRouterApp(syncApp, 'POST', '/api/schedule/sync'),
+      invokeRouterApp(syncApp, 'POST', '/api/schedule/sync'),
+    ]);
+    assert.equal(schedFetchCalls, 1, 'concurrent schedule/sync calls must coalesce');
+    assert.equal(passedLinkOpt, false, 'schedule route must pass linkChannels: false to avoid double pass');
+    const scBody = JSON.parse(sc1.body);
+    assert.equal(scBody.events.length, 2, 'manual and auto events must both be present');
+    assert.equal(sc2.status, 200);
+
+    // 4. POST /api/probe wires res.on('close') to AbortSignal on both Ace Stream and HLS paths
+    let aceSignalAborted = false;
+    let hlsSignalAborted = false;
+    const engApp = express();
+    engApp.use(express.json());
+    engApp.use(
+      createEngineRouter({
+        loadStore: () => memStore,
+        probeStream: async (_cid, _url, _dur, _kind, signal) => {
+          await new Promise(r => {
+            signal.addEventListener('abort', () => {
+              aceSignalAborted = true;
+              r();
+            }, { once: true });
+          });
+          return { rating: 'dead', finalStatus: 'aborted' };
+        },
+        probeHLSUrl: async (_url, signal) => {
+          await new Promise(r => {
+            signal.addEventListener('abort', () => {
+              hlsSignalAborted = true;
+              r();
+            }, { once: true });
+          });
+          return { rating: 'dead', finalStatus: 'aborted' };
+        },
+      })
+    );
+
+    await invokeRouterApp(engApp, 'POST', '/api/probe', { cid: cidUfc }, (res, resolve) => {
+      setTimeout(() => {
+        res.emit('close');
+        setTimeout(() => resolve({ status: 0, headers: {}, body: '' }), 15);
+      }, 10);
+    });
+    assert.equal(aceSignalAborted, true, 'res close must abort probeStream signal');
+
+    await invokeRouterApp(engApp, 'POST', '/api/probe', { streamUrl: 'https://cdn.example/live.m3u8' }, (res, resolve) => {
+      setTimeout(() => {
+        res.emit('close');
+        setTimeout(() => resolve({ status: 0, headers: {}, body: '' }), 15);
+      }, 10);
+    });
+    assert.equal(hlsSignalAborted, true, 'res close must abort probeHLSUrl signal');
+  });
+
+  await asyncTest('Review-Wave5-ScheduleFetcher: null/empty/0 scores, upcoming clockText suppression, Jolpi Z-suffix & per-URL lastErr reset', async () => {
+    const tomorrow = new Date(Date.now() + 24 * 3600 * 1000);
+    const raceDate = tomorrow.toISOString().slice(0, 10);
+    const soonIso = new Date(Date.now() + 3600 * 1000).toISOString();
+
+    const makeJsonRes = (obj, status = 200) => ({
+      status,
+      ok: status >= 200 && status < 300,
+      headers: new Map([['content-type', 'application/json']]),
+      text: async () => JSON.stringify(obj),
+    });
+
+    const mockSafeFetch = async (url) => {
+      // EPL: 2 events — one live with null/"" score (must omit scoreText), one live with 0 - 2 (must keep scoreText)
+      if (url.includes('/soccer/eng.1/scoreboard')) {
+        return makeJsonRes({
+          events: [
+            {
+              id: 'epl-null-score',
+              date: soonIso,
+              competitions: [{
+                date: soonIso,
+                competitors: [
+                  { homeAway: 'home', score: '', team: { shortDisplayName: 'Arsenal', abbreviation: 'ARS' } },
+                  { homeAway: 'away', score: null, team: { shortDisplayName: 'Chelsea', abbreviation: 'CHE' } },
+                ],
+                status: { type: { state: 'in', shortDetail: "12'" } },
+              }],
+            },
+            {
+              id: 'epl-zero-score',
+              date: soonIso,
+              competitions: [{
+                date: soonIso,
+                competitors: [
+                  { homeAway: 'home', score: '0', team: { shortDisplayName: 'Liverpool', abbreviation: 'LIV' } },
+                  { homeAway: 'away', score: '2', team: { shortDisplayName: 'Man City', abbreviation: 'MCI' } },
+                ],
+                status: { type: { state: 'in', shortDetail: "60'" } },
+              }],
+            },
+          ],
+        });
+      }
+      // Golf: upcoming event with shortDetail must NOT leak clockText
+      if (url.includes('/golf/pga/scoreboard')) {
+        return makeJsonRes({
+          events: [{
+            id: 'golf-1',
+            shortName: 'The Masters',
+            date: soonIso,
+            status: { type: { state: 'pre', shortDetail: 'Thu 8:00 AM' } },
+            competitions: [{ date: soonIso, status: { type: { state: 'pre', shortDetail: 'Thu 8:00 AM' } } }],
+          }],
+        });
+      }
+      // NBA: URL 1 (?dates=...) throws TimeoutError, URL 2 returns HTTP 503 -> must report HTTP 503 (not stale Timeout)
+      if (url.includes('/basketball/nba/scoreboard')) {
+        if (url.includes('?dates=')) {
+          const err = new Error('timed out');
+          err.name = 'AbortError';
+          throw err;
+        }
+        return makeJsonRes({}, 503);
+      }
+      // F1 ESPN empty -> triggers Jolpi fallback with bare time missing 'Z'
+      if (url.includes('/racing/f1/scoreboard')) {
+        return makeJsonRes({ events: [] });
+      }
+      if (url.includes('jolpi') || url.includes('ergast')) {
+        return makeJsonRes({
+          MRData: {
+            RaceTable: {
+              Races: [{
+                round: '12',
+                raceName: 'Monza GP',
+                date: raceDate,
+                time: '14:00:00', // missing Z!
+              }],
+            },
+          },
+        });
+      }
+      return makeJsonRes({ events: [] });
+    };
+
+    const { events, feedResults } = await fetchAllSchedules({}, {
+      linkChannels: false,
+      safeFetchExternal: mockSafeFetch,
+      releaseResponse: () => {},
+      readResponseJsonWithLimit: async (r) => JSON.parse(await r.text()),
+    });
+
+    const nullScoreEv = events.find(e => e.id === 'auto-epl-epl-null-score');
+    assert.ok(nullScoreEv);
+    assert.equal(nullScoreEv.scoreText, undefined, 'null/empty score must not produce scoreText');
+
+    const zeroScoreEv = events.find(e => e.id === 'auto-epl-epl-zero-score');
+    assert.ok(zeroScoreEv);
+    assert.equal(zeroScoreEv.scoreText, 'LIV 0 - 2 MCI', 'numeric 0 score must be preserved');
+
+    const golfEv = events.find(e => e.id === 'auto-golf-golf-1');
+    assert.ok(golfEv);
+    assert.equal(golfEv.clockText, undefined, 'upcoming golf event must suppress shortDetail clockText');
+
+    const f1Ev = events.find(e => e.id === 'auto-f1-r12-race');
+    assert.ok(f1Ev, 'Jolpi F1 fallback must run inside F1 task');
+    assert.equal(f1Ev.startTime, `${raceDate}T14:00:00.000Z`, 'Jolpi time without Z must be normalized as UTC');
+
+    const nbaFeed = feedResults.find(f => f.league === 'NBA');
+    assert.ok(nbaFeed);
+    assert.equal(nbaFeed.status, 'error');
+    assert.equal(nbaFeed.error, 'HTTP 503', 'second URL 503 must not be masked by first URL timeout');
   });
 
   console.log(`\nUnit tests: ${passed} passed, ${failed} failed\n`);

@@ -1,54 +1,58 @@
 // ── AceDeck Prober — Real Ace Stream Engine Telemetry + HLS Prober ──
 
-import { fetch, fetchWithTimeout } from './fetch-polyfill.mjs';
+import {
+  fetch as defaultFetch,
+  fetchWithTimeout as defaultFetchWithTimeout,
+  safeFetchExternal as defaultSafeFetchExternal,
+  releaseResponse as defaultReleaseResponse,
+  readResponseTextWithLimit as defaultReadResponseTextWithLimit,
+  readResponseJsonWithLimit as defaultReadResponseJsonWithLimit,
+} from './fetch-polyfill.mjs';
+import { isSameOriginUrl, isValidExternalHttpUrl } from './validation.mjs';
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const HLS_MAX_BYTES = 64 * 1024;
-const BLOCKED_METADATA_HOSTS = new Set([
-  '169.254.169.254',
-  'metadata.google.internal',
-  'metadata.goog',
-]);
+const ENGINE_JSON_MAX_BYTES = 1024 * 1024;
 
-function isSameOrigin(urlStr, baseOrigin) {
-  if (typeof urlStr !== 'string' || !baseOrigin) return false;
-  try {
-    return new URL(urlStr).origin === baseOrigin;
-  } catch {
-    return false;
-  }
+function buildStopCommandUrl(cmdUrl) {
+  const u = new URL(cmdUrl);
+  u.searchParams.set('method', 'stop');
+  return u.toString();
 }
 
-function isBlockedMetadataUrl(urlStr) {
-  try {
-    const u = new URL(String(urlStr || '').trim());
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return true;
-    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    if (!host) return true;
-    return (
-      BLOCKED_METADATA_HOSTS.has(host) ||
-      host.startsWith('169.254.') ||
-      host.startsWith('::ffff:a9fe:')
-    );
-  } catch {
-    return true;
-  }
-}
+/**
+ * Factory creating probeStream & probeHLSUrl over injectable fetch helpers
+ * for deterministic in-memory unit testing without TCP sockets.
+ */
+export function createProber(deps = {}) {
+  const fetch = deps.fetch || defaultFetch;
+  const fetchWithTimeout = deps.fetchWithTimeout || defaultFetchWithTimeout;
+  const safeFetchExternal = deps.safeFetchExternal || defaultSafeFetchExternal;
+  const releaseResponse = deps.releaseResponse || defaultReleaseResponse;
+  const readResponseTextWithLimit = deps.readResponseTextWithLimit || defaultReadResponseTextWithLimit;
+  const readResponseJsonWithLimit = deps.readResponseJsonWithLimit || defaultReadResponseJsonWithLimit;
 
 /**
  * Probe a single Ace Stream Content ID against the local engine.
  * Returns real telemetry: startup time, speed, peers, rebuffer count, deterministic score.
  * ALWAYS tears down the session in a finally block.
  */
-export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', durationSec = 10, streamKind = 'content_id') {
+async function probeStream(
+  cid,
+  engineUrl = 'http://127.0.0.1:6878',
+  durationSec = 10,
+  streamKind = 'content_id',
+  signal = undefined
+) {
   let commandUrl = null;
   const t0 = Date.now();
-  let engineOrigin = null;
-  try {
-    engineOrigin = new URL(engineUrl).origin;
-  } catch {}
+  const deadlineMs = t0 + Math.max(1, Number(durationSec) || 10) * 1000;
 
   try {
+    if (signal?.aborted) {
+      return makeDeadResult('aborted');
+    }
+
     // 1. Start session with format=json.
     // Try preferred param first (infohash vs id), then auto-fallback to the other.
     const primaryParam = streamKind === 'infohash' ? 'infohash' : 'id';
@@ -57,23 +61,31 @@ export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', dura
     let statUrl = null;
     let activeParam = primaryParam;
     let lastErr = null;
+    let engineReachable = false;
 
     for (const param of [primaryParam, secondaryParam]) {
+      if (signal?.aborted) {
+        return makeDeadResult('aborted');
+      }
       try {
         const startRes = await fetchWithTimeout(
           `${engineUrl}/ace/getstream?${param}=${cid}&format=json`,
-          {},
+          { redirect: 'manual', signal },
           5000
         );
-        if (!startRes.ok) continue;
+        engineReachable = true;
+        if (!startRes.ok) {
+          releaseResponse(startRes);
+          continue;
+        }
 
-        const startData = await startRes.json().catch(() => null);
+        const startData = await readResponseJsonWithLimit(startRes, ENGINE_JSON_MAX_BYTES).catch(() => null);
         if (!startData) continue;
 
         const foundStat = startData.stat_url ?? startData.response?.stat_url ?? null;
         const foundCmd = startData.command_url ?? startData.response?.command_url ?? null;
-        const safeStat = foundStat && isSameOrigin(foundStat, engineOrigin) ? foundStat : null;
-        const safeCmd = foundCmd && isSameOrigin(foundCmd, engineOrigin) ? foundCmd : null;
+        const safeStat = foundStat && isSameOriginUrl(foundStat, engineUrl) ? foundStat : null;
+        const safeCmd = foundCmd && isSameOriginUrl(foundCmd, engineUrl) ? foundCmd : null;
 
         if (safeStat) {
           statUrl = safeStat;
@@ -81,61 +93,102 @@ export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', dura
           activeParam = param;
           break;
         }
+
+        // Always tear down usable command_url even if stat_url was missing or unusable
+        if (safeCmd) {
+          try {
+            const stopRes = await fetchWithTimeout(buildStopCommandUrl(safeCmd), { redirect: 'manual' }, 3000);
+            releaseResponse(stopRes);
+          } catch {
+            // Best-effort — swallow errors
+          }
+        }
       } catch (err) {
         lastErr = err;
+        if (signal?.aborted) {
+          return makeDeadResult('aborted');
+        }
         // Try next param before giving up
       }
     }
 
     if (!statUrl) {
-      if (lastErr && !commandUrl) {
-        // Only fall back to byte probe if engine was reachable; otherwise return timeout/error
-        const isTimeout = lastErr?.name === 'AbortError' || lastErr?.name === 'TimeoutError';
-        if (isTimeout) return makeDeadResult('timeout');
+      if (signal?.aborted) {
+        return makeDeadResult('aborted');
       }
-      return await fallbackByteProbe(cid, engineUrl, durationSec, activeParam);
+      if (!engineReachable && lastErr) {
+        // Engine unreachable (e.g. ECONNREFUSED or timeout) — do not attempt doomed fallbackByteProbe
+        const isTimeout = lastErr?.name === 'AbortError' || lastErr?.name === 'TimeoutError';
+        return makeDeadResult(isTimeout ? 'timeout' : 'error');
+      }
+      return await fallbackByteProbe(cid, engineUrl, durationSec, activeParam, signal);
     }
 
-    // 2. Poll stat_url every 1000ms
+    // 2. Poll stat_url every 1000ms within wall-clock deadline
     const samples = [];
     let startupMs = null;
     let consecutiveDl = 0;
 
     for (let tick = 0; tick < durationSec; tick++) {
+      if (signal?.aborted) break;
+      const remainingMs = deadlineMs - Date.now();
+      if (tick > 0 && remainingMs <= 0) break;
+
+      const pollTimeout = Math.max(250, Math.min(3000, remainingMs > 0 ? remainingMs : 250));
       try {
-        const statRes = await fetchWithTimeout(statUrl, {}, 3000);
-        const stat = await statRes.json();
-        samples.push(stat);
-
-        const status = stat.status ?? stat.response?.status ?? '';
-        const speedDown = stat.speed_down ?? stat.response?.speed_down ?? 0;
-
-        if (status === 'dl') {
-          if (startupMs === null) startupMs = Date.now() - t0;
-          consecutiveDl++;
-          if (consecutiveDl >= 3 && speedDown > 150) break;
+        const statRes = await fetchWithTimeout(statUrl, { redirect: 'manual', signal }, pollTimeout);
+        if (!statRes.ok) {
+          releaseResponse(statRes);
+          samples.push({ status: 'poll_error', speed_down: 0, peers: 0 });
         } else {
-          consecutiveDl = 0;
+          const stat = await readResponseJsonWithLimit(statRes, ENGINE_JSON_MAX_BYTES);
+          samples.push(stat);
+
+          const status = stat.status ?? stat.response?.status ?? '';
+          const speedDown = stat.speed_down ?? stat.response?.speed_down ?? 0;
+
+          if (status === 'err' || status === 'error') {
+            break;
+          }
+
+          if (status === 'dl') {
+            if (startupMs === null) startupMs = Date.now() - t0;
+            consecutiveDl++;
+            if (consecutiveDl >= 3 && speedDown > 150) break;
+          } else {
+            consecutiveDl = 0;
+          }
         }
       } catch {
+        if (signal?.aborted) break;
         samples.push({ status: 'poll_error', speed_down: 0, peers: 0 });
       }
 
       if (tick < durationSec - 1) {
-        await delay(1000);
+        const waitMs = Math.min(1000, deadlineMs - Date.now());
+        if (waitMs <= 0 || signal?.aborted) break;
+        await abortableDelay(waitMs, signal);
       }
+    }
+
+    if (signal?.aborted) {
+      return makeDeadResult('aborted');
     }
 
     return calculateScore(samples, startupMs);
 
   } catch (err) {
+    if (signal?.aborted) {
+      return makeDeadResult('aborted');
+    }
     const isTimeout = err?.name === 'AbortError' || err?.name === 'TimeoutError';
     return makeDeadResult(isTimeout ? 'timeout' : 'error');
   } finally {
-    // 3. MANDATORY teardown — ALWAYS stop the P2P session
+    // 3. MANDATORY teardown — ALWAYS stop the P2P session (even if client aborted)
     if (commandUrl) {
       try {
-        await fetchWithTimeout(`${commandUrl}?method=stop`, {}, 3000);
+        const stopRes = await fetchWithTimeout(buildStopCommandUrl(commandUrl), { redirect: 'manual' }, 3000);
+        releaseResponse(stopRes);
       } catch {
         // Best-effort — swallow errors
       }
@@ -144,59 +197,35 @@ export async function probeStream(cid, engineUrl = 'http://127.0.0.1:6878', dura
 }
 
 /**
- * Probe an HLS/HTTP stream URL with a bounded 64KB body read (safe against infinite live TS streams).
+ * Probe an HLS/HTTP stream URL with redirect-hop SSRF validation and a bounded 64KB body read
+ * (safe against cloud metadata redirects and infinite live TS streams).
  */
-export async function probeHLSUrl(streamUrl) {
-  if (isBlockedMetadataUrl(streamUrl)) {
+async function probeHLSUrl(streamUrl, signal = undefined) {
+  if (!isValidExternalHttpUrl(streamUrl)) {
     return makeDeadResult('blocked');
+  }
+  if (signal?.aborted) {
+    return makeDeadResult('aborted');
   }
 
   const t0 = Date.now();
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
-  if (timeout.unref) timeout.unref();
 
   try {
-    const res = await fetch(streamUrl, {
-      signal: controller.signal,
-      headers: { 'User-Agent': BROWSER_UA },
-    });
+    const res = await safeFetchExternal(
+      streamUrl,
+      { headers: { 'User-Agent': BROWSER_UA }, signal },
+      8000
+    );
 
     const ttfb = Date.now() - t0;
 
     if (!res.ok) {
-      controller.abort();
+      releaseResponse(res);
       return makeDeadResult(`HTTP ${res.status}`);
     }
 
     // Read up to 64KB safely so direct infinite TS streams never OOM
-    let text = '';
-    if (res.body && typeof res.body[Symbol.asyncIterator] === 'function') {
-      const chunks = [];
-      let total = 0;
-      let capped = false;
-      try {
-        for await (const chunk of res.body) {
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          const remaining = HLS_MAX_BYTES - total;
-          if (buf.length >= remaining) {
-            chunks.push(buf.subarray(0, remaining));
-            total += remaining;
-            capped = true;
-            break;
-          }
-          chunks.push(buf);
-          total += buf.length;
-        }
-      } catch (readErr) {
-        if (!capped) throw readErr;
-      } finally {
-        if (capped) controller.abort();
-      }
-      text = Buffer.concat(chunks).toString('utf-8');
-    } else {
-      text = (await res.text()).slice(0, HLS_MAX_BYTES);
-    }
+    const text = await readResponseTextWithLimit(res, HLS_MAX_BYTES, { truncate: true });
 
     const isValidM3U = text.includes('#EXTM3U') || text.includes('#EXT-X-');
 
@@ -237,18 +266,29 @@ export async function probeHLSUrl(streamUrl) {
     };
 
   } catch (err) {
+    if (signal?.aborted) {
+      return makeDeadResult('aborted');
+    }
+    if (err?.code === 'ERR_BLOCKED_URL') {
+      return makeDeadResult('blocked');
+    }
     const isTimeout = err?.name === 'AbortError' || err?.name === 'TimeoutError';
     return makeDeadResult(isTimeout ? 'timeout' : 'error');
-  } finally {
-    clearTimeout(timeout);
   }
 }
 
 /**
  * Fallback: stream raw bytes, measure TTFB and throughput, stop cleanly after 512KB or timeout.
  */
-async function fallbackByteProbe(cid, engineUrl, durationSec, param = 'id') {
+async function fallbackByteProbe(cid, engineUrl, durationSec, param = 'id', signal = undefined) {
   const controller = new AbortController();
+  const onParentAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) {
+      return makeDeadResult('aborted');
+    }
+    signal.addEventListener?.('abort', onParentAbort, { once: true });
+  }
   const timeout = setTimeout(() => controller.abort(), durationSec * 1000);
   if (timeout.unref) timeout.unref();
   const t0 = Date.now();
@@ -260,6 +300,7 @@ async function fallbackByteProbe(cid, engineUrl, durationSec, param = 'id') {
   try {
     const res = await fetch(`${engineUrl}/ace/getstream?${param}=${cid}`, {
       signal: controller.signal,
+      redirect: 'manual',
     });
 
     if (!res.ok || !res.body) {
@@ -310,6 +351,9 @@ async function fallbackByteProbe(cid, engineUrl, durationSec, param = 'id') {
     };
 
   } catch (err) {
+    if (signal?.aborted) {
+      return makeDeadResult('aborted');
+    }
     if (bytesReceived > 0) {
       const elapsed = (Date.now() - t0) / 1000;
       const avgSpeedKbps = elapsed > 0 ? Math.floor((bytesReceived / 1024) / elapsed) : 0;
@@ -329,13 +373,21 @@ async function fallbackByteProbe(cid, engineUrl, durationSec, param = 'id') {
     return makeDeadResult(isTimeout ? 'timeout' : 'error');
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener?.('abort', onParentAbort);
   }
 }
+
+  return { probeStream, probeHLSUrl };
+}
+
+const defaultProber = createProber();
+export const probeStream = defaultProber.probeStream;
+export const probeHLSUrl = defaultProber.probeHLSUrl;
 
 /**
  * Deterministic scoring from stat samples. No randomness.
  */
-function calculateScore(samples, startupMs) {
+export function calculateScore(samples, startupMs) {
   if (!samples.length) return makeDeadResult('timeout');
 
   const statuses = samples.map(s => s.status ?? s.response?.status ?? '');
@@ -365,8 +417,10 @@ function calculateScore(samples, startupMs) {
   if (startupMs !== null && startupMs <= 3000) score += 15;
   else if (startupMs !== null && startupMs <= 6000) score += 10;
   else if (startupMs !== null && startupMs <= 10000) score += 5;
-  if (rebufferCount === 0) score += 15;
-  else if (rebufferCount === 1) score += 8;
+  if (reachedDl) {
+    if (rebufferCount === 0) score += 15;
+    else if (rebufferCount === 1) score += 8;
+  }
 
   const rating = score >= 70 ? 'smooth' : score >= 30 ? 'unstable' : 'dead';
 
@@ -397,6 +451,17 @@ function makeDeadResult(finalStatus) {
   };
 }
 
-function delay(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+function abortableDelay(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
 }

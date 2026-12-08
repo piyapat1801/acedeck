@@ -200,11 +200,18 @@ export function categorizeChannel(name, tags = []) {
   return 'international';
 }
 
+const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /** Classify a channel into tier: 'S' | 'A' | 'B' | 'junk' and compute curationScore (0–100). */
 export function curateChannel(channel) {
-  const name = (channel?.canonicalName || '').trim();
-  const ids = Array.isArray(channel?.ids) ? channel.ids : [];
-  const sampleNames = [name, ...ids.slice(0, 3).map(i => i.originalName || '')].filter(Boolean);
+  const name = typeof channel?.canonicalName === 'string' ? channel.canonicalName.trim() : '';
+  const ids = Array.isArray(channel?.ids)
+    ? channel.ids.filter(i => i && typeof i === 'object' && !Array.isArray(i))
+    : [];
+  const sampleNames = [
+    name,
+    ...ids.slice(0, 3).map(i => (typeof i.originalName === 'string' ? i.originalName : '')),
+  ].filter(Boolean);
   const combined = sampleNames.join(' ');
 
   if (!name || name.length < 2 || HARD_JUNK_RE.test(name) || HARD_JUNK_RE.test(combined)) {
@@ -225,11 +232,12 @@ export function curateChannel(channel) {
     return { tier: 'junk', curationScore: 5 };
   } else {
     const idTags = ids.flatMap(i => (Array.isArray(i.tags) ? i.tags : [])).join(' ');
+    const effectiveCategory = channel?.manualCategory || channel?.category;
     const isTierBCategory =
-      channel?.category === 'combat' ||
-      channel?.category === 'movies' ||
-      channel?.category === 'docs_news' ||
-      channel?.category === 'sports';
+      effectiveCategory === 'combat' ||
+      effectiveCategory === 'movies' ||
+      effectiveCategory === 'docs_news' ||
+      effectiveCategory === 'sports';
     if (TIER_B_CONTENT_RE.test(name) || isTierBCategory || (idTags && TIER_B_TAG_RE.test(idTags))) {
       tier = 'B';
     } else {
@@ -240,12 +248,14 @@ export function curateChannel(channel) {
   let score = tier === 'S' ? 60 : tier === 'A' ? 42 : 24;
 
   const hasHiRes = ids.some(id =>
-    (id.qualityTags || []).some(t => /^(FHD|1080P|4K|UHD|50FPS|60FPS)$/i.test(t)) ||
-    /\b(FHD|1080p|4K|UHD|50fps|60fps)\b/i.test(id.originalName || '')
+    (Array.isArray(id.qualityTags) ? id.qualityTags : []).some(t =>
+      typeof t === 'string' && /^(FHD|1080P|4K|UHD|50FPS|60FPS)$/i.test(t)
+    ) ||
+    /\b(FHD|1080p|4K|UHD|50fps|60fps)\b/i.test(typeof id.originalName === 'string' ? id.originalName : '')
   );
   if (hasHiRes) score += 10;
 
-  const sourceCount = new Set(ids.flatMap(id => id.sources || [])).size;
+  const sourceCount = new Set(ids.flatMap(id => (Array.isArray(id.sources) ? id.sources : []))).size;
   if (sourceCount > 1) score += 15;
 
   const backupCount = Math.max(0, ids.length - 1);
@@ -271,11 +281,21 @@ export function curateChannelMap(channels, { purgeJunk = false } = {}) {
   const out = {};
   const stats = { total: 0, S: 0, A: 0, B: 0, junk: 0, purged: 0 };
 
-  for (const [key, ch] of Object.entries(channels || {})) {
+  if (!channels || typeof channels !== 'object' || Array.isArray(channels)) {
+    return { channels: out, stats };
+  }
+
+  for (const [key, ch] of Object.entries(channels)) {
+    if (!key || FORBIDDEN_MAP_KEYS.has(key) || !ch || typeof ch !== 'object' || Array.isArray(ch)) {
+      continue;
+    }
     stats.total++;
-    const tags = Array.isArray(ch.ids) ? ch.ids.flatMap(i => i.tags || []) : [];
+    const safeIds = Array.isArray(ch.ids)
+      ? ch.ids.filter(i => i && typeof i === 'object' && !Array.isArray(i))
+      : [];
+    const tags = safeIds.flatMap(i => (Array.isArray(i.tags) ? i.tags : []));
     const category = ch.manualCategory || categorizeChannel(ch.canonicalName, tags);
-    const { tier, curationScore } = curateChannel({ ...ch, category });
+    const { tier, curationScore } = curateChannel({ ...ch, ids: safeIds, category });
     stats[tier]++;
 
     if (purgeJunk && tier === 'junk') {
@@ -285,6 +305,7 @@ export function curateChannelMap(channels, { purgeJunk = false } = {}) {
 
     out[key] = {
       ...ch,
+      ids: safeIds,
       category,
       tier,
       curationScore,

@@ -17,6 +17,7 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
+import { isAllowedEngineHost } from '../../shared/validation.mjs';
 
 interface SettingsDialogProps {
   open: boolean;
@@ -26,11 +27,9 @@ interface SettingsDialogProps {
   hiddenChannels?: Record<string, string>;
   onUnhideChannel?: (channelKey: string) => void;
   onUnhideAllChannels?: () => void;
-  onSave: (settings: Settings) => void;
+  onSave: (settings: Settings) => Promise<boolean> | boolean | void;
   onLoadDemo: () => void;
 }
-
-const VALID_HOST_RE = /^[a-zA-Z0-9.-]+$/;
 
 export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   open,
@@ -49,6 +48,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [probeDuration, setProbeDuration] = useState(settings.probeDurationSec);
   const [autoPromote, setAutoPromote] = useState(settings.autoPromote);
   const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
   const [confirmDemo, setConfirmDemo] = useState(false);
 
   // Sync draft whenever dialog opens so Escape/Cancel cleanly discards unsaved edits
@@ -59,15 +59,17 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       setProbeDuration(settings.probeDurationSec);
       setAutoPromote(settings.autoPromote);
       setError('');
+      setSaving(false);
       setConfirmDemo(false);
     }
   }, [open, settings]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     const trimmedHost = host.trim();
-    if (!trimmedHost || !VALID_HOST_RE.test(trimmedHost)) {
-      setError('กรุณาระบุ Host ที่ถูกต้อง (เช่น 127.0.0.1 หรือ localhost)');
+    if (!trimmedHost || !isAllowedEngineHost(trimmedHost)) {
+      setError('กรุณาระบุ Host ที่ถูกต้อง (รองรับ localhost, 127.0.0.1, ::1 หรือ IP ภายใน 10.x / 172.16–31.x / 192.168.x)');
       return;
     }
     const parsedPort = Number(port);
@@ -76,13 +78,22 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       return;
     }
 
-    onSave({
-      engineHost: trimmedHost,
-      enginePort: parsedPort,
-      probeDurationSec: probeDuration,
-      autoPromote,
-    });
-    onOpenChange(false);
+    setSaving(true);
+    try {
+      const ok = await onSave({
+        engineHost: trimmedHost,
+        enginePort: parsedPort,
+        probeDurationSec: probeDuration,
+        autoPromote,
+      });
+      if (ok !== false) {
+        onOpenChange(false);
+      } else {
+        setError('ไม่สามารถบันทึกการตั้งค่าลงเซิร์ฟเวอร์ได้ กรุณาตรวจสอบค่าที่ระบุ');
+      }
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -300,10 +311,12 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           </div>
 
           <DialogFooter>
-            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
+            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)} disabled={saving}>
               ยกเลิก
             </Button>
-            <Button type="submit">บันทึกการตั้งค่า</Button>
+            <Button type="submit" disabled={saving}>
+              {saving ? 'กำลังบันทึก…' : 'บันทึกการตั้งค่า'}
+            </Button>
           </DialogFooter>
         </form>
       </DialogContent>

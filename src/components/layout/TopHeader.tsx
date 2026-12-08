@@ -77,6 +77,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
       <Input
         ref={searchRef}
         className="pl-9 pr-9 text-xs sm:text-sm"
+        aria-label="ค้นหาช่อง หรือ Content ID"
         placeholder="ค้นหาช่อง หรือ Content ID... (กด /)"
         value={searchQuery}
         onChange={e => onSearchChange(e.target.value)}

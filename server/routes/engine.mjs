@@ -1,27 +1,59 @@
 // ── AceDeck Server — Engine Status, Playback & Stream Probing Routes ──
 
 import { Router } from 'express';
-import { fetchWithTimeout } from '../fetch-polyfill.mjs';
+import {
+  fetchWithTimeout as defaultFetchWithTimeout,
+  releaseResponse as defaultReleaseResponse,
+  readResponseJsonWithLimit as defaultReadResponseJsonWithLimit,
+} from '../fetch-polyfill.mjs';
 import { asyncHandler } from '../middleware/security.mjs';
-import { probeHLSUrl, probeStream } from '../prober.mjs';
-import { loadStore } from '../store.mjs';
-import { buildEngineUrl, isAllowedEngineUrl, isValidExternalHttpUrl } from '../validation.mjs';
+import {
+  probeHLSUrl as defaultProbeHLSUrl,
+  probeStream as defaultProbeStream,
+} from '../prober.mjs';
+import { loadStore as defaultLoadStore } from '../store.mjs';
+import {
+  buildEngineUrl,
+  isAllowedEngineOrigin,
+  isSameOriginUrl,
+  isValidExternalHttpUrl,
+} from '../validation.mjs';
 
-export const engineRouter = Router();
+const MAX_ENGINE_JSON_BYTES = 1024 * 1024;
+
+function buildStopCommandUrl(cmdUrl) {
+  const u = new URL(cmdUrl);
+  u.searchParams.set('method', 'stop');
+  return u.toString();
+}
+
+export function createEngineRouter(deps = {}) {
+  const router = Router();
+  const fetchWithTimeout = deps.fetchWithTimeout || defaultFetchWithTimeout;
+  const releaseResponse = deps.releaseResponse || defaultReleaseResponse;
+  const readResponseJsonWithLimit = deps.readResponseJsonWithLimit || defaultReadResponseJsonWithLimit;
+  const probeHLSUrl = deps.probeHLSUrl || defaultProbeHLSUrl;
+  const probeStream = deps.probeStream || defaultProbeStream;
+  const loadStore = deps.loadStore || defaultLoadStore;
 
 // Engine status check
-engineRouter.get('/api/engine/status', asyncHandler(async (req, res) => {
+router.get('/api/engine/status', asyncHandler(async (req, res) => {
   const store = loadStore();
   const { engineHost, enginePort } = store.settings;
   const engineUrl = buildEngineUrl(engineHost, enginePort);
 
   try {
-    const r = await fetchWithTimeout(`${engineUrl}/webui/api/service?method=get_version`, {}, 3000);
+    const r = await fetchWithTimeout(
+      `${engineUrl}/webui/api/service?method=get_version`,
+      { redirect: 'manual' },
+      3000
+    );
     if (r.ok) {
-      const data = await r.json();
+      const data = await readResponseJsonWithLimit(r, MAX_ENGINE_JSON_BYTES);
       const version = data?.result?.version ?? data?.version ?? null;
       return res.json({ online: true, version, host: engineHost, port: enginePort });
     }
+    releaseResponse(r);
     res.json({ online: false, version: null, host: engineHost, port: enginePort });
   } catch {
     res.json({ online: false, version: null, host: engineHost, port: enginePort });
@@ -29,7 +61,7 @@ engineRouter.get('/api/engine/status', asyncHandler(async (req, res) => {
 }));
 
 // Launch stream directly in local Ace Stream Engine player (Ace Player HD / VLC)
-engineRouter.post('/api/engine/play', asyncHandler(async (req, res) => {
+router.post('/api/engine/play', asyncHandler(async (req, res) => {
   const { cid, streamKind, preferredPlayer } = req.body || {};
   if (!cid || !/^[a-fA-F0-9]{40}$/.test(cid)) {
     return res.status(400).json({ ok: false, dead: true, error: 'Invalid ID' });
@@ -49,21 +81,31 @@ engineRouter.post('/api/engine/play', asyncHandler(async (req, res) => {
       try {
         const checkRes = await fetchWithTimeout(
           `${engineUrl}/ace/getstream?${p}=${cid}&format=json`,
-          {},
+          { redirect: 'manual' },
           4500
         );
-        if (!checkRes.ok) continue;
-        const checkData = await checkRes.json().catch(() => null);
+        if (!checkRes.ok) {
+          releaseResponse(checkRes);
+          continue;
+        }
+        const checkData = await readResponseJsonWithLimit(checkRes, MAX_ENGINE_JSON_BYTES).catch(() => null);
         const rawStatUrl = checkData?.stat_url ?? checkData?.response?.stat_url ?? null;
         const rawCmdUrl = checkData?.command_url ?? checkData?.response?.command_url ?? null;
-        const statUrl = rawStatUrl && isAllowedEngineUrl(rawStatUrl, engineHost) ? rawStatUrl : null;
-        const cmdUrl = rawCmdUrl && isAllowedEngineUrl(rawCmdUrl, engineHost) ? rawCmdUrl : null;
+        // Strict exact same-origin check prevents a compromised LAN engine from pivoting to localhost
+        const statUrl = rawStatUrl && isSameOriginUrl(rawStatUrl, engineUrl) ? rawStatUrl : null;
+        const cmdUrl = rawCmdUrl && isSameOriginUrl(rawCmdUrl, engineUrl) ? rawCmdUrl : null;
+
+        if (cmdUrl) {
+          const stopRes = await fetchWithTimeout(
+            buildStopCommandUrl(cmdUrl),
+            { redirect: 'manual' },
+            1500
+          ).catch(() => null);
+          releaseResponse(stopRes);
+        }
 
         if (statUrl) {
           workingParam = p;
-          if (cmdUrl) {
-            await fetchWithTimeout(`${cmdUrl}?method=stop`, {}, 1500).catch(() => {});
-          }
           break;
         }
       } catch {
@@ -83,11 +125,14 @@ engineRouter.post('/api/engine/play', asyncHandler(async (req, res) => {
     const openParam = workingParam === 'infohash' ? 'infohash' : 'content_id';
     const pRes = await fetchWithTimeout(
       `${engineUrl}/server/api?api_version=3&method=get_available_players&${openParam}=${cid}`,
-      {},
+      { redirect: 'manual' },
       4000
     );
-    if (!pRes.ok) return res.json({ ok: false, error: `HTTP ${pRes.status}` });
-    const pData = await pRes.json();
+    if (!pRes.ok) {
+      releaseResponse(pRes);
+      return res.json({ ok: false, error: `HTTP ${pRes.status}` });
+    }
+    const pData = await readResponseJsonWithLimit(pRes, MAX_ENGINE_JSON_BYTES);
     const players = Array.isArray(pData?.result?.players) ? pData.result.players : [];
     if (players.length === 0) return res.json({ ok: false, error: 'No players available' });
 
@@ -101,13 +146,14 @@ engineRouter.post('/api/engine/play', asyncHandler(async (req, res) => {
 
     const openRes = await fetchWithTimeout(
       `${engineUrl}/server/api?api_version=3&method=open_in_player&${openParam}=${cid}&player_id=${encodeURIComponent(player.id)}`,
-      {},
+      { redirect: 'manual' },
       5000
     );
     if (!openRes.ok) {
+      releaseResponse(openRes);
       return res.json({ ok: false, error: `HTTP ${openRes.status}` });
     }
-    const openData = await openRes.json().catch(() => ({}));
+    const openData = await readResponseJsonWithLimit(openRes, MAX_ENGINE_JSON_BYTES).catch(() => ({}));
     if (openData?.error) return res.json({ ok: false, dead: true, error: openData.error });
 
     res.json({ ok: true, player: player.name || 'Player', resolvedAs: openParam });
@@ -117,7 +163,7 @@ engineRouter.post('/api/engine/play', asyncHandler(async (req, res) => {
 }));
 
 // Probe a single CID or HLS URL
-engineRouter.post('/api/probe', asyncHandler(async (req, res) => {
+router.post('/api/probe', asyncHandler(async (req, res) => {
   const { cid, streamUrl, streamKind, engineUrl } = req.body || {};
 
   // HLS probe path
@@ -125,8 +171,18 @@ engineRouter.post('/api/probe', asyncHandler(async (req, res) => {
     if (!isValidExternalHttpUrl(streamUrl)) {
       return res.status(400).json({ error: 'Invalid streamUrl (must be http:// or https:// and non-metadata)' });
     }
-    const telemetry = await probeHLSUrl(streamUrl);
-    return res.json({ cid: streamUrl, telemetry });
+    const clientAbort = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) clientAbort.abort();
+    };
+    res.on?.('close', onClose);
+    try {
+      const telemetry = await probeHLSUrl(streamUrl, clientAbort.signal);
+      if (clientAbort.signal.aborted || res.writableEnded) return;
+      return res.json({ cid: streamUrl, telemetry });
+    } finally {
+      res.removeListener?.('close', onClose);
+    }
   }
 
   // Ace Stream probe path
@@ -138,12 +194,35 @@ engineRouter.post('/api/probe', asyncHandler(async (req, res) => {
   const { engineHost, enginePort, probeDurationSec } = store.settings;
   let targetEngineUrl = buildEngineUrl(engineHost, enginePort);
   if (engineUrl) {
-    if (!isAllowedEngineUrl(engineUrl, engineHost)) {
-      return res.status(400).json({ error: 'Invalid engineUrl (must target localhost or configured engineHost)' });
+    if (!isAllowedEngineOrigin(engineUrl, engineHost, enginePort)) {
+      return res.status(400).json({
+        error: 'Invalid engineUrl (must be a clean origin matching configured engine host and port)',
+      });
     }
-    targetEngineUrl = engineUrl;
+    targetEngineUrl = new URL(engineUrl.trim()).origin;
   }
 
-  const telemetry = await probeStream(cid, targetEngineUrl, probeDurationSec, streamKind || 'content_id');
-  res.json({ cid, telemetry });
+  const clientAbort = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) clientAbort.abort();
+  };
+  res.on?.('close', onClose);
+  try {
+    const telemetry = await probeStream(
+      cid,
+      targetEngineUrl,
+      probeDurationSec,
+      streamKind || 'content_id',
+      clientAbort.signal
+    );
+    if (clientAbort.signal.aborted || res.writableEnded) return;
+    res.json({ cid, telemetry });
+  } finally {
+    res.removeListener?.('close', onClose);
+  }
 }));
+
+  return router;
+}
+
+export const engineRouter = createEngineRouter();

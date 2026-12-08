@@ -2,28 +2,70 @@
 
 import { Router } from 'express';
 import { asyncHandler } from '../middleware/security.mjs';
-import { fetchAllSchedules, linkEventsToChannels } from '../schedule-fetcher.mjs';
-import { loadStore, saveStore } from '../store.mjs';
+import {
+  fetchAllSchedules as defaultFetchAllSchedules,
+  linkEventsToChannels,
+} from '../schedule-fetcher.mjs';
+import {
+  loadStore as defaultLoadStore,
+  saveStore as defaultSaveStore,
+  withStoreLock as defaultWithStoreLock,
+} from '../store.mjs';
 
-export const scheduleRouter = Router();
+function compareStartTime(a, b) {
+  const tA = new Date(a?.startTime).getTime();
+  const tB = new Date(b?.startTime).getTime();
+  const validA = Number.isFinite(tA);
+  const validB = Number.isFinite(tB);
+  if (validA && validB) return tA - tB;
+  if (validA) return -1;
+  if (validB) return 1;
+  return 0;
+}
 
-// Sync live sports schedules from public APIs & auto-link to real channels
-scheduleRouter.post('/api/schedule/sync', asyncHandler(async (req, res) => {
-  const initialStore = loadStore();
-  const { events: autoEvents, feedResults } = await fetchAllSchedules(initialStore.channels);
+export function createScheduleRouter(deps = {}) {
+  const router = Router();
+  const fetchAllSchedules = deps.fetchAllSchedules || defaultFetchAllSchedules;
+  const loadStore = deps.loadStore || defaultLoadStore;
+  const saveStore = deps.saveStore || defaultSaveStore;
+  const withStoreLock = deps.withStoreLock || defaultWithStoreLock;
 
-  const latestStore = loadStore();
-  const linkedAutoEvents = linkEventsToChannels(autoEvents, latestStore.channels);
+  let inFlightScheduleSync = null;
 
-  // Preserve manual events (never wipe user-created items)
-  const manualEvents = (latestStore.schedule || []).filter(
-    ev => ev.origin !== 'auto' && !String(ev.id || '').startsWith('auto-')
-  );
-  const merged = [...manualEvents, ...linkedAutoEvents].sort(
-    (a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime()
-  );
+  async function runScheduleSync() {
+    const { events: autoEvents, feedResults } = await fetchAllSchedules({}, { linkChannels: false });
 
-  latestStore.schedule = merged;
-  saveStore(latestStore);
-  res.json({ events: merged, feedResults });
-}));
+    const merged = await withStoreLock(() => {
+      const latestStore = loadStore();
+      const linkedAutoEvents = linkEventsToChannels(autoEvents, latestStore.channels);
+
+      // Preserve manual events (never wipe user-created items)
+      const manualEvents = (latestStore.schedule || []).filter(
+        ev => ev.origin !== 'auto' && !String(ev.id || '').startsWith('auto-')
+      );
+      const nextSchedule = [...manualEvents, ...linkedAutoEvents].sort(compareStartTime);
+
+      latestStore.schedule = nextSchedule;
+      saveStore(latestStore);
+      return nextSchedule;
+    });
+
+    return { events: merged, feedResults };
+  }
+
+  // Sync live sports schedules from public APIs & auto-link to real channels (single-flight coalesced)
+  router.post('/api/schedule/sync', asyncHandler(async (req, res) => {
+    if (!inFlightScheduleSync) {
+      const task = runScheduleSync().finally(() => {
+        if (inFlightScheduleSync === task) inFlightScheduleSync = null;
+      });
+      inFlightScheduleSync = task;
+    }
+    const payload = await inFlightScheduleSync;
+    res.json(payload);
+  }));
+
+  return router;
+}
+
+export const scheduleRouter = createScheduleRouter();

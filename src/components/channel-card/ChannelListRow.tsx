@@ -112,7 +112,8 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
     const [categoryDraft, setCategoryDraft] = useState<string>(channel.manualCategory || '');
     const [confirmingHide, setConfirmingHide] = useState(false);
 
-    const activeLogoSrc = channel.bannerUrl || channel.logoUrl || '';
+    const rawLogoSrc = channel.bannerUrl || channel.logoUrl || '';
+    const activeLogoSrc = /^https?:\/\//i.test(rawLogoSrc) ? rawLogoSrc : '';
     useEffect(() => {
       setImgError(false);
     }, [activeLogoSrc]);
@@ -159,6 +160,13 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
       setEditingBanner(false);
     };
 
+    const clearBanner = () => {
+      setBannerDraft('');
+      setBannerError('');
+      onUpdateBanner?.(channelKey, undefined);
+      setEditingBanner(false);
+    };
+
     const saveCategory = () => {
       const nextCat = categoryDraft ? (categoryDraft as CategoryKey) : null;
       onSetManualCategory?.(channelKey, nextCat);
@@ -182,6 +190,7 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
                 <img
                   src={activeLogoSrc}
                   alt={channel.canonicalName}
+                  referrerPolicy="no-referrer"
                   className="h-full w-full object-contain p-0.5"
                   loading="lazy"
                   onError={() => setImgError(true)}
@@ -202,15 +211,15 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
                   {channel.canonicalName}
                 </h3>
                 {liveEvent && (
-                  <Badge variant="live" className="px-1.5 py-0 text-[10px]" title={liveEvent.title}>
+                  <Badge variant="live" className="px-1.5 py-0.5 text-[10px] leading-normal" title={liveEvent.title}>
                     <span className="h-1.5 w-1.5 rounded-full bg-red-400 pulse-live" />
-                    <span className="max-w-[140px] truncate">{liveEvent.title}</span>
+                    <span className="max-w-[140px] truncate py-0.5 leading-normal">{liveEvent.title}</span>
                   </Badge>
                 )}
                 {isLastPlayed && (
                   <Badge
                     variant="outline"
-                    className="border-primary/40 bg-primary/10 px-1.5 py-0 text-[10px] text-blue-300"
+                    className="border-primary/40 bg-primary/10 px-1.5 py-0.5 text-[10px] leading-normal text-blue-300"
                   >
                     ล่าสุด
                   </Badge>
@@ -242,6 +251,7 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
                 variant="ghost"
                 size="sm"
                 aria-expanded={expanded}
+                aria-label={`ดูลิงก์สำรอง (${backups.length})`}
                 onClick={() => setExpanded(e => !e)}
                 title={`ดูลิงก์สำรอง (${backups.length})`}
                 className="h-8 gap-1 px-2 font-mono text-xs tabular-nums text-muted-foreground"
@@ -272,7 +282,7 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
               onClick={() =>
                 onTestId(sidKey(primary), {
                   streamUrl: primary.streamUrl ?? undefined,
-                  protocol: primary.protocol,
+                  protocol: isHLSStream(primary) ? 'hls' : primary.protocol,
                   streamKind: isInfohashStream(primary) ? 'infohash' : 'content_id',
                   channelKey,
                   cidIndex: primaryIdx,
@@ -365,10 +375,16 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
 
         {/* Inline Editors & Hide Confirmation */}
         {editingBanner && (
-          <div className="space-y-2 border-t border-border bg-background/60 px-4 py-2.5">
+          <div
+            className="space-y-2 border-t border-border bg-background/60 px-4 py-2.5"
+            onKeyDown={e => {
+              if (e.key === 'Escape') setEditingBanner(false);
+            }}
+          >
             <div className="flex flex-wrap items-center gap-2">
               <Input
                 className="h-8 min-w-[180px] flex-1 text-xs"
+                aria-label="URL โลโก้ช่อง"
                 placeholder="วาง URL โลโก้ (https://...)"
                 value={bannerDraft}
                 onChange={e => {
@@ -384,6 +400,11 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
               <Button size="sm" onClick={saveBanner}>
                 บันทึก
               </Button>
+              {channel.bannerUrl && (
+                <Button size="sm" variant="destructive" onClick={clearBanner}>
+                  ลบ
+                </Button>
+              )}
               <Button size="sm" variant="ghost" onClick={() => setEditingBanner(false)}>
                 ยกเลิก
               </Button>
@@ -393,13 +414,19 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
         )}
 
         {editingCategory && (
-          <div className="border-t border-border bg-background/60 px-4 py-2.5">
+          <div
+            className="border-t border-border bg-background/60 px-4 py-2.5"
+            onKeyDown={e => {
+              if (e.key === 'Escape') setEditingCategory(false);
+            }}
+          >
             <div className="flex flex-wrap items-center gap-2">
               <select
                 aria-label="เลือกหมวดหมู่ช่อง"
                 value={categoryDraft}
                 onChange={e => setCategoryDraft(e.target.value)}
                 className="h-8 min-w-[160px] flex-1 rounded-md border border-input bg-card px-2.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                autoFocus
               >
                 <option value="">อัตโนมัติ ({CATEGORY_LABEL[channel.category] || channel.category})</option>
                 {ASSIGNABLE_CATEGORIES.map(cat => (
@@ -419,7 +446,12 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
         )}
 
         {confirmingHide && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-red-500/25 bg-red-500/10 px-4 py-2.5">
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-red-500/25 bg-red-500/10 px-4 py-2.5"
+            onKeyDown={e => {
+              if (e.key === 'Escape') setConfirmingHide(false);
+            }}
+          >
             <p className="text-xs leading-relaxed text-red-200">
               ซ่อนช่อง &ldquo;{channel.canonicalName}&rdquo; ถาวร? (กู้คืนได้ในตั้งค่า)
             </p>
@@ -456,7 +488,7 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
                   onTest={() =>
                     onTestId(sidKey(sid), {
                       streamUrl: sid.streamUrl ?? undefined,
-                      protocol: sid.protocol,
+                      protocol: isHLSStream(sid) ? 'hls' : sid.protocol,
                       streamKind: isInfohashStream(sid) ? 'infohash' : 'content_id',
                       channelKey,
                       cidIndex: idx,

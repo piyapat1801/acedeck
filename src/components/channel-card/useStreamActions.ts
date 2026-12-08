@@ -39,17 +39,20 @@ export function useStreamActions(
       onNotify?.(isHLS ? 'คัดลอกลิงก์ HLS แล้ว' : 'คัดลอก Content ID แล้ว', 'info');
     };
     const fallbackCopy = () => {
+      const ta = document.createElement('textarea');
+      ta.value = copyValue;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
       try {
-        const ta = document.createElement('textarea');
-        ta.value = copyValue;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
         ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-        finish();
-      } catch {}
+        const ok = document.execCommand('copy');
+        if (ok) finish();
+      } catch {
+        // Clipboard unavailable.
+      } finally {
+        if (ta.parentNode) ta.parentNode.removeChild(ta);
+      }
     };
     if (navigator.clipboard?.writeText) {
       navigator.clipboard.writeText(copyValue).then(finish).catch(fallbackCopy);
@@ -66,11 +69,12 @@ export function useStreamActions(
 
   const playStream = async () => {
     if (isHLS) {
-      if (sid.streamUrl) {
+      const cleanUrl = (sid.streamUrl || '').trim();
+      if (cleanUrl) {
         if (onPlayHls) {
-          onPlayHls(channelName, sid.streamUrl);
-        } else if (/^https?:\/\//i.test(sid.streamUrl)) {
-          window.open(sid.streamUrl, '_blank', 'noopener,noreferrer');
+          onPlayHls(channelName, cleanUrl);
+        } else if (/^https?:\/\/\S+$/i.test(cleanUrl)) {
+          window.open(cleanUrl, '_blank', 'noopener,noreferrer');
         }
       }
       return;
@@ -98,14 +102,25 @@ export function useStreamActions(
           errTimerRef.current = setTimeout(() => setPlayErr(null), 3500);
           return;
         }
+        if (data && !data.ok && !data.dead) {
+          onNotify?.(
+            data.error
+              ? `ไม่สามารถเปิดช่อง ${channelName} ผ่าน Engine ได้ (${data.error})`
+              : `ไม่สามารถเปิดช่อง ${channelName} ผ่าน Engine ได้`,
+            'error'
+          );
+          return;
+        }
       } catch {
         setLaunching(false);
       }
     }
     if (isInfohash) {
       downloadVlcPlaylist();
+    } else if (/^[a-fA-F0-9]{40}$/.test((sid.cid || '').trim())) {
+      window.open(`acestream://${sid.cid.trim()}`, '_blank', 'noopener,noreferrer');
     } else {
-      window.open(`acestream://${sid.cid}`, '_blank', 'noopener,noreferrer');
+      onNotify?.(`Content ID ของช่อง ${channelName} ไม่ถูกต้อง`, 'error');
     }
   };
 

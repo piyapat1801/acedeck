@@ -11,7 +11,7 @@ import type {
   ScheduleEvent,
 } from '@/types';
 import { buildSmoothM3U, downloadM3U, isHLSStream, isInfohashStream } from '@/utils/m3u';
-import { isEventLive } from '@/utils/parser';
+import { getTodayICTDateString, isEventLive } from '@/utils/parser';
 import { mergeDiscoverItem, mergePastedChannels } from '@/utils/channelImport';
 import { storeReducer, defaultState } from '@/state/storeReducer';
 import { useToast } from '@/hooks/useToast';
@@ -122,11 +122,13 @@ const App: React.FC = () => {
     flushStoreNow,
     skipNextSave,
     handleSaveSettings,
+    handleImportStore,
   } = useStorePersistence({ store, storeRef, dispatch, notify, pollEngineStatus });
 
   const {
     syncing,
     syncingSchedule,
+    isBusy,
     handleSyncAll,
     handleSyncOne,
     handleSyncSchedule,
@@ -212,7 +214,7 @@ const App: React.FC = () => {
   /* ── Export M3U ── */
   const exportM3U = useCallback(() => {
     const m3u = buildSmoothM3U(store.channels, store.settings);
-    downloadM3U(m3u, `acedeck-smooth-${new Date().toISOString().slice(0, 10)}.m3u`);
+    downloadM3U(m3u, `acedeck-smooth-${getTodayICTDateString()}.m3u`);
     notify('ส่งออกไฟล์เพลย์ลิสต์ (.m3u) แล้ว', 'info');
   }, [store.channels, store.settings, notify]);
 
@@ -294,6 +296,10 @@ const App: React.FC = () => {
     notify('กู้คืนช่องที่ซ่อนทั้งหมดแล้ว กดซิงค์เพื่อดึงช่องกลับมา', 'info');
   }, [notify]);
 
+  const handleAddEvent = useCallback((event: ScheduleEvent) => {
+    dispatch({ type: 'ADD_EVENT', event });
+  }, []);
+
   const handleUpdateEvent = useCallback(
     (event: ScheduleEvent) => {
       dispatch({ type: 'UPDATE_EVENT', event });
@@ -301,6 +307,18 @@ const App: React.FC = () => {
     },
     [notify]
   );
+
+  const handleRemoveEvent = useCallback((id: string) => {
+    dispatch({ type: 'REMOVE_EVENT', id });
+  }, []);
+
+  const handleBulkAddEvents = useCallback((events: ScheduleEvent[]) => {
+    dispatch({ type: 'BULK_EVENTS', events });
+  }, []);
+
+  const handleCloseScheduleSheet = useCallback(() => {
+    dispatch({ type: 'SHOW_SCHEDULE', show: false });
+  }, []);
 
   const handleLoadDemo = useCallback(() => {
     dispatch({ type: 'LOAD_DEMO' });
@@ -356,7 +374,10 @@ const App: React.FC = () => {
     return { liveMatchesCount: count, liveEventByChannel: byChannel };
   }, [store.schedule, nowMs]);
 
-  const hiddenChannelsCount = Object.keys(store.hiddenChannels || {}).length;
+  const hiddenChannelsCount = useMemo(
+    () => Object.keys(store.hiddenChannels || {}).length,
+    [store.hiddenChannels]
+  );
 
   return (
     <div className="flex h-screen overflow-hidden bg-background text-foreground">
@@ -538,11 +559,12 @@ const App: React.FC = () => {
                 channels={store.channels}
                 engineOnline={engine.online}
                 syncingSchedule={syncingSchedule}
+                nowMs={nowMs}
                 onSyncSchedule={handleSyncSchedule}
-                onAddEvent={ev => dispatch({ type: 'ADD_EVENT', event: ev })}
+                onAddEvent={handleAddEvent}
                 onUpdateEvent={handleUpdateEvent}
-                onRemoveEvent={id => dispatch({ type: 'REMOVE_EVENT', id })}
-                onBulkAddEvents={events => dispatch({ type: 'BULK_EVENTS', events })}
+                onRemoveEvent={handleRemoveEvent}
+                onBulkAddEvents={handleBulkAddEvents}
                 onPlayChannel={playChannel}
                 onDiscoverQuery={handleOpenDiscoverWithQuery}
               />
@@ -563,13 +585,14 @@ const App: React.FC = () => {
             channels={store.channels}
             engineOnline={engine.online}
             syncingSchedule={syncingSchedule}
+            nowMs={nowMs}
             showTimezoneInHeader
-            onCloseSheet={() => dispatch({ type: 'SHOW_SCHEDULE', show: false })}
+            onCloseSheet={handleCloseScheduleSheet}
             onSyncSchedule={handleSyncSchedule}
-            onAddEvent={ev => dispatch({ type: 'ADD_EVENT', event: ev })}
+            onAddEvent={handleAddEvent}
             onUpdateEvent={handleUpdateEvent}
-            onRemoveEvent={id => dispatch({ type: 'REMOVE_EVENT', id })}
-            onBulkAddEvents={events => dispatch({ type: 'BULK_EVENTS', events })}
+            onRemoveEvent={handleRemoveEvent}
+            onBulkAddEvents={handleBulkAddEvents}
             onPlayChannel={playChannel}
             onDiscoverQuery={handleOpenDiscoverWithQuery}
           />
@@ -582,6 +605,7 @@ const App: React.FC = () => {
         sources={store.sources}
         store={store}
         syncing={syncing}
+        isBusy={isBusy}
         onClose={() => dispatch({ type: 'SHOW_SOURCES', show: false })}
         onAddSource={src => dispatch({ type: 'ADD_SOURCE', source: src })}
         onRemoveSource={id => dispatch({ type: 'REMOVE_SOURCE', id })}
@@ -589,7 +613,7 @@ const App: React.FC = () => {
         onSyncAll={handleSyncAll}
         onSyncOne={handleSyncOne}
         onImportPaste={handleImportPaste}
-        onImportStore={data => dispatch({ type: 'SET_STORE', store: data })}
+        onImportStore={handleImportStore}
         onExportM3U={exportM3U}
         onRestorePresets={handleRestorePresets}
         onPurgeJunk={handlePurgeJunk}

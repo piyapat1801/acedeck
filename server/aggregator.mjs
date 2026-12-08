@@ -1,21 +1,98 @@
 // ── AceDeck Aggregator — Multi-Source Fetcher & ID Extractor ──
 
-import { fetch, fetchWithTimeout } from './fetch-polyfill.mjs';
+import {
+  safeFetchExternal,
+  releaseResponse,
+  readResponseTextWithLimit,
+  readResponseJsonWithLimit,
+} from './fetch-polyfill.mjs';
+import { isValidExternalHttpUrl } from './validation.mjs';
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const SOURCE_TIMEOUT = 15_000;
 const MULTI_KEYWORD_SOURCE_TIMEOUT = 30_000;
 const PER_ATTEMPT_TIMEOUT = 8_000;
+const MAX_M3U_BYTES = 10 * 1024 * 1024;
+const MAX_JSON_BYTES = 10 * 1024 * 1024;
+const MAX_HTML_BYTES = 5 * 1024 * 1024;
+const MAX_SEARCH_BYTES = 5 * 1024 * 1024;
+const MAX_JSON_DEPTH = 32;
+const MAX_CONCURRENT_SOURCES = 5;
+const MAX_CONCURRENT_PER_HOST = 2;
+const HEX40_EXACT = /^[a-fA-F0-9]{40}$/;
+
+function getSourceHostname(source) {
+  try {
+    return new URL(String(source?.url || '')).hostname.toLowerCase() || '__unknown__';
+  } catch {
+    return '__unknown__';
+  }
+}
 
 /**
- * Fetch all enabled sources concurrently with Promise.allSettled.
+ * Fetch all enabled sources with bounded concurrency (global pool + per-host cap).
  * Never crashes if a source is down. Returns per-source status.
  */
-export async function fetchAllSources(sources) {
-  const enabled = (sources || []).filter(s => s.enabled);
+export async function fetchAllSources(sources, options = {}) {
+  const enabled = (Array.isArray(sources) ? sources : []).filter(s => s && typeof s === 'object' && s.enabled);
+  if (enabled.length === 0) {
+    return { results: [], extracted: [] };
+  }
 
-  const tasks = enabled.map(source => fetchSingleSource(source));
-  const settled = await Promise.allSettled(tasks);
+  const fetcher = typeof options.fetcher === 'function' ? options.fetcher : fetchSingleSource;
+  const maxConcurrent = Math.max(1, Number(options.maxConcurrent) || MAX_CONCURRENT_SOURCES);
+  const maxPerHost = Math.max(1, Number(options.maxPerHost) || MAX_CONCURRENT_PER_HOST);
+
+  const pending = enabled.map((source, idx) => ({
+    source,
+    idx,
+    host: getSourceHostname(source),
+  }));
+  const settled = new Array(enabled.length);
+  const inFlightByHost = new Map();
+  let inFlightTotal = 0;
+  let completed = 0;
+
+  await new Promise((resolve) => {
+    function schedule() {
+      if (completed === enabled.length) {
+        resolve();
+        return;
+      }
+
+      while (inFlightTotal < maxConcurrent && pending.length > 0) {
+        const pickIdx = pending.findIndex(
+          entry => (inFlightByHost.get(entry.host) || 0) < maxPerHost
+        );
+        if (pickIdx === -1) break;
+
+        const [entry] = pending.splice(pickIdx, 1);
+        inFlightTotal++;
+        inFlightByHost.set(entry.host, (inFlightByHost.get(entry.host) || 0) + 1);
+
+        Promise.resolve()
+          .then(() => fetcher(entry.source))
+          .then(
+            value => {
+              settled[entry.idx] = { status: 'fulfilled', value };
+            },
+            reason => {
+              settled[entry.idx] = { status: 'rejected', reason };
+            }
+          )
+          .finally(() => {
+            inFlightTotal--;
+            const nextHostCount = (inFlightByHost.get(entry.host) || 1) - 1;
+            if (nextHostCount <= 0) inFlightByHost.delete(entry.host);
+            else inFlightByHost.set(entry.host, nextHostCount);
+            completed++;
+            schedule();
+          });
+      }
+    }
+
+    schedule();
+  });
 
   const results = [];
   const allExtracted = [];
@@ -82,12 +159,16 @@ async function fetchSingleSource(source) {
 
 async function fetchM3U(source, signal) {
   const url = typeof source === 'string' ? source : source.url;
-  const res = await fetch(url, { signal, headers: { 'User-Agent': BROWSER_UA } });
+  if (!isValidExternalHttpUrl(url)) {
+    return { status: 'error', items: [], error: 'Blocked external URL' };
+  }
+  const res = await safeFetchExternal(url, { signal, headers: { 'User-Agent': BROWSER_UA } }, SOURCE_TIMEOUT);
   if (!res.ok) {
     const errText = detectCloudflare(res) ? `HTTP ${res.status} Cloudflare` : `HTTP ${res.status} ${res.statusText || ''}`.trim();
+    releaseResponse(res);
     return { status: 'error', items: [], error: errText };
   }
-  const text = await res.text();
+  const text = await readResponseTextWithLimit(res, MAX_M3U_BYTES);
   const items = parseM3UText(text);
   return { status: 'ok', items };
 }
@@ -174,29 +255,33 @@ export function parseM3UText(text) {
 /* ── JSON Feed Parser ── */
 
 async function fetchJSON(url, signal) {
-  const res = await fetch(url, { signal, headers: { 'User-Agent': BROWSER_UA } });
+  if (!isValidExternalHttpUrl(url)) {
+    return { status: 'error', items: [], error: 'Blocked external URL' };
+  }
+  const res = await safeFetchExternal(url, { signal, headers: { 'User-Agent': BROWSER_UA } }, SOURCE_TIMEOUT);
   if (!res.ok) {
     const errText = detectCloudflare(res) ? `HTTP ${res.status} Cloudflare` : `HTTP ${res.status} ${res.statusText || ''}`.trim();
+    releaseResponse(res);
     return { status: 'error', items: [], error: errText };
   }
-  const data = await res.json();
+  const data = await readResponseJsonWithLimit(res, MAX_JSON_BYTES);
   const items = extractFromJSON(data);
   return { status: 'ok', items };
 }
 
-function extractFromJSON(data, parentKey = '') {
-  const items = [];
-  const HEX40 = /^[a-fA-F0-9]{40}$/;
+export function extractFromJSON(data, parentKey = '', out = [], depth = 0) {
+  if (depth > MAX_JSON_DEPTH || data === null || data === undefined) return out;
 
   if (Array.isArray(data)) {
-    for (const item of data) {
+    for (let i = 0; i < data.length; i++) {
+      const item = data[i];
       if (typeof item === 'object' && item !== null) {
-        items.push(...extractFromJSON(item, parentKey));
-      } else if (typeof item === 'string' && HEX40.test(item)) {
-        items.push({ cid: item.toLowerCase(), name: parentKey || item, tags: [], protocol: 'acestream' });
+        extractFromJSON(item, parentKey, out, depth + 1);
+      } else if (typeof item === 'string' && HEX40_EXACT.test(item)) {
+        out.push({ cid: item.toLowerCase(), name: parentKey || item, tags: [], protocol: 'acestream' });
       }
     }
-  } else if (typeof data === 'object' && data !== null) {
+  } else if (typeof data === 'object') {
     // Pass 1: collect scalar fields so nameHint & content_id priority don't depend on key order
     let nameHint = '';
     let contentId = '';
@@ -211,7 +296,7 @@ function extractFromJSON(data, parentKey = '') {
         if (/^(logo|icon|tvg_logo|tvgLogo|logoUrl)$/i.test(key)) {
           logoFound = validHttpUrl(val) || logoFound;
         }
-        if (HEX40.test(val)) {
+        if (HEX40_EXACT.test(val)) {
           const lower = val.toLowerCase();
           if (/^content_?id$/i.test(key)) contentId = lower;
           else if (/^infohash$/i.test(key)) infohash = lower;
@@ -226,43 +311,48 @@ function extractFromJSON(data, parentKey = '') {
     const streamKind = !contentId && infohash ? 'infohash' : 'content_id';
 
     if (cidFound) {
-      items.push({ cid: cidFound, name: nameHint || parentKey || cidFound, tags: [], protocol: 'acestream', streamKind, logoUrl: logoFound });
+      out.push({ cid: cidFound, name: nameHint || parentKey || cidFound, tags: [], protocol: 'acestream', streamKind, logoUrl: logoFound });
     }
 
-    // Pass 2: recurse into nested objects with resolved nameHint
-    for (const [key, val] of nested) {
-      items.push(...extractFromJSON(val, nameHint || key));
+    // Pass 2: recurse into nested objects with resolved nameHint (bounded depth, no spread push)
+    for (let i = 0; i < nested.length; i++) {
+      const [key, val] = nested[i];
+      extractFromJSON(val, nameHint || key, out, depth + 1);
     }
   }
 
-  return items;
+  return out;
 }
 
 /* ── Ace Stream Public API Driver ── */
 
 async function fetchAceStreamApi(source, signal) {
   const url = typeof source === 'string' ? source : source.url;
+  if (!isValidExternalHttpUrl(url)) {
+    return { status: 'error', items: [], error: 'Blocked external URL' };
+  }
 
   const keywords = source.keywords;
   if (Array.isArray(keywords) && keywords.length > 0) {
     return await fetchAceStreamApiMultiKeyword(url, keywords, signal);
   }
 
-  const res = await fetch(url, {
+  const res = await safeFetchExternal(url, {
     signal,
     headers: {
       'User-Agent': BROWSER_UA,
       'Accept': 'application/json',
       'Accept-Language': 'en-US,en;q=0.9',
     },
-  });
+  }, SOURCE_TIMEOUT);
 
   if (!res.ok) {
     const errText = detectCloudflare(res) ? `HTTP ${res.status} Cloudflare` : `HTTP ${res.status} ${res.statusText || ''}`.trim();
+    releaseResponse(res);
     return { status: 'error', items: [], error: errText };
   }
 
-  const data = await res.json();
+  const data = await readResponseJsonWithLimit(res, MAX_JSON_BYTES);
   const items = extractAceStreamApiItems(data);
   return { status: 'ok', items };
 }
@@ -286,7 +376,7 @@ export async function searchAceStreamPublic(query) {
   const baseUrl = process.env.ACEDECK_DISCOVER_API_URL || DEFAULT_DISCOVER_API_URL;
   try {
     const url = buildKeywordQueryUrl(baseUrl, q);
-    const res = await fetchWithTimeout(
+    const res = await safeFetchExternal(
       url,
       {
         headers: {
@@ -301,10 +391,11 @@ export async function searchAceStreamPublic(query) {
       const errText = detectCloudflare(res)
         ? `HTTP ${res.status} Cloudflare`
         : `HTTP ${res.status} ${res.statusText || ''}`.trim();
+      releaseResponse(res);
       return { ok: false, items: [], error: errText };
     }
 
-    const data = await res.json();
+    const data = await readResponseJsonWithLimit(res, MAX_JSON_BYTES);
     const items = extractAceStreamApiItems(data);
     return { ok: true, items };
   } catch (err) {
@@ -344,13 +435,16 @@ async function fetchAceStreamApiMultiKeyword(baseUrl, keywords, signal) {
       const kw = keywords[nextIdx++];
       try {
         const kwUrl = buildKeywordQueryUrl(baseUrl, kw);
-        const res = await fetchWithTimeout(kwUrl, {
+        const res = await safeFetchExternal(kwUrl, {
           signal,
           headers: { 'User-Agent': BROWSER_UA, 'Accept': 'application/json' },
         }, PER_ATTEMPT_TIMEOUT);
-        if (!res.ok) continue;
+        if (!res.ok) {
+          releaseResponse(res);
+          continue;
+        }
+        const data = await readResponseJsonWithLimit(res, MAX_JSON_BYTES);
         succeededCount++;
-        const data = await res.json();
         const items = extractAceStreamApiItems(data);
         for (const item of items) {
           const key = item.cid || item.streamUrl || '';
@@ -424,7 +518,7 @@ function extractAceStreamApiItems(data) {
 
 async function fetchHTML(source, signal) {
   const url = typeof source === 'string' ? source : source.url;
-  const mirrorUrls = source.mirrorUrls || [];
+  const mirrorUrls = Array.isArray(source?.mirrorUrls) ? source.mirrorUrls : [];
   const urlsToTry = [url, ...mirrorUrls];
   const perTryTimeout = urlsToTry.length > 1 ? PER_ATTEMPT_TIMEOUT : SOURCE_TIMEOUT;
   let lastError = 'All mirrors failed';
@@ -432,8 +526,12 @@ async function fetchHTML(source, signal) {
 
   for (let i = 0; i < urlsToTry.length; i++) {
     const tryUrl = urlsToTry[i];
+    if (!isValidExternalHttpUrl(tryUrl)) {
+      lastError = 'Blocked external URL';
+      continue;
+    }
     try {
-      const res = await fetchWithTimeout(tryUrl, {
+      const res = await safeFetchExternal(tryUrl, {
         signal,
         headers: {
           'User-Agent': BROWSER_UA,
@@ -444,10 +542,11 @@ async function fetchHTML(source, signal) {
 
       if (!res.ok) {
         lastError = detectCloudflare(res) ? `HTTP ${res.status} Cloudflare` : `HTTP ${res.status} ${res.statusText || ''}`.trim();
+        releaseResponse(res);
         continue;
       }
 
-      const html = await res.text();
+      const html = await readResponseTextWithLimit(res, MAX_HTML_BYTES);
       const items = extractFromHTMLText(html);
       return { status: 'ok', items };
     } catch (err) {
@@ -485,31 +584,51 @@ export function extractFromHTMLText(html) {
   // Phase 2: scan JSON embedded in <script> tags ONLY when near Ace Stream field names
   // (avoids harvesting webpack chunk hashes, git SHAs, SRI hashes, etc.)
   const scriptRe = /<script[^>]*>([\s\S]*?)<\/script>/gi;
-  const aceKeyRe = /"(?:content_id|infohash|acestream|ace_id|stream_id|cid|url)"\s*:\s*"(?:acestream:\/\/)?([a-fA-F0-9]{40})"/gi;
+  const aceKeyRe = /"(content_id|infohash|acestream|ace_id|stream_id|cid|url)"\s*:\s*"(?:acestream:\/\/)?([a-fA-F0-9]{40})"/gi;
+  const nearbyNameRe = /"(?:name|title|channel)"\s*:\s*"([^"]{2,80})"/gi;
   while ((m = scriptRe.exec(html)) !== null) {
     const scriptContent = m[1];
+    aceKeyRe.lastIndex = 0;
     let hm;
     while ((hm = aceKeyRe.exec(scriptContent)) !== null) {
-      const cid = hm[1].toLowerCase();
+      const matchedField = hm[1].toLowerCase();
+      const cid = hm[2].toLowerCase();
       if (!seen.has(cid)) {
         seen.add(cid);
         const before = scriptContent.substring(Math.max(0, hm.index - 150), hm.index);
-        const nameMatch = before.match(/"(?:name|title|channel)"\s*:\s*"([^"]{2,80})"/i);
-        const label = nameMatch ? nameMatch[1].trim() : '';
-        items.push({ cid, name: label || cid, tags: [], protocol: 'acestream' });
+        nearbyNameRe.lastIndex = 0;
+        let lastName = '';
+        let nm;
+        while ((nm = nearbyNameRe.exec(before)) !== null) {
+          lastName = nm[1].trim();
+        }
+        items.push({
+          cid,
+          name: lastName || cid,
+          tags: [],
+          protocol: 'acestream',
+          streamKind: matchedField === 'infohash' ? 'infohash' : 'content_id',
+        });
       }
     }
   }
 
   // Phase 3: scan data-* attributes explicitly for 40-hex
-  const dataAttrRe = /data-(?:ace|stream|cid|id|infohash|channel)[a-z-]*=["']([a-fA-F0-9]{40})["']/gi;
+  const dataAttrRe = /(data-(?:ace|stream|cid|id|infohash|channel)[a-z-]*)=["']([a-fA-F0-9]{40})["']/gi;
   while ((m = dataAttrRe.exec(html)) !== null) {
-    const cid = m[1].toLowerCase();
+    const attrName = m[1].toLowerCase();
+    const cid = m[2].toLowerCase();
     if (!seen.has(cid)) {
       seen.add(cid);
       const before = html.substring(Math.max(0, m.index - 200), m.index);
       const label = extractNearbyLabel(before);
-      items.push({ cid, name: label || cid, tags: [], protocol: 'acestream' });
+      items.push({
+        cid,
+        name: label || cid,
+        tags: [],
+        protocol: 'acestream',
+        streamKind: attrName.includes('infohash') ? 'infohash' : 'content_id',
+      });
     }
   }
 
@@ -551,22 +670,26 @@ function detectCloudflare(res) {
 /* ── Ace Search Connector ── */
 
 async function fetchSearch(url, signal) {
+  if (!isValidExternalHttpUrl(url)) {
+    return { status: 'error', items: [], error: 'Blocked external URL' };
+  }
   try {
-    const res = await fetch(url, {
+    const res = await safeFetchExternal(url, {
       signal,
       headers: { 'User-Agent': BROWSER_UA, 'Accept': 'text/html,application/json,*/*' },
-    });
+    }, SOURCE_TIMEOUT);
     if (!res.ok) {
       const errText = detectCloudflare(res) ? `HTTP ${res.status} Cloudflare` : `HTTP ${res.status} ${res.statusText || ''}`.trim();
+      releaseResponse(res);
       return { status: 'error', items: [], error: errText };
     }
 
     const contentType = res.headers.get('content-type') || '';
     if (contentType.includes('json')) {
-      const data = await res.json();
+      const data = await readResponseJsonWithLimit(res, MAX_SEARCH_BYTES);
       return { status: 'ok', items: extractFromJSON(data) };
     } else {
-      const text = await res.text();
+      const text = await readResponseTextWithLimit(res, MAX_SEARCH_BYTES);
       return { status: 'ok', items: extractFromHTMLText(text) };
     }
   } catch (err) {

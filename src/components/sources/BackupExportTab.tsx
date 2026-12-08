@@ -3,11 +3,17 @@
 import React, { useState, useMemo } from 'react';
 import { Download, Upload } from 'lucide-react';
 import type { AppStore } from '@/types';
+import { getTodayICTDateString } from '@/utils/parser';
 import { Button } from '@/components/ui/button';
+import {
+  isAllowedEngineHost,
+  isPlainObject,
+  validateStorePayload,
+} from '../../../shared/validation.mjs';
 
 export interface BackupExportTabProps {
   store: AppStore;
-  onImportStore: (store: AppStore) => void;
+  onImportStore: (store: AppStore) => Promise<boolean> | boolean | void;
   onExportM3U: () => void;
 }
 
@@ -18,15 +24,17 @@ export const BackupExportTab: React.FC<BackupExportTabProps> = ({
 }) => {
   const [importError, setImportError] = useState('');
   const [importSuccess, setImportSuccess] = useState('');
+  const [importing, setImporting] = useState(false);
   const [pendingImport, setPendingImport] = useState<AppStore | null>(null);
 
   const exportJSON = () => {
     const blob = new Blob([JSON.stringify(store, null, 2)], { type: 'application/json' });
+    const blobUrl = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `acedeck-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.href = blobUrl;
+    a.download = `acedeck-backup-${getTodayICTDateString()}.json`;
     a.click();
-    URL.revokeObjectURL(a.href);
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
   };
 
   const importJSON = () => {
@@ -40,33 +48,38 @@ export const BackupExportTab: React.FC<BackupExportTabProps> = ({
         const text = await file.text();
         const data = JSON.parse(text);
         if (
-          data &&
-          typeof data === 'object' &&
-          data.settings &&
-          typeof data.settings === 'object' &&
+          isPlainObject(data) &&
+          isPlainObject(data.settings) &&
           Array.isArray(data.sources) &&
-          data.channels &&
-          typeof data.channels === 'object' &&
-          !Array.isArray(data.channels)
+          isPlainObject(data.channels)
         ) {
           const host = data.settings.engineHost;
           const port = data.settings.enginePort;
-          const validHost = typeof host === 'string' && /^[a-zA-Z0-9.-]+$/.test(host);
+          const validHost = typeof host === 'string' && isAllowedEngineHost(host);
           const validPort =
             typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535;
           if (!validHost || !validPort) {
             setPendingImport(null);
             setImportSuccess('');
             setImportError(
-              'ค่าการตั้งค่า Engine ไม่ถูกต้อง — engineHost ต้องเป็นชื่อโฮสต์หรือ IP และ enginePort ต้องเป็นจำนวนเต็ม 1–65535'
+              'ค่าการตั้งค่า Engine ไม่ถูกต้อง — engineHost ต้องเป็น localhost, 127.0.0.1, ::1 หรือ IP เครือข่ายภายใน และ enginePort ต้องเป็นจำนวนเต็ม 1–65535'
             );
             return;
           }
 
-          setPendingImport({
-            ...data,
+          const candidate: AppStore = {
+            ...(data as unknown as AppStore),
             schedule: Array.isArray(data.schedule) ? data.schedule : [],
-          });
+          };
+          const check = validateStorePayload(candidate);
+          if (!check.ok) {
+            setPendingImport(null);
+            setImportSuccess('');
+            setImportError(`ไฟล์สำรองไม่ถูกต้องตามโครงสร้างข้อมูล — ${check.error}`);
+            return;
+          }
+
+          setPendingImport(candidate);
           setImportError('');
           setImportSuccess('');
         } else {
@@ -83,18 +96,32 @@ export const BackupExportTab: React.FC<BackupExportTabProps> = ({
     input.click();
   };
 
-  const confirmImport = () => {
-    if (!pendingImport) return;
-    onImportStore(pendingImport);
-    setPendingImport(null);
+  const confirmImport = async () => {
+    if (!pendingImport || importing) return;
+    setImporting(true);
     setImportError('');
-    setImportSuccess('นำเข้าข้อมูลสำรองเรียบร้อยแล้ว');
+    setImportSuccess('');
+    try {
+      const ok = await onImportStore(pendingImport);
+      if (ok !== false) {
+        setPendingImport(null);
+        setImportError('');
+        setImportSuccess('นำเข้าข้อมูลสำรองเรียบร้อยแล้ว');
+      } else {
+        setImportError('ไม่สามารถบันทึกข้อมูลสำรองลงเซิร์ฟเวอร์ได้ กรุณาตรวจสอบไฟล์และลองใหม่');
+      }
+    } catch {
+      setImportError('ไม่สามารถบันทึกข้อมูลสำรองลงเซิร์ฟเวอร์ได้ กรุณาตรวจสอบการเชื่อมต่อ');
+    } finally {
+      setImporting(false);
+    }
   };
 
   const totalChannels = Object.keys(store.channels).length;
   const smoothCount = useMemo(
     () =>
       Object.values(store.channels).filter(ch => {
+        if (!ch || !Array.isArray(ch.ids)) return false;
         const primary = ch.ids.find(id => id.isPrimary) || ch.ids[0];
         return primary?.lastProbe?.rating === 'smooth';
       }).length,
@@ -139,7 +166,7 @@ export const BackupExportTab: React.FC<BackupExportTabProps> = ({
             <Download className="h-3.5 w-3.5" />
             <span>ดาวน์โหลดไฟล์สำรอง (.json)</span>
           </Button>
-          <Button variant="outline" size="sm" onClick={importJSON}>
+          <Button variant="outline" size="sm" onClick={importJSON} disabled={importing}>
             <Upload className="h-3.5 w-3.5" />
             <span>นำเข้าจากไฟล์สำรอง</span>
           </Button>
@@ -153,14 +180,15 @@ export const BackupExportTab: React.FC<BackupExportTabProps> = ({
               ยืนยันหรือไม่?
             </p>
             <div className="flex flex-wrap items-center gap-2">
-              <Button type="button" size="sm" onClick={confirmImport}>
-                ยืนยันนำเข้าข้อมูล
+              <Button type="button" size="sm" onClick={confirmImport} disabled={importing}>
+                {importing ? 'กำลังนำเข้า…' : 'ยืนยันนำเข้าข้อมูล'}
               </Button>
               <Button
                 type="button"
                 variant="ghost"
                 size="sm"
                 onClick={() => setPendingImport(null)}
+                disabled={importing}
               >
                 ยกเลิก
               </Button>

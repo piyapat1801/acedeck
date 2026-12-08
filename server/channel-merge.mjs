@@ -9,9 +9,12 @@ import {
 import { hasOwn } from './validation.mjs';
 
 export function mergeExtracted(channels, extracted, hiddenChannels = null) {
+  const touchedKeys = new Set();
+
   for (const item of extracted) {
     const isHLS = item.protocol === 'hls' || (!item.cid && item.streamUrl);
-    const uniqueKey = isHLS ? item.streamUrl : item.cid;
+    const normalizedCid = !isHLS && typeof item.cid === 'string' ? item.cid.trim().toLowerCase() : '';
+    const uniqueKey = isHLS ? item.streamUrl : normalizedCid;
     if (!uniqueKey) continue;
 
     const rawName = item.name || uniqueKey;
@@ -65,7 +68,7 @@ export function mergeExtracted(channels, extracted, hiddenChannels = null) {
         });
       }
     } else {
-      const existing = channels[key].ids.find(id => id.cid === item.cid);
+      const existing = channels[key].ids.find(id => (id.cid || '').toLowerCase() === normalizedCid);
       if (existing) {
         if (!existing.sources.includes(item.sourceId)) existing.sources.push(item.sourceId);
         if (item.streamKind === 'infohash') existing.streamKind = 'infohash';
@@ -79,7 +82,7 @@ export function mergeExtracted(channels, extracted, hiddenChannels = null) {
         }
       } else {
         channels[key].ids.push({
-          cid: item.cid,
+          cid: normalizedCid,
           streamUrl: null,
           protocol: 'acestream',
           streamKind: item.streamKind || 'content_id',
@@ -95,6 +98,11 @@ export function mergeExtracted(channels, extracted, hiddenChannels = null) {
       }
     }
 
+    touchedKeys.add(key);
+  }
+
+  for (const key of touchedKeys) {
+    if (!hasOwn(channels, key)) continue;
     const { tier, curationScore } = curateChannel(channels[key]);
     channels[key].tier = tier;
     channels[key].curationScore = curationScore;

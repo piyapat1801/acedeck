@@ -34,7 +34,7 @@ export interface HlsPlayerDialogProps {
   onDownloadM3U: (title: string, streamUrl: string) => void;
 }
 
-type PlayerStatus = 'loading' | 'playing' | 'error';
+type PlayerStatus = 'loading' | 'ready' | 'playing' | 'error';
 
 const DEFAULT_PLAYBACK_ERROR =
   'ไม่สามารถเล่นสตรีมนี้ในเบราว์เซอร์ได้ (ต้นทางอาจติด CORS หรือออฟไลน์)';
@@ -103,7 +103,11 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
     const handleCanPlay = () => {
       if (!active) return;
       updateResolutionFromVideo();
-      setStatus(prev => (prev === 'loading' ? 'playing' : prev));
+      if (!video.paused) {
+        setStatus(prev => (prev === 'loading' || prev === 'ready' ? 'playing' : prev));
+      } else {
+        setStatus(prev => (prev === 'loading' ? 'ready' : prev));
+      }
     };
 
     const handleNativeError = () => {
@@ -238,18 +242,19 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
     };
 
     const fallbackCopy = () => {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
       try {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
         ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-        markCopied();
+        const ok = document.execCommand('copy');
+        if (ok) markCopied();
       } catch {
         // Clipboard unavailable.
+      } finally {
+        if (ta.parentNode) ta.parentNode.removeChild(ta);
       }
     };
 
@@ -288,6 +293,12 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
                 <Badge variant="secondary" className="text-xs">
                   <Loader2 className="h-3 w-3 animate-spin" />
                   <span>กำลังเชื่อมต่อ...</span>
+                </Badge>
+              )}
+
+              {status === 'ready' && (
+                <Badge variant="secondary" className="text-xs">
+                  <span>พร้อมเล่น</span>
                 </Badge>
               )}
 

@@ -12,7 +12,8 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import type { CategoryKey, DiscoverItem, DiscoverResponse } from '@/types';
+import type { CategoryKey, DiscoverItem } from '@/types';
+import { discoverChannels } from '@/api/acedeckApi';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
@@ -149,27 +150,7 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
       setRequestError(null);
 
       try {
-        const res = await fetch('/api/discover', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ query: trimmed }),
-          signal: controller.signal,
-        });
-
-        if (controller.signal.aborted) return;
-
-        if (!res.ok) {
-          const errPayload = await res.json().catch(() => null);
-          const msg =
-            (errPayload && typeof errPayload.error === 'string' && errPayload.error) ||
-            `HTTP ${res.status}`;
-          setResults([]);
-          setRequestError(`ไม่สามารถค้นหาช่องสดได้ชั่วคราว (${msg})`);
-          setSearchState('error');
-          return;
-        }
-
-        const data = (await res.json()) as Partial<DiscoverResponse>;
+        const data = await discoverChannels(trimmed, controller.signal);
         if (controller.signal.aborted) return;
 
         const normalized = Array.isArray(data.results)
@@ -185,7 +166,12 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
           return;
         }
         setResults([]);
-        setRequestError('ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ค้นหาได้ กรุณาลองใหม่อีกครั้ง');
+        const detail = err instanceof Error && err.message ? err.message : '';
+        setRequestError(
+          detail && detail !== 'Failed to fetch'
+            ? `ไม่สามารถค้นหาช่องสดได้ชั่วคราว (${detail})`
+            : 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ค้นหาได้ กรุณาลองใหม่อีกครั้ง'
+        );
         setSearchState('error');
       } finally {
         if (abortRef.current === controller) {
@@ -249,6 +235,7 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
   };
 
   const handlePlay = async (item: DiscoverItem) => {
+    if (playingKey !== null) return;
     const key = getItemKey(item);
     setPlayingKey(key);
     try {
@@ -322,6 +309,7 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
                 <button
                   key={chip}
                   type="button"
+                  aria-pressed={isSelected}
                   onClick={() => handleQuickPick(chip)}
                   className={cn(
                     'rounded-md border px-2.5 py-1 text-xs font-medium leading-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
@@ -551,7 +539,7 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
                             type="button"
                             variant="contrast"
                             size="sm"
-                            disabled={isPlaying}
+                            disabled={playingKey !== null}
                             onClick={() => void handlePlay(item)}
                             className="h-9 flex-1 sm:h-8 sm:flex-none"
                             title={

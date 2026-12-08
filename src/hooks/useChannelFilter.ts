@@ -1,6 +1,6 @@
 /* ── Channel Filtering, Sorting, KPI Counts & Pagination Hook ── */
 
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useDeferredValue } from 'react';
 import type { CategoryKey, Channel, CurationFilterMode } from '@/types';
 import {
   computeCategoryCounts,
@@ -30,11 +30,12 @@ export function useChannelFilter({
   sortBy,
 }: UseChannelFilterParams) {
   const [visibleCount, setVisibleCount] = useState(60);
+  const deferredSearchQuery = useDeferredValue(searchQuery);
 
   // Reset pagination when filters/tab/search change
   useEffect(() => {
     setVisibleCount(60);
-  }, [activeCategory, curationMode, searchQuery, filterSmooth, filterHideDead, sortBy]);
+  }, [activeCategory, curationMode, deferredSearchQuery, filterSmooth, filterHideDead, sortBy]);
 
   const loadMore = useCallback(() => {
     setVisibleCount(c => c + 60);
@@ -45,11 +46,11 @@ export function useChannelFilter({
       filterChannels(channels, {
         activeCategory,
         curationMode,
-        searchQuery,
+        searchQuery: deferredSearchQuery,
         filterSmooth,
         filterHideDead,
       }),
-    [channels, activeCategory, curationMode, searchQuery, filterSmooth, filterHideDead]
+    [channels, activeCategory, curationMode, deferredSearchQuery, filterSmooth, filterHideDead]
   );
 
   const sortedKeys = useMemo(
@@ -69,7 +70,7 @@ export function useChannelFilter({
 
   const smoothChannelsCount = useMemo(() => countSmoothChannels(channels), [channels]);
 
-  const totalChannels = Object.keys(channels).length;
+  const totalChannels = useMemo(() => Object.keys(channels).length, [channels]);
   const hasActiveFilters =
     activeCategory !== 'all' ||
     curationMode !== 'curated' ||

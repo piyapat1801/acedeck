@@ -20,6 +20,7 @@ interface SourcesModalProps {
   sources: Source[];
   store: AppStore;
   syncing?: boolean;
+  isBusy?: boolean;
   onClose: () => void;
   onAddSource: (source: Source) => void;
   onRemoveSource: (id: string) => void;
@@ -27,7 +28,7 @@ interface SourcesModalProps {
   onSyncAll: () => Promise<void> | void;
   onSyncOne: (id: string) => Promise<void> | void;
   onImportPaste: (items: { cid: string; label: string }[]) => void;
-  onImportStore: (store: AppStore) => void;
+  onImportStore: (store: AppStore) => Promise<boolean> | boolean | void;
   onExportM3U: () => void;
   onRestorePresets: () => Promise<void> | void;
   onPurgeJunk: () => Promise<{ purged: number; remaining: number } | null>;
@@ -40,6 +41,7 @@ export const SourcesModal: React.FC<SourcesModalProps> = ({
   sources,
   store,
   syncing = false,
+  isBusy = false,
   onClose,
   onAddSource,
   onRemoveSource,
@@ -85,6 +87,7 @@ export const SourcesModal: React.FC<SourcesModalProps> = ({
               <SourcesListTab
                 sources={sources}
                 syncing={syncing}
+                isBusy={isBusy}
                 onToggle={onToggleSource}
                 onRemove={onRemoveSource}
                 onSyncAll={onSyncAll}

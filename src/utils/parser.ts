@@ -2,6 +2,20 @@
 
 import type { ScheduleEvent } from '../types';
 
+const TODAY_ICT_FMT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Bangkok',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+function cleanRawLabel(segment: string): string {
+  return segment
+    .replace(/acestream:\/\//gi, '')
+    .replace(/^[\s\-:=|]+|[\s\-:=|]+$/g, '')
+    .trim();
+}
+
 /** Parse raw pasted text — extract every 40-char hex ID with its nearby label */
 export function parseRawText(text: string): { cid: string; label: string }[] {
   const HEX40 = /\b[a-fA-F0-9]{40}\b/g;
@@ -22,11 +36,9 @@ export function parseRawText(text: string): { cid: string; label: string }[] {
       ? text.substring(match.index + 40, lineEnd).trim()
       : text.substring(match.index + 40, match.index + 100).trim();
 
-    let label = before || after || '';
-    label = label
-      .replace(/acestream:\/\//gi, '')
-      .replace(/^[\s\-:=|]+|[\s\-:=|]+$/g, '')
-      .trim();
+    const cleanBefore = cleanRawLabel(before);
+    const cleanAfter = cleanRawLabel(after);
+    const label = cleanBefore || cleanAfter || '';
 
     results.push({ cid, label: label || cid.substring(0, 12) + '…' });
   }
@@ -50,6 +62,30 @@ function parseClock24(timeStr: string, meridiem?: string): [number, number] | nu
   return [h, rawM];
 }
 
+function parseStrictICTDateTime(dateStr: string, hour: number, minute: number): Date | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+
+  // Reject impossible calendar dates (e.g. 2026-02-31) that JS Date would roll over
+  const check = new Date(Date.UTC(y, mo - 1, d));
+  if (
+    check.getUTCFullYear() !== y ||
+    check.getUTCMonth() !== mo - 1 ||
+    check.getUTCDate() !== d
+  ) {
+    return null;
+  }
+
+  const hh = String(hour).padStart(2, '0');
+  const mm = String(minute).padStart(2, '0');
+  const dt = new Date(`${dateStr}T${hh}:${mm}:00+07:00`);
+  return Number.isNaN(dt.getTime()) ? null : dt;
+}
+
 /** Parse bulk matchlist text into schedule events.
  *  Supports formats:
  *    "21:00 Arsenal vs Chelsea - Premier League"
@@ -59,6 +95,7 @@ function parseClock24(timeStr: string, meridiem?: string): [number, number] | nu
 export function parseMatchlistText(text: string): Omit<ScheduleEvent, 'id'>[] {
   const lines = text.split(/\r?\n/).filter(l => l.trim());
   const events: Omit<ScheduleEvent, 'id'>[] = [];
+  const todayICT = getTodayICTDateString();
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -69,10 +106,8 @@ export function parseMatchlistText(text: string): Omit<ScheduleEvent, 'id'>[] {
     if (m) {
       const clock = parseClock24(m[2], m[3]);
       if (clock) {
-        const hh = String(clock[0]).padStart(2, '0');
-        const mm = String(clock[1]).padStart(2, '0');
-        const d = new Date(`${m[1]}T${hh}:${mm}:00`);
-        if (!Number.isNaN(d.getTime())) {
+        const d = parseStrictICTDateTime(m[1], clock[0], clock[1]);
+        if (d) {
           const { title, competition } = splitTitleCompetition(m[4]);
           events.push({
             title,
@@ -94,14 +129,13 @@ export function parseMatchlistText(text: string): Omit<ScheduleEvent, 'id'>[] {
     if (m) {
       const clock = parseClock24(m[1], m[2]);
       if (clock) {
-        const { title, competition } = splitTitleCompetition(m[3]);
-        const today = new Date();
-        today.setHours(clock[0], clock[1], 0, 0);
-        if (!Number.isNaN(today.getTime())) {
+        const d = parseStrictICTDateTime(todayICT, clock[0], clock[1]);
+        if (d) {
+          const { title, competition } = splitTitleCompetition(m[3]);
           events.push({
             title,
             competition,
-            startTime: today.toISOString(),
+            startTime: d.toISOString(),
             endTime: null,
             linkedChannels: [],
             source: 'paste',
@@ -179,10 +213,5 @@ export function isEventLive(event: ScheduleEvent, nowMs = Date.now()): boolean {
 
 /** Current calendar date (YYYY-MM-DD) in ICT (Asia/Bangkok, UTC+7) */
 export function getTodayICTDateString(now = new Date()): string {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Bangkok',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(now);
+  return TODAY_ICT_FMT.format(now);
 }

@@ -3,6 +3,7 @@
 import type {
   AppStore,
   Channel,
+  DiscoverResponse,
   EngineStatus,
   ProbeResult,
   ScheduleEvent,
@@ -34,8 +35,16 @@ export interface SyncOneResponse {
   sources?: Source[];
 }
 
+export interface ScheduleFeedResult {
+  league: string;
+  status: 'ok' | 'timeout' | 'error';
+  count: number;
+  error?: string;
+}
+
 export interface ScheduleSyncResponse {
   events?: ScheduleEvent[];
+  feedResults?: ScheduleFeedResult[];
 }
 
 export interface CurateStoreResponse {
@@ -46,22 +55,27 @@ export interface CurateStoreResponse {
   };
 }
 
-export async function fetchStore(): Promise<AppStore> {
-  const res = await fetch('/api/store');
+export async function fetchStore(signal?: AbortSignal): Promise<AppStore> {
+  const res = await fetch('/api/store', { signal });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
 
-export async function postStore(store: AppStore): Promise<Response> {
+export async function postStore(
+  store: AppStore,
+  options?: { keepalive?: boolean; signal?: AbortSignal }
+): Promise<Response> {
   return fetch('/api/store', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(store),
+    keepalive: options?.keepalive,
+    signal: options?.signal,
   });
 }
 
-export async function fetchEngineStatus(): Promise<EngineStatus> {
-  const res = await fetch('/api/engine/status');
+export async function fetchEngineStatus(signal?: AbortSignal): Promise<EngineStatus> {
+  const res = await fetch('/api/engine/status', { signal });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
@@ -75,7 +89,11 @@ export async function playInEngine(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ cid, streamKind }),
   });
-  return res.ok ? res.json() : null;
+  const data = await res.json().catch(() => null);
+  if (data && typeof data === 'object') {
+    return data as EnginePlayResponse;
+  }
+  return res.ok ? null : { ok: false, error: `HTTP ${res.status}` };
 }
 
 export async function syncAllSources(): Promise<SyncAllResponse> {
@@ -85,7 +103,7 @@ export async function syncAllSources(): Promise<SyncAllResponse> {
 }
 
 export async function syncSingleSource(sourceId: string): Promise<SyncOneResponse> {
-  const res = await fetch(`/api/sources/sync/${sourceId}`, { method: 'POST' });
+  const res = await fetch(`/api/sources/sync/${encodeURIComponent(sourceId)}`, { method: 'POST' });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
@@ -117,6 +135,26 @@ export async function probeStreamApi(
     signal,
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+export async function discoverChannels(
+  query: string,
+  signal?: AbortSignal
+): Promise<Partial<DiscoverResponse>> {
+  const res = await fetch('/api/discover', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query }),
+    signal,
+  });
+  if (!res.ok) {
+    const errPayload = await res.json().catch(() => null);
+    const msg =
+      (errPayload && typeof errPayload.error === 'string' && errPayload.error) ||
+      `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
   return res.json();
 }
 

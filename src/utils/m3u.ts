@@ -2,6 +2,18 @@
 
 import type { Channel, Settings, StreamID } from '../types';
 
+const HTTP_URL_NO_WS_RE = /^https?:\/\/\S+$/i;
+
+function sanitizeM3UTitle(title: string): string {
+  return String(title || '').replace(/[\r\n]+/g, ' ').trim() || 'AceDeck Stream';
+}
+
+function sanitizeM3UUrl(url: string): string {
+  const raw = String(url || '').trim();
+  if (!raw || /[\r\n\s]/.test(raw)) return '';
+  return HTTP_URL_NO_WS_RE.test(raw) ? raw : '';
+}
+
 export function isHLSStream(sid: StreamID): boolean {
   return sid.protocol === 'hls' || (!sid.cid && Boolean(sid.streamUrl));
 }
@@ -13,10 +25,14 @@ export function isInfohashStream(sid: StreamID): boolean {
 
 export function buildStreamUrl(sid: StreamID, settings: Pick<Settings, 'engineHost' | 'enginePort'>): string {
   if (isHLSStream(sid)) {
-    return sid.streamUrl || '';
+    return sanitizeM3UUrl(sid.streamUrl || '');
   }
+  const cid = String(sid.cid || '').trim();
+  if (!cid || /[\r\n\s]/.test(cid)) return '';
+  const rawHost = String(settings.engineHost || '127.0.0.1').trim().replace(/^\[|\]$/g, '');
+  const hostPart = rawHost.includes(':') ? `[${rawHost}]` : rawHost;
   const param = isInfohashStream(sid) ? 'infohash' : 'id';
-  return `http://${settings.engineHost}:${settings.enginePort}/ace/getstream?${param}=${sid.cid}`;
+  return sanitizeM3UUrl(`http://${hostPart}:${settings.enginePort}/ace/getstream?${param}=${cid}`);
 }
 
 export function buildSingleChannelM3U(
@@ -26,7 +42,8 @@ export function buildSingleChannelM3U(
 ): string {
   const url = buildStreamUrl(sid, settings);
   if (!url) return '';
-  return `#EXTM3U\n#EXTINF:-1,${channelName}\n${url}\n`;
+  const safeName = sanitizeM3UTitle(channelName);
+  return `#EXTM3U\n#EXTINF:-1,${safeName}\n${url}\n`;
 }
 
 export function buildSmoothM3U(
@@ -39,7 +56,8 @@ export function buildSmoothM3U(
     if (!primary || primary.lastProbe?.rating !== 'smooth') continue;
     const url = buildStreamUrl(primary, settings);
     if (!url) continue;
-    m3u += `#EXTINF:-1,${ch.canonicalName}\n${url}\n`;
+    const safeName = sanitizeM3UTitle(ch.canonicalName);
+    m3u += `#EXTINF:-1,${safeName}\n${url}\n`;
   }
   return m3u;
 }
@@ -47,9 +65,10 @@ export function buildSmoothM3U(
 export function downloadM3U(content: string, filename: string): void {
   if (!content) return;
   const blob = new Blob([content], { type: 'audio/mpegurl' });
+  const blobUrl = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
+  a.href = blobUrl;
   a.download = filename;
   a.click();
-  URL.revokeObjectURL(a.href);
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
 }

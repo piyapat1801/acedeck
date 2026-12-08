@@ -17,11 +17,13 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Switch } from '@/components/ui/switch';
 import { cn } from '@/lib/utils';
+import { formatTimeICT } from '@/components/schedule/timeFormat';
 import { TYPE_LABELS } from './constants';
 
 export interface SourcesListTabProps {
   sources: Source[];
   syncing: boolean;
+  isBusy?: boolean;
   onToggle: (id: string) => void;
   onRemove: (id: string) => void;
   onSyncAll: () => Promise<void> | void;
@@ -34,6 +36,7 @@ export interface SourcesListTabProps {
 export const SourcesListTab: React.FC<SourcesListTabProps> = ({
   sources,
   syncing,
+  isBusy: externalBusy = false,
   onToggle,
   onRemove,
   onSyncAll,
@@ -50,6 +53,7 @@ export const SourcesListTab: React.FC<SourcesListTabProps> = ({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const enabledCount = sources.filter(s => s.enabled).length;
+  const isBusy = syncing || externalBusy || Boolean(syncingId) || purging;
 
   const handleRestore = async () => {
     setRestoring(true);
@@ -61,6 +65,7 @@ export const SourcesListTab: React.FC<SourcesListTabProps> = ({
   };
 
   const handlePurge = async () => {
+    if (isBusy) return;
     setPurging(true);
     setPurgeMsg(null);
     try {
@@ -75,6 +80,7 @@ export const SourcesListTab: React.FC<SourcesListTabProps> = ({
   };
 
   const handleSyncSingle = async (id: string) => {
+    if (isBusy) return;
     setSyncingId(id);
     try {
       await onSyncOne(id);
@@ -124,21 +130,21 @@ export const SourcesListTab: React.FC<SourcesListTabProps> = ({
           {confirmPurge ? (
             <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-red-500/30 bg-red-500/10 px-2 py-1">
               <span className="text-xs text-red-300">ยืนยันล้างช่องขยะ?</span>
-              <Button variant="destructive" size="sm" onClick={handlePurge} disabled={purging} className="h-7 px-2">
+              <Button variant="destructive" size="sm" onClick={handlePurge} disabled={isBusy} className="h-7 px-2">
                 {purging ? 'กำลังล้าง...' : 'ยืนยัน'}
               </Button>
-              <Button variant="ghost" size="sm" onClick={() => setConfirmPurge(false)} className="h-7 px-2">
+              <Button variant="ghost" size="sm" onClick={() => setConfirmPurge(false)} disabled={purging} className="h-7 px-2">
                 ยกเลิก
               </Button>
             </div>
           ) : (
-            <Button variant="outline" size="sm" onClick={() => setConfirmPurge(true)} disabled={purging}>
+            <Button variant="outline" size="sm" onClick={() => setConfirmPurge(true)} disabled={isBusy}>
               <Brush className="h-3.5 w-3.5" />
               <span>ล้างช่องขยะ</span>
             </Button>
           )}
 
-          <Button size="sm" onClick={onSyncAll} disabled={syncing || enabledCount === 0}>
+          <Button size="sm" onClick={onSyncAll} disabled={isBusy || enabledCount === 0}>
             <RefreshCw className={cn('h-3.5 w-3.5', syncing && 'animate-spin')} />
             <span>{syncing ? 'กำลังซิงค์...' : 'ซิงค์ทั้งหมด'}</span>
           </Button>
@@ -212,11 +218,7 @@ export const SourcesListTab: React.FC<SourcesListTabProps> = ({
                     <span>พบ {src.extractedCount} รายการ</span>
                     <span aria-hidden="true">·</span>
                     <span>
-                      ซิงค์ล่าสุด{' '}
-                      {new Date(src.lastSyncAt).toLocaleTimeString('th-TH', {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
+                      ซิงค์ล่าสุด {formatTimeICT(src.lastSyncAt)}
                     </span>
                   </div>
                 )}
@@ -234,7 +236,7 @@ export const SourcesListTab: React.FC<SourcesListTabProps> = ({
                   variant="ghost"
                   size="icon-sm"
                   onClick={() => handleSyncSingle(src.id)}
-                  disabled={isRowSyncing || syncing}
+                  disabled={isBusy}
                   aria-label={`ซิงค์ ${src.name}`}
                   title="ซิงค์แหล่งนี้"
                 >

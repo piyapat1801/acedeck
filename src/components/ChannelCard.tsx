@@ -91,7 +91,8 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
   const [categoryDraft, setCategoryDraft] = useState<string>(channel.manualCategory || '');
   const [confirmingHide, setConfirmingHide] = useState(false);
 
-  const activeLogoSrc = channel.bannerUrl || channel.logoUrl || '';
+  const rawLogoSrc = channel.bannerUrl || channel.logoUrl || '';
+  const activeLogoSrc = /^https?:\/\//i.test(rawLogoSrc) ? rawLogoSrc : '';
 
   useEffect(() => {
     setImgError(false);
@@ -173,7 +174,10 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
             <span className="h-1.5 w-1.5 rounded-full bg-red-400 pulse-live" />
             LIVE
           </span>
-          <span className="min-w-0 flex-1 truncate font-medium text-foreground" title={liveEvent.title}>
+          <span
+            className="min-w-0 flex-1 truncate py-0.5 font-medium leading-normal text-foreground"
+            title={liveEvent.title}
+          >
             {liveEvent.title}
           </span>
           {(liveEvent.scoreText || liveEvent.clockText) && (
@@ -192,6 +196,7 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
             <img
               src={activeLogoSrc}
               alt={channel.canonicalName}
+              referrerPolicy="no-referrer"
               className="h-full w-full object-contain p-1"
               loading="lazy"
               onError={() => setImgError(true)}
@@ -215,7 +220,7 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
             {isLastPlayed && (
               <Badge
                 variant="outline"
-                className="shrink-0 border-primary/40 bg-primary/10 px-1.5 py-0 text-[10px] text-blue-300"
+                className="shrink-0 border-primary/40 bg-primary/10 px-1.5 py-0.5 text-[10px] leading-normal text-blue-300"
               >
                 ล่าสุด
               </Badge>
@@ -252,10 +257,16 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
 
       {/* ── Optional Custom Logo Editor (triggered from ⋯ menu) ── */}
       {editingBanner && (
-        <div className="space-y-2 border-t border-border bg-background/60 px-4 py-3">
+        <div
+          className="space-y-2 border-t border-border bg-background/60 px-4 py-3"
+          onKeyDown={e => {
+            if (e.key === 'Escape') setEditingBanner(false);
+          }}
+        >
           <div className="flex flex-wrap items-center gap-2">
             <Input
               className="h-8 min-w-[160px] flex-1 text-xs"
+              aria-label="URL โลโก้ช่อง"
               placeholder="วาง URL โลโก้ (https://...)"
               value={bannerDraft}
               onChange={e => {
@@ -286,13 +297,19 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
 
       {/* ── Optional Manual Category Editor (triggered from ⋯ menu) ── */}
       {editingCategory && (
-        <div className="space-y-2 border-t border-border bg-background/60 px-4 py-3">
+        <div
+          className="space-y-2 border-t border-border bg-background/60 px-4 py-3"
+          onKeyDown={e => {
+            if (e.key === 'Escape') setEditingCategory(false);
+          }}
+        >
           <div className="flex flex-wrap items-center gap-2">
             <select
               aria-label="เลือกหมวดหมู่ช่อง"
               value={categoryDraft}
               onChange={e => setCategoryDraft(e.target.value)}
               className="h-8 min-w-[150px] flex-1 rounded-md border border-input bg-card px-2.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              autoFocus
             >
               <option value="">อัตโนมัติ ({CATEGORY_LABEL[channel.category] || channel.category})</option>
               {ASSIGNABLE_CATEGORIES.map(cat => (
@@ -313,7 +330,12 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
 
       {/* ── Optional Permanent Hide Confirmation (triggered from ⋯ menu) ── */}
       {confirmingHide && (
-        <div className="space-y-2 border-t border-red-500/25 bg-red-500/10 px-4 py-3">
+        <div
+          className="space-y-2 border-t border-red-500/25 bg-red-500/10 px-4 py-3"
+          onKeyDown={e => {
+            if (e.key === 'Escape') setConfirmingHide(false);
+          }}
+        >
           <p className="text-xs leading-relaxed text-red-200">
             ซ่อนช่อง &ldquo;{channel.canonicalName}&rdquo; ถาวร? ช่องนี้จะไม่กลับมาเมื่อซิงค์ใหม่ (กู้คืนได้ในหน้าตั้งค่า)
           </p>
@@ -352,7 +374,7 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
           onTest={() =>
             onTestId(sidKey(primary), {
               streamUrl: primary.streamUrl ?? undefined,
-              protocol: primary.protocol,
+              protocol: isHLSStream(primary) ? 'hls' : primary.protocol,
               streamKind: isInfohashStream(primary) ? 'infohash' : 'content_id',
               channelKey,
               cidIndex: primaryIdx,
@@ -397,7 +419,7 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
                     onTest={() =>
                       onTestId(sidKey(sid), {
                         streamUrl: sid.streamUrl ?? undefined,
-                        protocol: sid.protocol,
+                        protocol: isHLSStream(sid) ? 'hls' : sid.protocol,
                         streamKind: isInfohashStream(sid) ? 'infohash' : 'content_id',
                         channelKey,
                         cidIndex: idx,

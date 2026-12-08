@@ -1,6 +1,6 @@
 /* ── AddEventDialog (Create & Edit Schedule Event + Channel Linking) ── */
 
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { ChevronDown, X } from 'lucide-react';
 import type { ScheduleEvent, ScheduleLeague, Channel } from '@/types';
 import { getTodayICTDateString } from '@/utils/parser';
@@ -63,8 +63,10 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
   const [formError, setFormError] = useState('');
 
   const isEditing = Boolean(editingEvent);
+  const channelsRef = useRef(channels);
+  channelsRef.current = channels;
 
-  // Sync draft whenever dialog opens
+  // Sync draft whenever dialog opens (channels via ref so background sync/probe never wipes edits)
   useEffect(() => {
     if (!open) return;
     if (editingEvent) {
@@ -81,10 +83,10 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
       setDate(formatDateInputICT(editingEvent.startTime) || getTodayICTDateString());
       const parsedTime = formatTimeICT(editingEvent.startTime);
       setTime(parsedTime !== '--:--' ? parsedTime : '21:00');
-      setDuration(String(Math.max(0.5, computedHours || 2)));
+      setDuration(String(Math.min(24, Math.max(0.5, computedHours || 2))));
       setLinked(
         (editingEvent.linkedChannels || []).filter(k =>
-          Object.prototype.hasOwnProperty.call(channels, k)
+          Object.prototype.hasOwnProperty.call(channelsRef.current, k)
         )
       );
     } else {
@@ -98,7 +100,7 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
     }
     setChSearch('');
     setFormError('');
-  }, [open, editingEvent, channels]);
+  }, [open, editingEvent]);
 
   // Sort channels by Tier & curationScore so top channels surface first
   const sortedChannelKeys = useMemo(() => {
@@ -147,17 +149,27 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
       setFormError('รูปแบบวันที่หรือเวลาไม่ถูกต้อง');
       return;
     }
-    const hours = parseFloat(duration) || 2;
-    const endTime = new Date(startObj.getTime() + hours * 3600000).toISOString();
+    const rawDuration = duration.trim();
+    const parsedHours = rawDuration === '' ? 2 : Number(rawDuration);
+    if (!Number.isFinite(parsedHours) || parsedHours < 0.5 || parsedHours > 24) {
+      setFormError('ระยะเวลาต้องอยู่ระหว่าง 0.5 ถึง 24 ชั่วโมง');
+      return;
+    }
+    const nextStartIso = startObj.toISOString();
+    const endTime = new Date(startObj.getTime() + parsedHours * 3600000).toISOString();
 
     if (editingEvent && onUpdate) {
+      const timeChanged =
+        nextStartIso !== editingEvent.startTime || endTime !== editingEvent.endTime;
       onUpdate({
         ...editingEvent,
         title: title.trim(),
         competition: competition.trim(),
         league: league || undefined,
-        startTime: startObj.toISOString(),
+        startTime: nextStartIso,
         endTime,
+        status: timeChanged ? undefined : editingEvent.status,
+        clockText: timeChanged ? undefined : editingEvent.clockText,
         linkedChannels: linked,
         origin: 'manual',
       });
@@ -169,7 +181,7 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
       title: title.trim(),
       competition: competition.trim(),
       ...(league ? { league } : {}),
-      startTime: startObj.toISOString(),
+      startTime: nextStartIso,
       endTime,
       linkedChannels: linked,
       source: 'manual',
@@ -187,7 +199,7 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
           <DialogDescription>เวลาทั้งหมดบันทึกตามเวลาประเทศไทย (ICT +7)</DialogDescription>
         </DialogHeader>
 
-        <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
+        <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
           <div className="space-y-4 overflow-y-auto px-5 py-4">
             <div className="space-y-1.5">
               <Label htmlFor="ev-title">ชื่อรายการ *</Label>
@@ -249,9 +261,13 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
                   id="ev-dur"
                   type="number"
                   min="0.5"
+                  max="24"
                   step="0.5"
                   value={duration}
-                  onChange={e => setDuration(e.target.value)}
+                  onChange={e => {
+                    setDuration(e.target.value);
+                    if (formError) setFormError('');
+                  }}
                 />
               </div>
             </div>
@@ -272,7 +288,7 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
                         key={key}
                         className="inline-flex max-w-full items-center gap-1 rounded-md border border-primary/35 bg-primary/10 px-2 py-0.5 text-xs text-foreground"
                       >
-                        <span className="max-w-[140px] truncate">{ch.canonicalName}</span>
+                        <span className="max-w-[140px] truncate py-0.5 leading-normal">{ch.canonicalName}</span>
                         <button
                           type="button"
                           onClick={() => setLinked(prev => prev.filter(k => k !== key))}
