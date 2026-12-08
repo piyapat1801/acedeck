@@ -14,7 +14,7 @@ import {
   DropdownMenuItem,
 } from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
-import { formatDateGroupICT } from './schedule/timeFormat';
+import { formatDateGroupICT, formatTimeICT } from './schedule/timeFormat';
 import { EventRow } from './schedule/EventRow';
 import { AddEventDialog } from './schedule/AddEventDialog';
 import { PasteMatchlistDialog } from './schedule/PasteMatchlistDialog';
@@ -25,14 +25,16 @@ interface SchedulePanelProps {
   engineOnline: boolean;
   syncingSchedule: boolean;
   nowMs?: number;
+  lastScheduleSyncAt?: string | null;
   showTimezoneInHeader?: boolean;
+  nestedBackCloseRef?: React.MutableRefObject<(() => boolean) | null>;
   onCloseSheet?: () => void;
   onSyncSchedule: () => void;
   onAddEvent: (event: ScheduleEvent) => void;
   onUpdateEvent: (event: ScheduleEvent) => void;
   onRemoveEvent: (id: string) => void;
   onBulkAddEvents: (events: ScheduleEvent[]) => void;
-  onPlayChannel: (channelKey: string) => void;
+  onPlayChannel: (channelKey: string) => Promise<boolean | void> | void;
   onDiscoverQuery?: (query: string) => void;
 }
 
@@ -59,7 +61,9 @@ export const SchedulePanel: React.NamedExoticComponent<SchedulePanelProps> = Rea
     engineOnline,
     syncingSchedule,
     nowMs: externalNowMs,
+    lastScheduleSyncAt,
     showTimezoneInHeader = false,
+    nestedBackCloseRef,
     onCloseSheet,
     onSyncSchedule,
     onAddEvent,
@@ -82,6 +86,31 @@ export const SchedulePanel: React.NamedExoticComponent<SchedulePanelProps> = Rea
     }, [externalNowMs]);
 
     const nowMs = externalNowMs ?? fallbackNowMs;
+
+  useEffect(() => {
+    if (!nestedBackCloseRef) return;
+    if (!showAddForm && !showPaste) {
+      return;
+    }
+    const handler = () => {
+      if (showAddForm) {
+        setShowAddForm(false);
+        setEditingEvent(null);
+        return true;
+      }
+      if (showPaste) {
+        setShowPaste(false);
+        return true;
+      }
+      return false;
+    };
+    nestedBackCloseRef.current = handler;
+    return () => {
+      if (nestedBackCloseRef.current === handler) {
+        nestedBackCloseRef.current = null;
+      }
+    };
+  }, [nestedBackCloseRef, showAddForm, showPaste]);
 
   const sorted = useMemo(() => {
     const filtered =
@@ -176,7 +205,11 @@ export const SchedulePanel: React.NamedExoticComponent<SchedulePanelProps> = Rea
             onClick={onSyncSchedule}
             disabled={syncingSchedule}
             aria-label="ซิงค์ตารางแข่ง"
-            title="ซิงค์ตารางแข่ง (7 วัน)"
+            title={
+              lastScheduleSyncAt
+                ? `ซิงค์ตารางแข่ง (อัปเดตล่าสุด ${formatTimeICT(lastScheduleSyncAt)} ICT)`
+                : 'ซิงค์ตารางแข่ง (7 วัน)'
+            }
           >
             <RefreshCw className={cn('h-3.5 w-3.5', syncingSchedule && 'animate-spin')} />
           </Button>
@@ -214,7 +247,7 @@ export const SchedulePanel: React.NamedExoticComponent<SchedulePanelProps> = Rea
       </div>
 
       {/* ── League Filter Bar (Active leagues first, 0-count leagues softened) ── */}
-      <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border px-3 py-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border px-3 py-2">
         {orderedLeagues.map(f => {
           const active = leagueFilter === f.key;
           const count = leagueCounts[f.key] || 0;

@@ -166,7 +166,12 @@ async function main() {
   const child = spawn('npx', ['concurrently', '-n', 'server,client', '-c', 'blue,green',
     'node server/index.mjs', 'npx vite'], {
     cwd: PROJECT_ROOT,
-    env: { ...process.env, ACEDECK_DATA_DIR: tempDataDir },
+    env: {
+      ...process.env,
+      ACEDECK_DATA_DIR: tempDataDir,
+      ACEDECK_DISABLE_BG_SYNC: '1',
+      ACEDECK_LOCAL_SOURCES_PATH: join(tempDataDir, 'sources.local.json'),
+    },
     stdio: 'inherit',
     shell: true,
   });

@@ -5,7 +5,7 @@ import cors from 'cors';
 const ALLOWED_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:[1-9]\d{0,4})?$/i;
 const ALLOWED_HOST_RE = /^(localhost|127\.0\.0\.1|\[::1\])(?::([1-9]\d{0,4}))?$/i;
 const MUTATING_POST_RE =
-  /^\/api\/(store(\/curate)?|probe|discover|engine\/play|sources\/sync-all|sources\/sync\/[^/]+|schedule\/sync)\/?$/;
+  /^\/api\/(store(\/curate)?|probe|discover|engine\/(play|settings)|sources\/sync-(all|local)|sources\/sync\/[^/]+|schedule\/sync|channels\/[^/]+\/find-backups)\/?$/i;
 
 /**
  * Validate HTTP Host header to prevent DNS rebinding attacks against the localhost API.

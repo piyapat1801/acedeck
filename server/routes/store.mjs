@@ -1,10 +1,10 @@
 // ── AceDeck Server — Store, Curate & Presets Routes ──
 
 import { Router } from 'express';
-import { curateChannelMap } from '../../shared/channel-rules.mjs';
+import { curateChannelMap, rankStreamIds } from '../../shared/channel-rules.mjs';
 import { asyncHandler } from '../middleware/security.mjs';
 import { linkEventsToChannels } from '../schedule-fetcher.mjs';
-import { loadPresets, loadStore, saveStore, withStoreLock } from '../store.mjs';
+import { CURRENT_STORE_VERSION, loadPresets, loadStore, saveStore, withStoreLock } from '../store.mjs';
 import {
   sanitizeChannelsMap,
   sanitizeHiddenChannels,
@@ -13,7 +13,7 @@ import {
 
 export const storeRouter = Router();
 
-// Get full store (serialized via store lock so first-boot / v1 migration writes cannot race)
+// Get full store (serialized via store lock so first-boot / migration writes cannot race)
 storeRouter.get('/api/store', asyncHandler(async (req, res) => {
   const store = await withStoreLock(() => loadStore());
   res.json(store);
@@ -27,11 +27,14 @@ storeRouter.post('/api/store', asyncHandler(async (req, res) => {
   }
   await withStoreLock(() => {
     saveStore({
-      storeVersion: 2,
+      storeVersion: CURRENT_STORE_VERSION,
       settings: req.body.settings,
       sources: req.body.sources,
       channels: sanitizeChannelsMap(req.body.channels),
       schedule: req.body.schedule,
+      ...(typeof req.body.lastScheduleSyncAt === 'string' && req.body.lastScheduleSyncAt
+        ? { lastScheduleSyncAt: req.body.lastScheduleSyncAt }
+        : {}),
       hiddenChannels: sanitizeHiddenChannels(req.body.hiddenChannels),
     });
   });
@@ -49,6 +52,11 @@ storeRouter.post('/api/store/curate', asyncHandler(async (req, res) => {
   const result = await withStoreLock(() => {
     const store = loadStore();
     const { channels, stats } = curateChannelMap(store.channels, { purgeJunk });
+    for (const ch of Object.values(channels)) {
+      if (Array.isArray(ch.ids) && ch.ids.length > 0) {
+        ch.ids = rankStreamIds(ch.ids);
+      }
+    }
     store.channels = channels;
     if (Array.isArray(store.schedule) && store.schedule.length > 0) {
       store.schedule = linkEventsToChannels(store.schedule, store.channels);

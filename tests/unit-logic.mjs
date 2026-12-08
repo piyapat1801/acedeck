@@ -4,6 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { createServer } from 'node:http';
 import { readdirSync, writeFileSync, unlinkSync } from 'node:fs';
 import { Readable } from 'node:stream';
 import { join, dirname } from 'node:path';
@@ -13,9 +14,16 @@ import esbuild from 'esbuild';
 import {
   normalizeChannelName,
   generateChannelKey,
+  getSearchAliases,
   categorizeChannel,
   curateChannel,
   curateChannelMap,
+  rankStreamIds,
+  isValidStreamEntry,
+  isEventTitledChannel,
+  isUltraHdQualityTag,
+  isHighFrameRateTag,
+  isUltraHdStream,
 } from '../shared/channel-rules.mjs';
 import {
   parseM3UText,
@@ -23,17 +31,20 @@ import {
   extractFromJSON,
   buildKeywordQueryUrl,
   fetchAllSources,
+  fetchSafeExternal,
 } from '../server/aggregator.mjs';
-import { fetchAllSchedules, linkEventsToChannels } from '../server/schedule-fetcher.mjs';
+import { fetchAllSchedules, linkEventsToChannels, mergeSyncedSchedule } from '../server/schedule-fetcher.mjs';
 import { calculateScore, createProber, probeStream, probeHLSUrl } from '../server/prober.mjs';
 import { clearStoreCache, loadPresets } from '../server/store.mjs';
 import { createDiscoverRouter } from '../server/routes/discover.mjs';
-import { createSourcesRouter } from '../server/routes/sources.mjs';
+import { createSourcesRouter, evaluateBackgroundSyncDue } from '../server/routes/sources.mjs';
 import { createScheduleRouter } from '../server/routes/schedule.mjs';
 import { createEngineRouter } from '../server/routes/engine.mjs';
 import {
   mergeExtracted,
   crossPollinateLogos,
+  pruneDeadStreams,
+  reconcileAndMergeChannels,
   validateStorePayload,
   isValidHttpUrl,
   isAllowedEngineHost,
@@ -44,15 +55,22 @@ import {
   loadStore,
   saveStore,
   withStoreLock,
+  CURRENT_STORE_VERSION,
   app,
 } from '../server/index.mjs';
-import { buildEngineUrl, isAllowedEngineUrl } from '../server/validation.mjs';
+import { buildEngineUrl, isAllowedEngineUrl, resolveEngineCallbackUrl } from '../server/validation.mjs';
 import { createFetchHelpers } from '../server/fetch-polyfill.mjs';
 import {
   isAllowedHostHeader,
   originAndCsrfGuard,
   errorHandler,
 } from '../server/middleware/security.mjs';
+import {
+  buildSelectorRegex,
+  extractByLocalConfig,
+  loadLocalSourcesConfig,
+  fetchLocalConfiguredSources,
+} from '../server/local-sources.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = join(__dirname, '..');
@@ -99,6 +117,28 @@ async function asyncTest(name, fn) {
   }
 }
 
+const testAsync = asyncTest;
+
+async function withMockHttpServer(handler, fn) {
+  const sockets = new Set();
+  const server = createServer(handler);
+  server.on('connection', socket => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  try {
+    await fn(baseUrl);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise(resolve => server.close(resolve));
+  }
+}
 async function main() {
   console.log('\n── AceDeck Unit Logic Tests ──\n');
 
@@ -194,13 +234,16 @@ async function main() {
       schedule: [],
     };
     const migrated = migrateStoreIfNeeded(legacy, null);
-    assert.equal(migrated.storeVersion, 2);
+    assert.equal(migrated.storeVersion, CURRENT_STORE_VERSION);
     assert.equal(Object.prototype.hasOwnProperty.call(migrated.channels, ''), false);
     assert.equal(migrated.channels['ufc-old'].category, 'combat');
     assert.equal(migrated.channels['manual-pinned'].category, 'thai');
     assert.ok(migrated.sources.some(s => s.id === 'custom-1'));
     assert.equal(migrated.sources.some(s => s.id === 'preset-acestream-api-sport'), false);
     assert.ok(migrated.sources.some(s => s.id === 'preset-acestream-api-combat'));
+    assert.ok(migrated.sources.some(s => s.id === 'preset-acestream-api-f1-uhd'));
+    assert.ok(migrated.sources.some(s => s.id === 'preset-search-ace-f1-uhd'));
+    assert.ok(migrated.sources.some(s => s.id === 'preset-community-pinovski-sports'));
   });
 
   // ── P1-13: Curation & Categorizer regex fixes ──
@@ -824,7 +867,7 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
     let reads = 0;
     let backupCalls = 0;
     const validJson = JSON.stringify({
-      storeVersion: 2,
+      storeVersion: CURRENT_STORE_VERSION,
       settings: { engineHost: '127.0.0.1', enginePort: 6878, probeDurationSec: 10, autoPromote: true },
       sources: [],
       channels: { keep: { canonicalName: 'Keep Me', ids: [] } },
@@ -1419,7 +1462,7 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
       '{"settings":{"engineHost":"127.0.0.1","enginePort":6878},"sources":[],"channels":{"__proto__":{"canonicalName":"x","ids":[]}},"schedule":[]}'
     );
     assert.equal(protoStore.status, 400);
-    assert.equal(JSON.parse(protoStore.body).error, 'Invalid channel key');
+    assert.match(JSON.parse(protoStore.body).error, /reserved prototype key.*__proto__|Invalid channel/i);
 
     const badProbeOrigin = await invokeApp(
       'POST',
@@ -1524,7 +1567,7 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
     clearStoreCache();
     try {
       const initial = {
-        storeVersion: 2,
+        storeVersion: CURRENT_STORE_VERSION,
         settings: { engineHost: '127.0.0.1', enginePort: 6878, probeDurationSec: 10, autoPromote: true },
         sources: [],
         channels: {},
@@ -1606,13 +1649,17 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
     assert.equal(deadWithPeers.rating, 'dead');
     assert.ok(deadWithPeers.score < 30, `expected score < 30, got ${deadWithPeers.score}`);
 
-    // 2. Pre-aborted AbortSignal returns 'aborted' immediately
+    // 2. Pre-aborted AbortSignal rejects with AbortError immediately
     const preAborted = new AbortController();
     preAborted.abort();
-    const abortedAce = await probeStream('a'.repeat(40), 'http://127.0.0.1:6878', 5, 'content_id', preAborted.signal);
-    assert.equal(abortedAce.finalStatus, 'aborted');
-    const abortedHls = await probeHLSUrl('https://example.com/live.m3u8', preAborted.signal);
-    assert.equal(abortedHls.finalStatus, 'aborted');
+    await assert.rejects(
+      () => probeStream('a'.repeat(40), 'http://127.0.0.1:6878', 5, 'content_id', preAborted.signal),
+      err => err && err.name === 'AbortError'
+    );
+    await assert.rejects(
+      () => probeHLSUrl('https://example.com/live.m3u8', preAborted.signal),
+      err => err && err.name === 'AbortError'
+    );
 
     // 3. In-memory mock engine verifying:
     //    (a) command_url teardown when stat_url is rejected/missing
@@ -1721,9 +1768,11 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
     const abortCtrl = new AbortController();
     setTimeout(() => abortCtrl.abort(), 80);
     const tAbort = Date.now();
-    const abortRes = await mockProber.probeStream('f'.repeat(40), engineOrigin, 10, 'content_id', abortCtrl.signal);
+    await assert.rejects(
+      () => mockProber.probeStream('f'.repeat(40), engineOrigin, 10, 'content_id', abortCtrl.signal),
+      err => err && err.name === 'AbortError'
+    );
     assert.ok(Date.now() - tAbort < 1500, 'abort must interrupt 1000ms poll sleep promptly');
-    assert.equal(abortRes.finalStatus, 'aborted', 'mid-poll abort must return aborted finalStatus');
     assert.ok(stops.some(s => s === '/cmd/prebuf?method=stop'), 'teardown must still fire after client abort');
   });
 
@@ -1784,7 +1833,7 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
 
     const single = m3u.buildSingleChannelM3U('Sky\r\n#EXTINF:-1,Injected', sid, { engineHost: '127.0.0.1', enginePort: 6878 });
     const lines = single.trim().split('\n');
-    assert.equal(lines.length, 3, 'CRLF in title must not inject extra M3U lines');
+    assert.equal(lines.length, 4, 'CRLF in title must not inject extra M3U lines (EXTM3U + EXTINF + EXTVLCOPT + URL)');
     assert.equal(lines[1], '#EXTINF:-1,Sky #EXTINF:-1,Injected');
 
     // Invalid HLS URL with whitespace/CRLF rejected
@@ -1893,7 +1942,7 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
         tmpV1Path
       );
       const loaded = loadStore(tmpV1Path);
-      assert.equal(loaded.storeVersion, 2);
+      assert.equal(loaded.storeVersion, CURRENT_STORE_VERSION);
       assert.equal(Object.prototype.hasOwnProperty.call(loaded.channels, ''), false);
       assert.ok(Object.keys(loaded.channels).length === 1);
     } finally {
@@ -2193,6 +2242,1469 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
     assert.ok(nbaFeed);
     assert.equal(nbaFeed.status, 'error');
     assert.equal(nbaFeed.error, 'HTTP 503', 'second URL 503 must not be masked by first URL timeout');
+  });
+
+  // ── Source Discovery, Deep Pooling, Strict HD Probing, Auto-Prune & VLC Cache Tests ──
+  test('Deep Normalization & Alias Pooling: strips distributor spam, extracts regions, unifies equivalents', () => {
+    const n1 = normalizeChannelName('⚽ DAZN LaLiga · 720p ** · Enlace 3');
+    assert.equal(n1.canonical, 'DAZN LaLiga');
+    assert.deepEqual(n1.tags, ['720P']);
+
+    const n2 = normalizeChannelName('BeIN Sports 1 [BE] --> New Loop');
+    assert.equal(n2.canonical, 'beIN SPORTS 1');
+    assert.deepEqual(n2.regions, ['BE']);
+
+    const n3 = normalizeChannelName('DAZN F1  dc14 - E');
+    assert.equal(n3.canonical, 'DAZN F1');
+
+    const n4 = normalizeChannelName('DAZN F1 Shickat | shickat.online (VPN) | https://ipfs.io/ipns/abc');
+    assert.equal(n4.canonical, 'DAZN F1');
+
+    const n5 = normalizeChannelName('BT Sport 1 [UK] --> New Loop');
+    assert.equal(n5.canonical, 'TNT Sports 1');
+    assert.deepEqual(n5.regions, ['UK']);
+
+    const n6 = normalizeChannelName('Sky Sport F1 (Italy)');
+    const n7 = normalizeChannelName('Sky Sports F1 HD [UK]');
+    assert.equal(n6.canonical, 'Sky Sports F1');
+    assert.equal(n7.canonical, 'Sky Sports F1');
+    assert.deepEqual(n6.regions, ['IT']);
+    assert.deepEqual(n7.regions, ['UK']);
+
+    const n8 = normalizeChannelName('M+ LaLiga · 1080p ** · Enlace 1');
+    assert.equal(n8.canonical, 'Movistar LaLiga');
+    assert.deepEqual(n8.tags, ['1080P']);
+
+    const n9 = normalizeChannelName('like Gecko) Chrome/156.0.0.0 Safari/537.36" group-title="Sports",DAZN 1 Germany');
+    assert.equal(n9.canonical, 'DAZN 1');
+    assert.deepEqual(n9.regions, ['DE']);
+
+    // Protected brands must NOT lose their official region word
+    assert.equal(normalizeChannelName('Al Jazeera English').canonical, 'Al Jazeera English');
+    assert.equal(normalizeChannelName('USA Network HD').canonical, 'USA Network');
+
+    // Aliases for backup finder
+    const aliases = getSearchAliases('TNT Sports 1');
+    assert.ok(aliases.includes('BT Sport 1'));
+  });
+
+  test('HTML Extractor: extracts real channel names from search-ace.stream & acestreamid.com markup', () => {
+    const cid1 = 'eab7aeef0218ce8b0752e596e4792b69eda4df5e';
+    const cid2 = '016d48fb89bb9505ab3f883db1bfb3a7c0a3eccc';
+    const searchAceHtml = `
+      <tr title="Sky Sports Main Event [UK]">
+        <td class="stream-name px-3 py-4 border-b border-gray-500">Sky Sports Main Event [UK]</td>
+        <td class="content-id-cell px-3 py-4 border-b border-gray-500">
+          <div class="content-actions">
+            <a title="Play channel" href="acestream://${cid1}" target="_blank" class="action_icon"><i></i></a>
+          </div>
+        </td>
+      </tr>`;
+    const items1 = extractFromHTMLText(searchAceHtml);
+    assert.equal(items1.length, 1);
+    assert.equal(items1[0].name, 'Sky Sports Main Event [UK]');
+
+    const aceIdHtml = `
+      <li class="collection-item acestreamidID">
+        <div class="row">
+          <div class="col m3 s12 col_title">
+            <a class="font-small grey-text truncate content" title="Sport TV 1" href="/channel/sport-tv-1">
+              Sport TV 1
+            </a>
+          </div>
+          <div class="col m7 s12 col_id">
+            <div class="content wrap">
+              <a href="acestream://${cid2}"><i class="fa"></i></a>
+            </div>
+          </div>
+        </div>
+      </li>`;
+    const items2 = extractFromHTMLText(aceIdHtml);
+    assert.equal(items2.length, 1);
+    assert.equal(items2[0].name, 'Sport TV 1');
+  });
+
+  test('rankStreamIds: pinned first, smooth > untested > unstable > dead, EN/UK/TH tie-breaker', () => {
+    const ranked = rankStreamIds([
+      { cid: '1'.repeat(40), originalName: 'Sky F1 [TR]', regionTags: ['TR'], qualityTags: ['HD'], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: { score: 85, rating: 'smooth' } },
+      { cid: '2'.repeat(40), originalName: 'Sky F1 [UK]', regionTags: ['UK'], qualityTags: ['FHD'], sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: { score: 82, rating: 'smooth' } },
+      { cid: '3'.repeat(40), originalName: 'Sky F1 Dead', regionTags: ['UK'], qualityTags: [], sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: { score: 0, rating: 'dead' } },
+    ]);
+    // 82 + 8 (UK bonus) = 90 > 85 (TR)
+    assert.equal(ranked[0].cid, '2'.repeat(40));
+    assert.equal(ranked[0].isPrimary, true);
+    assert.equal(ranked[1].cid, '1'.repeat(40));
+    assert.equal(ranked[2].cid, '3'.repeat(40));
+
+    // Untested ACE 1080P must rank above untested flaky HLS US 576P
+    const hybridRanked = rankStreamIds([
+      { cid: '', streamUrl: 'https://example.com/bein.m3u8', protocol: 'hls', originalName: 'beIN Sports USA (576p)', regionTags: ['US'], qualityTags: ['576P'], sources: ['iptv'], isPrimary: true, isPinned: false, lastProbe: null },
+      { cid: '4'.repeat(40), protocol: 'acestream', originalName: 'beIN SPORTS 1080p', regionTags: [], qualityTags: ['1080P'], sources: ['ace'], isPrimary: false, isPinned: false, lastProbe: null },
+    ]);
+    assert.equal(hybridRanked[0].cid, '4'.repeat(40));
+    assert.equal(hybridRanked[0].isPrimary, true);
+  });
+
+  test('Strict HD Prober Guardrails: 150 KB/s or repeated rebuffers cannot score smooth', () => {
+    const slowStream = calculateScore(
+      [
+        { status: 'dl', speed_down: 150, peers: 3 },
+        { status: 'dl', speed_down: 160, peers: 3 },
+        { status: 'dl', speed_down: 140, peers: 3 },
+      ],
+      1800
+    );
+    assert.notEqual(slowStream.rating, 'smooth');
+
+    const hdStream = calculateScore(
+      [
+        { status: 'dl', speed_down: 750, peers: 30 },
+        { status: 'dl', speed_down: 820, peers: 32 },
+        { status: 'dl', speed_down: 780, peers: 35 },
+      ],
+      1500
+    );
+    assert.equal(hdStream.rating, 'smooth');
+    assert.ok(hdStream.score >= 85);
+  });
+
+  test('pruneDeadStreams & reconcileAndMergeChannels: prunes missing dead streams safely & merges fragments', () => {
+    const channels = {
+      'sky-sport-f1': {
+        canonicalName: 'Sky Sport F1',
+        category: 'f1',
+        favorite: false,
+        manualCategory: null,
+        ids: [{ cid: 'a'.repeat(40), originalName: 'Sky Sport F1 [DE]', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, failCount: 2, lastProbe: { score: 0, rating: 'dead' } }],
+      },
+      'sky-sports-f1': {
+        canonicalName: 'Sky Sports F1',
+        category: 'f1',
+        favorite: true,
+        manualCategory: null,
+        ids: [{ cid: 'b'.repeat(40), originalName: 'Sky Sports F1 [UK]', qualityTags: ['FHD'], sources: ['s1'], isPrimary: true, isPinned: false, failCount: 0, lastProbe: { score: 90, rating: 'smooth' } }],
+      },
+    };
+    const { channels: reconciled, keyRemap } = reconcileAndMergeChannels(channels);
+    assert.equal(Object.keys(reconciled).length, 1);
+    assert.equal(reconciled['sky-sports-f1'].ids.length, 2);
+    assert.equal(reconciled['sky-sports-f1'].favorite, true);
+    assert.equal(keyRemap['sky-sport-f1'], 'sky-sports-f1');
+
+    // Prune missing dead CID 'a' while keeping live CID 'b'
+    const pruned = pruneDeadStreams(reconciled, [{ cid: 'b'.repeat(40), sourceId: 's1' }], ['s1']);
+    assert.equal(pruned.prunedStreams, 1);
+    assert.equal(reconciled['sky-sports-f1'].ids.length, 1);
+    assert.equal(reconciled['sky-sports-f1'].ids[0].cid, 'b'.repeat(40));
+  });
+
+  test('VLC network-caching M3U option & reducer failCount tracking', () => {
+    const m3uText = m3u.buildSingleChannelM3U(
+      'Sky Sports F1',
+      { cid: 'a'.repeat(40), protocol: 'acestream', originalName: 'Sky Sports F1', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null },
+      { engineHost: '127.0.0.1', enginePort: 6878, vlcNetworkCachingMs: 8000 }
+    );
+    assert.ok(m3uText.includes('#EXTVLCOPT:network-caching=8000'));
+
+    let st = reducerMod.storeReducer(reducerMod.defaultState, {
+      type: 'SET_CHANNELS',
+      channels: {
+        sky: {
+          canonicalName: 'Sky Sports F1',
+          category: 'f1',
+          favorite: false,
+          manualCategory: null,
+          ids: [{ cid: 'a'.repeat(40), originalName: 'Sky F1', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null }],
+        },
+      },
+    });
+    st = reducerMod.storeReducer(st, { type: 'RECORD_PLAY_FAILURE', channelKey: 'sky', cidIndex: 0, reason: 'no_peers' });
+    assert.equal(st.store.channels.sky.ids[0].failCount, 1);
+    assert.equal(st.store.channels.sky.ids[0].lastProbe.rating, 'dead');
+  });
+
+  test('Playback Audit: isValidStreamEntry & rankStreamIds filter empty StreamID shells', () => {
+    assert.equal(isValidStreamEntry({ cid: 'a'.repeat(40) }), true);
+    assert.equal(isValidStreamEntry({ cid: '', streamUrl: 'https://live.example.com/ok.m3u8', protocol: 'hls' }), true);
+    assert.equal(isValidStreamEntry({ cid: '', streamUrl: 'http://live.example.com/ok.m3u8' }), true);
+    assert.equal(isValidStreamEntry({ cid: '', streamUrl: undefined }), false);
+    assert.equal(isValidStreamEntry({ cid: '   ', streamUrl: '' }), false);
+    assert.equal(isValidStreamEntry({ cid: '', streamUrl: 'javascript:alert(1)' }), false);
+    assert.equal(isValidStreamEntry(null), false);
+
+    const ranked = rankStreamIds([
+      { cid: '', streamUrl: undefined, originalName: 'Broken Shell', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null },
+      { cid: '', streamUrl: 'https://live.example.com/ok.m3u8', protocol: 'hls', originalName: 'Valid HLS', qualityTags: ['720P'], sources: ['iptv'], isPrimary: false, isPinned: false, lastProbe: null },
+      { cid: 'b'.repeat(40), protocol: 'acestream', originalName: 'Valid Ace', qualityTags: ['HD'], sources: ['ace'], isPrimary: false, isPinned: false, lastProbe: null },
+    ]);
+    assert.equal(ranked.length, 2);
+    assert.equal(ranked[0].cid, 'b'.repeat(40));
+    assert.equal(ranked[0].isPrimary, true);
+    assert.equal(ranked[1].streamUrl, 'https://live.example.com/ok.m3u8');
+    assert.equal(ranked[1].isPrimary, false);
+
+    // All-invalid input returns []
+    assert.deepEqual(
+      rankStreamIds([{ cid: '', streamUrl: undefined }, { cid: '  ', streamUrl: '' }]),
+      []
+    );
+  });
+
+  test('Playback Audit: storeReducer UPDATE_STREAM_KIND updates immutably and guards bad indices', () => {
+    const ch = {
+      canonicalName: 'TNT Sports 3',
+      category: 'football',
+      favorite: false,
+      manualCategory: null,
+      ids: [
+        { cid: 'a'.repeat(40), protocol: 'acestream', streamKind: 'content_id', originalName: 'TNT 3 A', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null },
+        { cid: 'b'.repeat(40), protocol: 'acestream', streamKind: 'content_id', originalName: 'TNT 3 B', qualityTags: [], sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: null },
+      ],
+    };
+    const s0 = reducerMod.storeReducer(reducerMod.defaultState, {
+      type: 'SET_CHANNELS',
+      channels: { 'tnt-sports-3': ch },
+    });
+    const s1 = reducerMod.storeReducer(s0, {
+      type: 'UPDATE_STREAM_KIND',
+      channelKey: 'tnt-sports-3',
+      cidIndex: 1,
+      streamKind: 'infohash',
+    });
+    assert.equal(s0.store.channels['tnt-sports-3'].ids[1].streamKind, 'content_id');
+    assert.equal(s1.store.channels['tnt-sports-3'].ids[1].streamKind, 'infohash');
+    assert.equal(s1.store.channels['tnt-sports-3'].ids[0].streamKind, 'content_id');
+
+    // Out-of-bounds or missing channel returns same state safely
+    assert.equal(
+      reducerMod.storeReducer(s1, { type: 'UPDATE_STREAM_KIND', channelKey: 'missing', cidIndex: 0, streamKind: 'infohash' }),
+      s1
+    );
+    assert.equal(
+      reducerMod.storeReducer(s1, { type: 'UPDATE_STREAM_KIND', channelKey: 'tnt-sports-3', cidIndex: 99, streamKind: 'infohash' }),
+      s1
+    );
+  });
+
+  test('Playback Audit: buildStreamUrl returns empty string for invalid/empty Ace entries', () => {
+    const settings = { engineHost: '127.0.0.1', enginePort: 6878 };
+    assert.equal(
+      m3u.buildStreamUrl(
+        { cid: '', protocol: 'acestream', originalName: 'Broken', qualityTags: [], sources: [], isPrimary: true, isPinned: false, lastProbe: null },
+        settings
+      ),
+      ''
+    );
+    assert.equal(
+      m3u.buildStreamUrl(
+        { cid: '', streamUrl: 'https://live.example.com/ok.m3u8', protocol: 'hls', originalName: 'HLS', qualityTags: [], sources: [], isPrimary: true, isPinned: false, lastProbe: null },
+        settings
+      ),
+      'https://live.example.com/ok.m3u8'
+    );
+    assert.equal(
+      m3u.buildStreamUrl(
+        { cid: 'c'.repeat(40), protocol: 'acestream', streamKind: 'infohash', originalName: 'Ace IH', qualityTags: [], sources: [], isPrimary: true, isPinned: false, lastProbe: null },
+        settings
+      ),
+      `http://127.0.0.1:6878/ace/getstream?infohash=${'c'.repeat(40)}`
+    );
+  });
+
+  test('Playback Audit: calculateScore handles prebuf byte progress and error ticks accurately', () => {
+    const errorScore = calculateScore(
+      [
+        { status: 'error', speed_down: 0, peers: 0 },
+        { status: 'error', speed_down: 0, peers: 0 },
+      ],
+      null
+    );
+    assert.equal(errorScore.rating, 'dead');
+    assert.equal(errorScore.finalStatus, 'error');
+    assert.ok(errorScore.score <= 29);
+
+    const idlePrebuf = calculateScore(
+      [
+        { status: 'prebuf', speed_down: 0, peers: 0, downloaded: 0 },
+        { status: 'prebuf', speed_down: 0, peers: 0, downloaded: 0 },
+        { status: 'prebuf', speed_down: 0, peers: 0, downloaded: 0 },
+      ],
+      null
+    );
+    assert.equal(idlePrebuf.rating, 'dead');
+    assert.ok(idlePrebuf.score <= 29);
+
+    const activePrebufThenDl = calculateScore(
+      [
+        { status: 'prebuf', speed_down: 0, peers: 0, downloaded: 0 },
+        { status: 'prebuf', speed_down: 280, peers: 4, downloaded: 600000 },
+        { status: 'dl', speed_down: 680, peers: 18, downloaded: 2000000 },
+        { status: 'dl', speed_down: 740, peers: 20, downloaded: 3000000 },
+        { status: 'dl', speed_down: 760, peers: 22, downloaded: 4000000 },
+      ],
+      2500
+    );
+    assert.equal(activePrebufThenDl.rating, 'smooth');
+    assert.ok(activePrebufThenDl.score >= 70);
+  });
+
+  test('M4 Audit: buildSingleChannelM3U sanitizes names and guards empty streams; reducer PIN_PRIMARY & banner updates', () => {
+    const emptyM3u = m3u.buildSingleChannelM3U(
+      'Broken Channel',
+      { cid: '', protocol: 'acestream', originalName: 'Broken', qualityTags: [], sources: [], isPrimary: true, isPinned: false, lastProbe: null },
+      { engineHost: '127.0.0.1', enginePort: 6878 }
+    );
+    assert.equal(emptyM3u, '');
+
+    const sanitizedM3u = m3u.buildSingleChannelM3U(
+      'Sky\r\nSports  ',
+      { cid: 'd'.repeat(40), protocol: 'acestream', originalName: 'Sky', qualityTags: [], sources: [], isPrimary: true, isPinned: false, lastProbe: null },
+      { engineHost: '127.0.0.1', enginePort: 6878, vlcNetworkCachingMs: 5000 }
+    );
+    assert.ok(sanitizedM3u.includes('#EXTINF:-1,Sky Sports\n'));
+
+    const baseCh = {
+      canonicalName: 'beIN SPORTS 1',
+      category: 'bein',
+      favorite: false,
+      manualCategory: null,
+      ids: [
+        { cid: 'a'.repeat(40), protocol: 'acestream', originalName: 'beIN A', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null },
+        { cid: 'b'.repeat(40), protocol: 'acestream', originalName: 'beIN B', qualityTags: [], sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: null },
+      ],
+    };
+    let st = reducerMod.storeReducer(reducerMod.defaultState, {
+      type: 'SET_CHANNELS',
+      channels: { bein1: baseCh },
+    });
+    st = reducerMod.storeReducer(st, { type: 'PIN_PRIMARY', channelKey: 'bein1', cidIndex: 0 });
+    assert.equal(st.store.channels.bein1.ids[0].isPrimary, true);
+    assert.equal(st.store.channels.bein1.ids[0].isPinned, true);
+    assert.equal(st.store.channels.bein1.ids[1].isPinned, false);
+
+    // Toggle pin off on same index
+    st = reducerMod.storeReducer(st, { type: 'PIN_PRIMARY', channelKey: 'bein1', cidIndex: 0 });
+    assert.equal(st.store.channels.bein1.ids[0].isPinned, false);
+
+    st = reducerMod.storeReducer(st, { type: 'UPDATE_CHANNEL_BANNER', channelKey: 'bein1', bannerUrl: 'https://img.example.com/bein.png' });
+    assert.equal(st.store.channels.bein1.bannerUrl, 'https://img.example.com/bein.png');
+    st = reducerMod.storeReducer(st, { type: 'UPDATE_CHANNEL_BANNER', channelKey: 'bein1', bannerUrl: undefined });
+    assert.equal(st.store.channels.bein1.bannerUrl, undefined);
+
+    const prevDuration = st.store.settings.probeDurationSec;
+    const stSettings = reducerMod.storeReducer(st, { type: 'UPDATE_SETTINGS', settings: { probeDurationSec: 14 } });
+    assert.equal(st.store.settings.probeDurationSec, prevDuration);
+    assert.equal(stSettings.store.settings.probeDurationSec, 14);
+  });
+
+  // ── Prober AbortSignal Cancellation & Teardown Regression Tests ──
+  await testAsync('Prober Abort: probeStream aborts immediately with AbortError mid-poll and still sends command_url?method=stop', async () => {
+    let getstreamCalls = 0;
+    let statCalls = 0;
+    let stopCalls = 0;
+    const ac = new AbortController();
+
+    await withMockHttpServer(
+      (req, res) => {
+        const host = req.headers.host || '127.0.0.1';
+        const url = new URL(req.url || '/', `http://${host}`);
+        if (url.pathname === '/ace/getstream') {
+          getstreamCalls++;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              response: {
+                stat_url: `http://${host}/stat/s1`,
+                command_url: `http://${host}/cmd/s1`,
+              },
+            })
+          );
+          return;
+        }
+        if (url.pathname === '/stat/s1') {
+          statCalls++;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ response: { status: 'prebuf', speed_down: 0, peers: 0, downloaded: 0 } }));
+          if (statCalls === 1) {
+            setTimeout(() => ac.abort(), 30);
+          }
+          return;
+        }
+        if (url.pathname === '/cmd/s1' && url.searchParams.get('method') === 'stop') {
+          stopCalls++;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ response: {} }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      },
+      async baseUrl => {
+        const t0 = Date.now();
+        await assert.rejects(
+          () => probeStream('a'.repeat(40), baseUrl, 10, 'content_id', ac.signal),
+          err => err && err.name === 'AbortError'
+        );
+        const elapsedMs = Date.now() - t0;
+        assert.ok(elapsedMs < 1000, `Expected immediate abort, took ${elapsedMs}ms`);
+        assert.equal(getstreamCalls, 1);
+        assert.equal(statCalls, 1);
+        assert.equal(stopCalls, 1);
+      }
+    );
+  });
+
+  await testAsync('Prober Abort: probeHLSUrl aborts immediately with AbortError when signal aborts', async () => {
+    let manifestCalls = 0;
+    let segmentCalls = 0;
+    const ac = new AbortController();
+
+    await withMockHttpServer(
+      (req, res) => {
+        const host = req.headers.host || '127.0.0.1';
+        const url = new URL(req.url || '/', `http://${host}`);
+        if (url.pathname === '/live.m3u8') {
+          manifestCalls++;
+          res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+          res.end('#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg1.ts\n');
+          return;
+        }
+        if (url.pathname === '/seg1.ts') {
+          segmentCalls++;
+          const timer = setTimeout(() => ac.abort(), 30);
+          req.on('close', () => clearTimeout(timer));
+          // Hold segment response open until client aborts
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      },
+      async baseUrl => {
+        const preAborted = new AbortController();
+        preAborted.abort();
+        await assert.rejects(
+          () => probeHLSUrl(`${baseUrl}/live.m3u8`, preAborted.signal),
+          err => err && err.name === 'AbortError'
+        );
+        assert.equal(manifestCalls, 0);
+
+        const t0 = Date.now();
+        await assert.rejects(
+          () => probeHLSUrl(`${baseUrl}/live.m3u8`, ac.signal),
+          err => err && err.name === 'AbortError'
+        );
+        const elapsedMs = Date.now() - t0;
+        assert.ok(elapsedMs < 1000, `Expected immediate HLS abort, took ${elapsedMs}ms`);
+        assert.equal(manifestCalls, 1);
+        assert.equal(segmentCalls, 1);
+      }
+    );
+  });
+
+  test('Schedule Matcher Hardening: prevents cross-sport/substring mismatches, prioritizes flagships, and matches exact event streams', () => {
+    // Event-titled daily streams demote to Tier B so they stay out of S+A permanent TV grid
+    assert.equal(isEventTitledChannel('3h00 Juventus vs Sassuolo 5 DAZN 1'), true);
+    assert.equal(isEventTitledChannel('DAZN 1'), false);
+    assert.equal(curateChannel({ canonicalName: '3h00 Juventus vs Sassuolo 5 DAZN 1', ids: [] }).tier, 'B');
+    assert.equal(curateChannel({ canonicalName: 'DAZN 1', ids: [] }).tier, 'S');
+
+    const channels = {
+      'juve-sassuolo': { canonicalName: '3h00 Juventus vs Sassuolo 5 DAZN 1', category: 'football', tier: 'B', curationScore: 30, ids: [{ cid: '1'.repeat(40), isPrimary: true }] },
+      'che-liv-dazn': { canonicalName: '19h30 CHELSEA vs LIVERPOOL 3 DAZN 1', category: 'football', tier: 'B', curationScore: 35, ids: [{ cid: '2'.repeat(40), isPrimary: true }] },
+      'paramount-ufc': { canonicalName: 'Paramount+ UFC', category: 'combat', tier: 'S', curationScore: 80, ids: [{ cid: '3'.repeat(40), isPrimary: true }] },
+      'cbs-golazo': { canonicalName: 'CBS Sports Golazo Network', category: 'football', tier: 'A', curationScore: 70, ids: [{ cid: '4'.repeat(40), isPrimary: true }] },
+      'nbc-lx-home': { canonicalName: 'NBC LX Home', category: 'international', tier: 'A', curationScore: 60, ids: [{ cid: '5'.repeat(40), isPrimary: true }] },
+      'dazn-laliga': { canonicalName: 'DAZN LaLiga', category: 'football', tier: 'S', curationScore: 100, ids: [{ cid: '6'.repeat(40), isPrimary: true }] },
+      'dazn-baloncesto': { canonicalName: 'DAZN Baloncesto', category: 'sports', tier: 'S', curationScore: 95, ids: [{ cid: '7'.repeat(40), isPrimary: true }] },
+      'dazn-1': { canonicalName: 'DAZN 1', category: 'football', tier: 'S', curationScore: 90, ids: [{ cid: '8'.repeat(40), isPrimary: true }] },
+      'tnt-3': { canonicalName: 'TNT Sports 3', category: 'football', tier: 'S', curationScore: 100, ids: [{ cid: '9'.repeat(40), isPrimary: true, lastProbe: { rating: 'smooth', score: 90 } }] },
+      'tnt-1': { canonicalName: 'TNT Sports 1', category: 'football', tier: 'S', curationScore: 95, ids: [{ cid: 'a'.repeat(40), isPrimary: true }] },
+      'bt-espn': { canonicalName: 'BT Sport / ESPN', category: 'football', tier: 'S', curationScore: 100, ids: [{ cid: 'b'.repeat(40), isPrimary: true }] },
+      'espn': { canonicalName: 'ESPN', category: 'sports', tier: 'A', curationScore: 80, ids: [{ cid: 'c'.repeat(40), isPrimary: true }] },
+      'nba-tv': { canonicalName: 'NBA TV', category: 'sports', tier: 'A', curationScore: 75, ids: [{ cid: 'd'.repeat(40), isPrimary: true }] },
+      'golf-ch': { canonicalName: 'Golf Channel', category: 'sports', tier: 'A', curationScore: 75, ids: [{ cid: 'e'.repeat(40), isPrimary: true }] },
+      'sky-nfl': { canonicalName: 'Sky Sports NFL', category: 'sports', tier: 'A', curationScore: 75, ids: [{ cid: 'f'.repeat(40), isPrimary: true }] },
+      'sky-pl': { canonicalName: 'Sky Sports Premier League', category: 'football', tier: 'S', curationScore: 95, ids: [{ cid: '0'.repeat(40), isPrimary: true }] },
+    };
+
+    const events = [
+      { id: 'auto-nba-1', title: 'Mavericks vs Spurs', league: 'NBA', origin: 'auto', broadcastHints: ['Prime Video', 'DAZN SAS'], linkedChannels: [] },
+      { id: 'auto-seriea-1', title: 'Monza vs Como', league: 'SerieA', origin: 'auto', broadcastHints: ['Paramount+'], linkedChannels: [] },
+      { id: 'auto-nfl-1', title: 'Falcons vs Lions', league: 'NFL', origin: 'auto', broadcastHints: ['CBS'], linkedChannels: [] },
+      { id: 'auto-golf-1', title: 'Hero World Challenge', league: 'Golf', origin: 'auto', broadcastHints: ['NBC', 'Golf Chnl'], linkedChannels: [] },
+      { id: 'auto-bundes-1', title: 'Union Berlin vs Hamburg', league: 'Bundesliga', origin: 'auto', broadcastHints: ['Fandango'], linkedChannels: [] },
+      { id: 'auto-epl-1', title: 'Chelsea vs Liverpool', league: 'EPL', origin: 'auto', broadcastHints: ['Peacock'], linkedChannels: [] },
+      { id: 'auto-epl-2', title: 'Chelsea vs C Palace', league: 'EPL', origin: 'auto', broadcastHints: ['Peacock'], linkedChannels: [] },
+    ];
+
+    const linked = linkEventsToChannels(events, channels);
+    const byId = Object.fromEntries(linked.map(e => [e.id, e]));
+
+    // NBA: never matches Juventus vs Sassuolo or TNT Sports 3 or BT Sport / ESPN
+    assert.equal(byId['auto-nba-1'].linkedChannels.includes('juve-sassuolo'), false);
+    assert.equal(byId['auto-nba-1'].linkedChannels.includes('tnt-3'), false);
+    assert.equal(byId['auto-nba-1'].linkedChannels.includes('bt-espn'), false);
+    assert.ok(byId['auto-nba-1'].linkedChannels.includes('nba-tv'));
+    assert.ok(byId['auto-nba-1'].linkedChannels.includes('espn'));
+    assert.equal(byId['auto-nba-1'].channelMatchQuality, 'suggested');
+    assert.deepEqual(byId['auto-nba-1'].confirmedChannels, []);
+
+    // Serie A: Paramount+ must NEVER match Paramount+ UFC; TNT Sports 1 beats TNT Sports 3; DAZN 1 beats DAZN LaLiga/Baloncesto
+    assert.equal(byId['auto-seriea-1'].linkedChannels.includes('paramount-ufc'), false);
+    assert.equal(byId['auto-seriea-1'].linkedChannels[0], 'tnt-1');
+    assert.ok(byId['auto-seriea-1'].linkedChannels.includes('dazn-1'));
+    assert.equal(byId['auto-seriea-1'].linkedChannels.includes('dazn-baloncesto'), false);
+
+    // NFL: CBS must NEVER match CBS Sports Golazo Network (soccer-only)
+    assert.equal(byId['auto-nfl-1'].linkedChannels.includes('cbs-golazo'), false);
+    assert.ok(byId['auto-nfl-1'].linkedChannels.includes('sky-nfl'));
+
+    // Golf: NBC must NEVER match NBC LX Home; Golf Chnl confirms Golf Channel
+    assert.equal(byId['auto-golf-1'].linkedChannels.includes('nbc-lx-home'), false);
+    assert.deepEqual(byId['auto-golf-1'].confirmedChannels, ['golf-ch']);
+    assert.equal(byId['auto-golf-1'].channelMatchQuality, 'confirmed');
+
+    // Bundesliga: DAZN must match DAZN 1 (NOT DAZN LaLiga or DAZN Baloncesto) and ESPN beats BT Sport / ESPN
+    assert.equal(byId['auto-bundes-1'].linkedChannels.includes('dazn-laliga'), false);
+    assert.equal(byId['auto-bundes-1'].linkedChannels.includes('dazn-baloncesto'), false);
+    assert.ok(byId['auto-bundes-1'].linkedChannels.includes('dazn-1'));
+    assert.ok(byId['auto-bundes-1'].linkedChannels.includes('espn'));
+    assert.equal(byId['auto-bundes-1'].linkedChannels.includes('bt-espn'), false);
+
+    // Exact match-specific stream matches Chelsea vs Liverpool (confirmed), NOT Chelsea vs C Palace
+    assert.deepEqual(byId['auto-epl-1'].confirmedChannels, ['che-liv-dazn']);
+    assert.equal(byId['auto-epl-1'].channelMatchQuality, 'confirmed');
+    assert.equal(byId['auto-epl-2'].linkedChannels.includes('che-liv-dazn'), false);
+    assert.equal(byId['auto-epl-2'].channelMatchQuality, 'suggested');
+    assert.deepEqual(byId['auto-epl-2'].confirmedChannels, []);
+  });
+
+  test('mergeSyncedSchedule preserves manual events and user-edited channel links on auto events while updating scores', () => {
+    const channels = {
+      'sky-pl': { canonicalName: 'Sky Sports Premier League', category: 'football', tier: 'S', curationScore: 95, ids: [{ cid: '1'.repeat(40), isPrimary: true }] },
+      'bein-1': { canonicalName: 'beIN SPORTS 1', category: 'bein', tier: 'S', curationScore: 90, ids: [{ cid: '2'.repeat(40), isPrimary: true }] },
+    };
+    const existing = [
+      { id: 'manual-1', title: 'My Custom Match', startTime: '2026-12-05T14:00:00Z', linkedChannels: ['bein-1'], source: 'manual', origin: 'manual' },
+      { id: 'auto-epl-99', title: 'Chelsea vs Liverpool', league: 'EPL', startTime: '2026-12-05T12:30:00Z', status: 'live', clockText: "18'", linkedChannels: ['bein-1'], manualLinks: true, origin: 'auto', source: 'epg' },
+    ];
+    const freshAuto = [
+      { id: 'auto-epl-99', title: 'Chelsea vs Liverpool', league: 'EPL', startTime: '2026-12-05T12:30:00Z', status: 'finished', scoreText: 'CHE 1 - 2 LIV', clockText: 'FT', broadcastHints: ['Peacock'], linkedChannels: [], origin: 'auto', source: 'epg' },
+    ];
+    const merged = mergeSyncedSchedule(existing, freshAuto, channels);
+    assert.equal(merged.length, 2);
+    const updatedAuto = merged.find(e => e.id === 'auto-epl-99');
+    assert.equal(updatedAuto.status, 'finished');
+    assert.equal(updatedAuto.scoreText, 'CHE 1 - 2 LIV');
+    assert.deepEqual(updatedAuto.linkedChannels, ['bein-1']);
+    assert.deepEqual(updatedAuto.confirmedChannels, ['bein-1']);
+    assert.equal(updatedAuto.manualLinks, true);
+    assert.equal(updatedAuto.channelMatchQuality, 'manual');
+    assert.ok(merged.some(e => e.id === 'manual-1'));
+  });
+
+  test('isEventLive & isEventFinished expire stale live events past endTime+grace and promote stale upcoming events', () => {
+    const now = Date.now();
+    const staleLive = {
+      id: 'auto-epl-stale',
+      title: 'Chelsea vs Liverpool',
+      competition: 'Premier League',
+      startTime: new Date(now - 4 * 3600 * 1000).toISOString(),
+      endTime: new Date(now - 90 * 60 * 1000).toISOString(),
+      status: 'live',
+      clockText: "18'",
+      linkedChannels: [],
+      source: 'epg',
+    };
+    assert.equal(parser.isEventLive(staleLive, now), false);
+    assert.equal(parser.isEventFinished(staleLive, now), true);
+
+    const staleUpcoming = {
+      id: 'auto-epl-started',
+      title: 'Bournemouth vs Hull',
+      competition: 'Premier League',
+      startTime: new Date(now - 15 * 60 * 1000).toISOString(),
+      endTime: new Date(now + 2 * 3600 * 1000).toISOString(),
+      status: 'upcoming',
+      linkedChannels: [],
+      source: 'epg',
+    };
+    assert.equal(parser.isEventLive(staleUpcoming, now), true);
+    assert.equal(parser.isEventFinished(staleUpcoming, now), false);
+  });
+
+  test('F1 4K/HDR & Apple TV F1: tag extraction, 4K-first ranking, Apple TV F1 curation/linking, and UHD filter', () => {
+    // 1. Tag normalization & Ultra-HD detection
+    const normApple = normalizeChannelName('Apple TV+ F1 4K Dolby Vision HDR 60fps H.265 [US]');
+    assert.equal(normApple.canonical, 'Apple TV F1');
+    assert.deepEqual(normApple.regions, ['US']);
+    assert.ok(normApple.tags.includes('4K'));
+    assert.ok(normApple.tags.includes('DV'));
+    assert.ok(normApple.tags.includes('HDR'));
+    assert.ok(normApple.tags.includes('60FPS'));
+    assert.ok(normApple.tags.includes('HEVC'));
+    assert.equal(isUltraHdQualityTag('4K'), true);
+    assert.equal(isUltraHdQualityTag('DV'), true);
+    assert.equal(isUltraHdQualityTag('1080P'), false);
+    assert.equal(isHighFrameRateTag('60FPS'), true);
+    assert.equal(isUltraHdStream({ qualityTags: ['4K', 'HDR'] }), true);
+    assert.equal(isUltraHdStream({ qualityTags: ['1080P'], originalName: 'Sky Sports F1 1080p' }), false);
+
+    // 2. Categorization, curation, and aliases for Apple TV F1 & F1 TV Pro
+    assert.equal(categorizeChannel('Apple TV F1'), 'f1');
+    assert.equal(curateChannel({ canonicalName: 'Apple TV F1', ids: [] }).tier, 'S');
+    assert.equal(normalizeChannelName('F1 TV Pro 2160p HDR10').canonical, 'F1 TV');
+    const normServerPrefix = normalizeChannelName('Server 1: F1TV FHD 1080p/50fps');
+    assert.equal(normServerPrefix.canonical, 'F1 TV');
+    assert.ok(normServerPrefix.tags.includes('1080P'));
+    assert.ok(normServerPrefix.tags.includes('50FPS'));
+    assert.equal(normalizeChannelName('Server 3: BT Sport 1 [UK]').canonical, 'TNT Sports 1');
+    assert.equal(
+      validateStorePayload({
+        settings: { engineHost: '127.0.0.1', enginePort: 6878, autoSyncIntervalHours: 0.5 },
+        sources: [],
+        channels: {},
+        schedule: [],
+      }).ok,
+      true
+    );
+    assert.equal(categorizeChannel('F1 TV'), 'f1');
+    assert.equal(curateChannel({ canonicalName: 'F1 TV', ids: [] }).tier, 'S');
+    assert.ok(getSearchAliases('Apple TV F1').includes('Apple TV'));
+    assert.ok(getSearchAliases('Sky Sports F1').includes('Sky F1'));
+
+    // 3. 4K-first stream ranking (4K beats HD even with higher avail; dead 4K still loses to healthy HD)
+    const rankedF1 = rankStreamIds([
+      { cid: '1'.repeat(40), protocol: 'acestream', originalName: 'DAZN F1 HD', qualityTags: ['HD'], availability: 1, bitrateKbps: 1200, sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null },
+      { cid: '2'.repeat(40), protocol: 'acestream', originalName: 'DAZN F1 4K HDR 60fps', qualityTags: ['4K', 'HDR', '60FPS'], availability: 0.75, bitrateKbps: 9000, sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: null },
+      { cid: '3'.repeat(40), protocol: 'acestream', originalName: 'DAZN F1 4K Dead', qualityTags: ['4K'], availability: 1, sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: { score: 0, rating: 'dead' } },
+    ]);
+    assert.equal(rankedF1[0].cid, '2'.repeat(40));
+    assert.equal(rankedF1[0].isPrimary, true);
+    assert.equal(rankedF1[1].cid, '1'.repeat(40));
+    assert.equal(rankedF1[2].cid, '3'.repeat(40));
+
+    // Smooth 4K beats smooth 720p; UK/US tie-breaks among equal 4K quality
+    const rankedSmooth = rankStreamIds([
+      { cid: '4'.repeat(40), protocol: 'acestream', originalName: 'Sky F1 720p [UK]', regionTags: ['UK'], qualityTags: ['720P'], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: { score: 88, rating: 'smooth' } },
+      { cid: '5'.repeat(40), protocol: 'acestream', originalName: 'Sky F1 4K [DE]', regionTags: ['DE'], qualityTags: ['4K'], sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: { score: 80, rating: 'smooth' } },
+      { cid: '6'.repeat(40), protocol: 'acestream', originalName: 'Sky F1 4K [UK]', regionTags: ['UK'], qualityTags: ['4K'], sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: { score: 80, rating: 'smooth' } },
+    ]);
+    assert.equal(rankedSmooth[0].cid, '6'.repeat(40));
+    assert.equal(rankedSmooth[1].cid, '5'.repeat(40));
+    assert.equal(rankedSmooth[2].cid, '4'.repeat(40));
+
+    // 4. F1 schedule linker matches Apple TV broadcast hint for F1 (and ignores Apple TV for NBA)
+    const schedChannels = {
+      'apple-tv-f1': { canonicalName: 'Apple TV F1', category: 'f1', tier: 'S', curationScore: 95, ids: [{ cid: '7'.repeat(40), qualityTags: ['4K', 'DV'], isPrimary: true }] },
+      'sky-f1': { canonicalName: 'Sky Sports F1', category: 'f1', tier: 'S', curationScore: 90, ids: [{ cid: '8'.repeat(40), qualityTags: ['1080P'], isPrimary: true }] },
+    };
+    const linked = linkEventsToChannels(
+      [
+        { id: 'auto-f1-1', title: 'Abu Dhabi Grand Prix — Race', league: 'F1', origin: 'auto', broadcastHints: ['Apple TV'], linkedChannels: [] },
+        { id: 'auto-nba-2', title: 'Lakers vs Celtics', league: 'NBA', origin: 'auto', broadcastHints: ['Apple TV'], linkedChannels: [] },
+      ],
+      schedChannels
+    );
+    assert.ok(linked[0].confirmedChannels.includes('apple-tv-f1'));
+    assert.equal(linked[0].channelMatchQuality, 'confirmed');
+    assert.equal(linked[1].linkedChannels.includes('apple-tv-f1'), false);
+
+    // 5. channelQuery Ultra-HD filter & count + storeReducer TOGGLE_ULTRA_HD
+    const uhdFiltered = channelQuery.filterChannels(schedChannels, {
+      activeCategory: 'all',
+      curationMode: 'curated',
+      searchQuery: '',
+      filterSmooth: false,
+      filterUltraHd: true,
+      filterHideDead: false,
+    });
+    assert.deepEqual(Object.keys(uhdFiltered), ['apple-tv-f1']);
+    assert.equal(channelQuery.countUltraHdChannels(schedChannels, 'curated'), 1);
+
+    let st = reducerMod.storeReducer(reducerMod.defaultState, { type: 'TOGGLE_ULTRA_HD' });
+    assert.equal(st.filterUltraHd, true);
+    st = reducerMod.storeReducer(st, { type: 'SET_SOURCE_FILTER', sourceId: 'local-custom-1' });
+    assert.equal(st.activeSourceFilter, 'local-custom-1');
+    st = reducerMod.storeReducer(st, { type: 'SET_CATEGORY', category: 'f1' });
+    assert.equal(st.activeSourceFilter, null);
+    st = reducerMod.storeReducer(st, { type: 'RESET_FILTERS' });
+    assert.equal(st.filterUltraHd, false);
+    assert.equal(st.activeSourceFilter, null);
+
+    // 6. Dynamic local source filtering & counts in channelQuery
+    const srcFiltered = channelQuery.filterChannels(
+      {
+        a: { canonicalName: 'F1 TV', category: 'f1', favorite: false, manualCategory: null, tier: 'S', ids: [{ cid: '1'.repeat(40), sources: ['local-custom-1'], isPrimary: true }] },
+        b: { canonicalName: 'HBO', category: 'movies', favorite: false, manualCategory: null, tier: 'A', ids: [{ cid: '2'.repeat(40), sources: ['preset-1'], isPrimary: true }] },
+      },
+      { activeCategory: 'all', sourceFilter: 'local-custom-1', curationMode: 'curated', searchQuery: '', filterSmooth: false, filterHideDead: false }
+    );
+    assert.deepEqual(Object.keys(srcFiltered), ['a']);
+    const srcCounts = channelQuery.computeSourceChannelCounts(
+      {
+        a: { canonicalName: 'F1 TV', category: 'f1', favorite: false, manualCategory: null, tier: 'S', ids: [{ cid: '1'.repeat(40), sources: ['local-custom-1'], isPrimary: true }] },
+        b: { canonicalName: 'HBO', category: 'movies', favorite: false, manualCategory: null, tier: 'A', ids: [{ cid: '2'.repeat(40), sources: ['preset-1'], isPrimary: true }] },
+      },
+      ['local-custom-1', 'local-empty']
+    );
+    assert.equal(srcCounts['local-custom-1'], 1);
+    assert.equal(srcCounts['local-empty'], 0);
+  });
+
+  await testAsync('Dynamic Local Sources: CSS selector/regex extraction, empty-slot skipping, SSRF block, and mock HTTP fetch', async () => {
+    // 1. Selector regex & labelSelector + idPattern extraction
+    assert.ok(buildSelectorRegex('.channel-title'));
+    assert.ok(buildSelectorRegex('div.text2'));
+    assert.ok(buildSelectorRegex('span[data-role="name"]'));
+
+    const cid1 = 'a1'.repeat(20);
+    const cid2 = 'b2'.repeat(20);
+    const sampleHtml = `
+      <div class="text2">Server 1: F1TV FHD 1080p/50fps</div>
+      <div class="box"><input value="${cid1}" /><a href="acestream://${cid1}">OPEN</a></div>
+      <div class="text2">Server 2: Empty Slot</div>
+      <div class="box"><input value="" /><a href="acestream://">OPEN</a></div>
+      <div class="text2">Server 3: Sky Sport F1 [DE]</div>
+      <div class="box"><a href="acestream://${cid2}">OPEN</a></div>
+    `;
+
+    const resSel = extractByLocalConfig(sampleHtml, {
+      type: 'html',
+      extract: {
+        labelSelector: 'div.text2',
+        idPattern: 'acestream://([a-fA-F0-9]{40})',
+        idGroup: 1,
+      },
+    });
+    assert.equal(resSel.ok, true);
+    assert.equal(resSel.items.length, 2);
+    assert.equal(resSel.items[0].cid, cid1);
+    assert.equal(resSel.items[0].name, 'Server 1: F1TV FHD 1080p/50fps');
+    assert.equal(resSel.items[1].cid, cid2);
+    assert.equal(resSel.items[1].name, 'Server 3: Sky Sport F1 [DE]');
+
+    // 2. pairPattern mode & invalid regex guardrail
+    const resPair = extractByLocalConfig(sampleHtml, {
+      type: 'html',
+      extract: {
+        pairPattern: '<div class="text2">([^<]+)</div>[\\s\\S]{0,200}?acestream://([a-fA-F0-9]{40})',
+        labelGroup: 1,
+        idGroup: 2,
+      },
+    });
+    assert.equal(resPair.ok, true);
+    assert.equal(resPair.items.length, 2);
+    assert.equal(resPair.items[0].cid, cid1);
+
+    const badRegex = extractByLocalConfig(sampleHtml, {
+      type: 'html',
+      extract: { idPattern: '[unclosed(' },
+    });
+    assert.equal(badRegex.ok, false);
+
+    // 3. End-to-end loadLocalSourcesConfig + fetchLocalConfiguredSources with SSRF check
+    const tmpCfg = join(__dirname, `.tmp-local-sources-${Date.now()}.json`);
+    await withMockHttpServer(
+      (req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(sampleHtml);
+      },
+      async baseUrl => {
+        try {
+          writeFileSync(
+            tmpCfg,
+            JSON.stringify({
+              sources: [
+                {
+                  id: 'mock-html',
+                  name: 'Mock Local HTML',
+                  url: `${baseUrl}/feed.html`,
+                  enabled: true,
+                  type: 'html',
+                  extract: {
+                    labelSelector: '.text2',
+                    idPattern: 'acestream://([a-fA-F0-9]{40})',
+                  },
+                },
+                {
+                  id: 'ssrf-blocked',
+                  name: 'Blocked Metadata',
+                  url: 'http://169.254.169.254/latest/meta-data/',
+                  enabled: true,
+                  type: 'html',
+                },
+                {
+                  id: 'disabled-src',
+                  name: 'Disabled Source',
+                  url: `${baseUrl}/ignored.html`,
+                  enabled: false,
+                  type: 'html',
+                },
+              ],
+            }),
+            'utf-8'
+          );
+
+          const loaded = loadLocalSourcesConfig(tmpCfg);
+          assert.equal(loaded.exists, true);
+          assert.equal(loaded.error, null);
+          assert.equal(loaded.sources.length, 3);
+          assert.equal(loaded.sources[1].validUrl, false);
+
+          const fetched = await fetchLocalConfiguredSources({ configPath: tmpCfg });
+          assert.equal(fetched.results.length, 2);
+          assert.equal(fetched.results[0].status, 'ok');
+          assert.equal(fetched.results[0].extractedCount, 2);
+          assert.equal(fetched.results[1].status, 'error');
+          assert.equal(fetched.extracted.length, 2);
+          assert.equal(fetched.extracted[0].sourceId, 'local-mock-html');
+        } finally {
+          try { unlinkSync(tmpCfg); } catch {}
+        }
+      }
+    );
+  });
+
+  await testAsync('Audit Hardening: SSRF IPv6/FQDN, Local Sources redirect/cap/regex/headers, IPv6 M3U & reducer guards', async () => {
+    // 1. SSRF metadata bypass variants
+    assert.equal(isValidExternalHttpUrl('http://metadata.google.internal./computeMetadata/v1/'), false);
+    assert.equal(isValidExternalHttpUrl('http://[fd00:ec2::254]/latest/meta-data/'), false);
+    assert.equal(isValidExternalHttpUrl('http://[fe80::1]/'), false);
+    assert.equal(isValidExternalHttpUrl('http://100.100.100.200/latest/meta-data/'), false);
+    assert.equal(isValidExternalHttpUrl('http://127.0.0.1:13070/feed.m3u'), true);
+
+    // 2. Zero-length labelPattern does not hang (infinite loop regression)
+    const zeroCid = 'c3'.repeat(20);
+    const zeroRes = extractByLocalConfig(`<div>Title</div>acestream://${zeroCid}`, {
+      type: 'html',
+      defaultName: 'Fallback Channel',
+      extract: {
+        labelPattern: '.*',
+        idPattern: 'acestream://([a-fA-F0-9]{40})',
+      },
+    });
+    assert.equal(zeroRes.ok, true);
+    assert.equal(zeroRes.items.length, 1);
+    assert.equal(zeroRes.items[0].cid, zeroCid);
+
+    // 3. Local sources: defaultName preserved, headers canonicalized & CRLF stripped, redirect SSRF blocked, response capped
+    const tmpCfg = join(__dirname, `.tmp-local-audit-${Date.now()}.json`);
+    const capCid = 'd4'.repeat(20);
+    let capturedUa = '';
+    await withMockHttpServer(
+      (req, res) => {
+        if (req.url === '/redirect-ssrf') {
+          res.writeHead(302, { Location: 'http://[fd00:ec2::254]/latest/meta-data/' });
+          res.end();
+          return;
+        }
+        if (req.url === '/huge') {
+          capturedUa = String(req.headers['user-agent'] || '');
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('x'.repeat(5000) + `acestream://${capCid}`);
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<a href="acestream://${capCid}">OPEN</a>`);
+      },
+      async baseUrl => {
+        try {
+          writeFileSync(
+            tmpCfg,
+            JSON.stringify({
+              sources: [
+                {
+                  id: 'default-name-test',
+                  name: 'Default Name Test',
+                  defaultName: 'Sky Sports F1',
+                  url: `${baseUrl}/plain`,
+                  enabled: true,
+                  type: 'html',
+                  headers: {
+                    'user-agent': 'CustomUA/1.0\r\nX-Injected: evil',
+                    authorization: 'Bearer secret-should-be-dropped',
+                  },
+                  extract: {
+                    idPattern: 'acestream://([a-fA-F0-9]{40})',
+                  },
+                },
+                {
+                  id: 'redirect-ssrf',
+                  name: 'Redirect SSRF',
+                  url: `${baseUrl}/redirect-ssrf`,
+                  enabled: true,
+                  type: 'html',
+                },
+                {
+                  id: 'huge-body',
+                  name: 'Huge Body',
+                  url: `${baseUrl}/huge`,
+                  enabled: true,
+                  type: 'html',
+                  headers: { 'user-agent': 'BoundedUA/2.0' },
+                },
+              ],
+            }),
+            'utf-8'
+          );
+
+          const loaded = loadLocalSourcesConfig(tmpCfg);
+          assert.equal(loaded.sources[0].defaultName, 'Sky Sports F1');
+          assert.equal(loaded.sources[0].headers['User-Agent'], 'CustomUA/1.0 X-Injected: evil');
+          assert.equal(loaded.sources[0].headers.authorization, undefined);
+
+          const fetched = await fetchLocalConfiguredSources({ configPath: tmpCfg, maxResponseBytes: 1024 });
+          assert.equal(fetched.results[0].status, 'ok');
+          assert.equal(fetched.extracted[0].name, 'Sky Sports F1');
+          assert.equal(fetched.results[1].status, 'error');
+          assert.match(fetched.results[1].error || '', /blocked/i);
+          assert.equal(fetched.results[2].status, 'ok');
+          assert.equal(fetched.results[2].extractedCount, 0); // CID past 1024-byte cap was truncated safely
+          assert.equal(capturedUa, 'BoundedUA/2.0');
+        } finally {
+          try { unlinkSync(tmpCfg); } catch {}
+        }
+      }
+    );
+
+    // 4. mergeExtracted trims whitespace CIDs cleanly
+    const trimChannels = {};
+    const trimCid = 'e5'.repeat(20);
+    mergeExtracted(trimChannels, [{ cid: `  ${trimCid.toUpperCase()}  `, name: 'Sky Sports F1', sourceId: 's1' }]);
+    const mergedF1 = Object.values(trimChannels)[0];
+    assert.equal(mergedF1.ids[0].cid, trimCid);
+
+    // 5. buildStreamUrl brackets IPv6 host & buildSmoothM3U strips CRLF injection
+    const m3uMod = await loadTsModule('src/utils/m3u.ts');
+    const ipv6Url = m3uMod.buildStreamUrl(
+      { cid: trimCid, originalName: 'F1', qualityTags: [], sources: [], isPrimary: true, isPinned: false, lastProbe: null },
+      { engineHost: '::1', enginePort: 6878 }
+    );
+    assert.equal(ipv6Url, `http://[::1]:6878/ace/getstream?id=${trimCid}`);
+
+    const crlfM3u = m3uMod.buildSmoothM3U(
+      {
+        f1: {
+          canonicalName: 'Sky Sports F1\r\n#EXTVLCOPT:bad=1',
+          category: 'f1',
+          favorite: false,
+          manualCategory: null,
+          ids: [{
+            cid: trimCid,
+            originalName: 'Sky Sports F1',
+            qualityTags: [],
+            sources: [],
+            isPrimary: true,
+            isPinned: false,
+            lastProbe: { score: 90, rating: 'smooth', startupMs: 1200, avgSpeedKbps: 900, peakSpeedKbps: 1000, peers: 20, rebufferCount: 0, finalStatus: 'dl', testedAt: new Date().toISOString() },
+          }],
+        },
+      },
+      { engineHost: '127.0.0.1', enginePort: 6878 }
+    );
+    assert.equal(crlfM3u.includes('\r\n#EXTVLCOPT:bad=1'), false);
+    assert.ok(crlfM3u.includes('#EXTINF:-1,Sky Sports F1 #EXTVLCOPT:bad=1\n'));
+
+    // 6. storeReducer SET_STORE rejects Array channels & channelQuery guards prototype keys
+    const reducerMod = await loadTsModule('src/state/storeReducer.ts');
+    const queryMod = await loadTsModule('src/utils/channelQuery.ts');
+    const badStoreState = reducerMod.storeReducer(reducerMod.defaultState, {
+      type: 'SET_STORE',
+      store: { settings: reducerMod.defaultStore.settings, sources: [], channels: ['bad'], schedule: [] },
+    });
+    assert.deepEqual(badStoreState.store.channels, {});
+
+    const protoCounts = queryMod.computeCategoryCounts(
+      {
+        p1: {
+          canonicalName: 'Sky Sports F1',
+          category: 'constructor',
+          favorite: false,
+          manualCategory: null,
+          tier: 'S',
+          ids: [{ cid: trimCid, originalName: 'Sky Sports F1', qualityTags: [], sources: [], isPrimary: true, isPinned: false, lastProbe: null }],
+        },
+      },
+      'curated'
+    );
+    assert.equal(protoCounts.all, 1);
+    assert.equal(Object.prototype.hasOwnProperty.call(protoCounts, 'constructor'), false);
+  });
+
+  await testAsync('Review Audit: Extended IPv6/Metadata SSRF, resolveEngineCallbackUrl, Aggregator Redirect/Cap & shouldAutoPromoteStream', async () => {
+    // 1. Extended IPv6 link-local (fe80::/10), IPv4-compatible IPv6 & cloud metadata aliases
+    assert.equal(isValidExternalHttpUrl('http://[fe90::1]/'), false);
+    assert.equal(isValidExternalHttpUrl('http://[febf::1234]/'), false);
+    assert.equal(isValidExternalHttpUrl('http://[::169.254.169.254]/latest/meta-data/'), false);
+    assert.equal(isValidExternalHttpUrl('http://[::100.100.100.200]/latest/meta-data/'), false);
+    assert.equal(isValidExternalHttpUrl('http://instance-data/latest/meta-data/'), false);
+    assert.equal(isValidExternalHttpUrl('http://metadata/computeMetadata/v1/'), false);
+    assert.equal(isValidExternalHttpUrl('http://metadata.azure.internal./metadata/instance'), false);
+
+    // 2. resolveEngineCallbackUrl handles IPv6 [::1] and LAN engineHost callback rewriting safely
+    assert.equal(
+      resolveEngineCallbackUrl('http://127.0.0.1:6878/ace/stat/s1', 'http://192.168.1.50:6878'),
+      'http://192.168.1.50:6878/ace/stat/s1'
+    );
+    assert.equal(
+      resolveEngineCallbackUrl('http://[::1]:6878/ace/stat/s1', 'http://192.168.1.50:6878'),
+      'http://192.168.1.50:6878/ace/stat/s1'
+    );
+    assert.equal(
+      resolveEngineCallbackUrl('http://127.0.0.1:6878/ace/cmd/s1', 'http://[::1]:6878'),
+      'http://[::1]:6878/ace/cmd/s1'
+    );
+    assert.equal(
+      resolveEngineCallbackUrl('http://169.254.169.254:6878/latest/meta-data/', 'http://192.168.1.50:6878'),
+      null
+    );
+    assert.equal(
+      resolveEngineCallbackUrl('http://127.0.0.1:9999/ace/stat/s1', 'http://192.168.1.50:6878'),
+      null
+    );
+
+    // 3. Aggregator SSRF redirect blocking + valid relative redirect + bounded byte cap
+    const okCid = 'f6'.repeat(20);
+    await withMockHttpServer(
+      (req, res) => {
+        if (req.url === '/m3u-ssrf') {
+          res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
+          res.end();
+          return;
+        }
+        if (req.url === '/json-ssrf') {
+          res.writeHead(302, { Location: 'http://[fd00:ec2::254]/latest/meta-data/' });
+          res.end();
+          return;
+        }
+        if (req.url === '/m3u-redirect-ok') {
+          res.writeHead(302, { Location: '/real-playlist.m3u' });
+          res.end();
+          return;
+        }
+        if (req.url === '/real-playlist.m3u') {
+          res.writeHead(200, { 'Content-Type': 'audio/mpegurl' });
+          res.end(`#EXTM3U\n#EXTINF:-1,Sky Sports F1 4K\nacestream://${okCid}\n`);
+          return;
+        }
+        if (req.url === '/oversized') {
+          res.writeHead(200, { 'Content-Type': 'text/plain' });
+          res.end('A'.repeat(4096));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      },
+      async baseUrl => {
+        const out = await fetchAllSources([
+          { id: 'agg-ssrf-m3u', type: 'm3u', url: `${baseUrl}/m3u-ssrf`, enabled: true },
+          { id: 'agg-ssrf-json', type: 'json', url: `${baseUrl}/json-ssrf`, enabled: true },
+          { id: 'agg-ok-redir', type: 'm3u', url: `${baseUrl}/m3u-redirect-ok`, enabled: true },
+        ]);
+        const rM3u = out.results.find(r => r.sourceId === 'agg-ssrf-m3u');
+        const rJson = out.results.find(r => r.sourceId === 'agg-ssrf-json');
+        const rOk = out.results.find(r => r.sourceId === 'agg-ok-redir');
+        assert.equal(rM3u.status, 'error');
+        assert.match(rM3u.error || '', /blocked/i);
+        assert.equal(rJson.status, 'error');
+        assert.match(rJson.error || '', /blocked/i);
+        assert.equal(rOk.status, 'ok');
+        assert.equal(rOk.extractedCount, 1);
+        assert.equal(out.extracted[0].cid, okCid);
+
+        const cappedRes = await fetchSafeExternal(`${baseUrl}/oversized`, { maxBytes: 512 });
+        assert.equal(cappedRes.ok, true);
+        assert.equal(cappedRes.capped, true);
+        assert.equal(cappedRes.body.length, 512);
+      }
+    );
+
+    // 4. shouldAutoPromoteStream: 4K HDR protection, promotion, untested-vs-unstable guard, pinned protection
+    const promoteMod = await loadTsModule('src/utils/probePromote.ts');
+    const makeProbe = (rating, score) => ({
+      score,
+      rating,
+      startupMs: 1200,
+      avgSpeedKbps: rating === 'smooth' ? 800 : 180,
+      peakSpeedKbps: rating === 'smooth' ? 950 : 220,
+      peers: rating === 'smooth' ? 25 : 3,
+      rebufferCount: 0,
+      finalStatus: rating === 'dead' ? 'error' : 'dl',
+      testedAt: new Date().toISOString(),
+    });
+    const smooth4kPrimary = {
+      cid: '1'.repeat(40),
+      originalName: 'Sky Sports F1 4K HDR [UK]',
+      qualityTags: ['4K', 'HDR'],
+      regionTags: ['UK'],
+      sources: ['s1'],
+      isPrimary: true,
+      isPinned: false,
+      lastProbe: makeProbe('smooth', 85),
+    };
+    const smooth720Backup = {
+      cid: '2'.repeat(40),
+      originalName: 'Sky Sports F1 720p [UK]',
+      qualityTags: ['720P'],
+      regionTags: ['UK'],
+      sources: ['s1'],
+      isPrimary: false,
+      isPinned: false,
+      lastProbe: null,
+    };
+    // Smooth 4K HDR primary (85+30+8=123) must NOT be demoted by smooth 720p backup (92+4+8=104)
+    assert.equal(promoteMod.shouldAutoPromoteStream(smooth4kPrimary, smooth720Backup, makeProbe('smooth', 92)), false);
+
+    // Smooth 4K HDR backup (85+30+8=123) MUST promote over smooth 720p primary (92+4+8=104)
+    const smooth720Primary = { ...smooth720Backup, isPrimary: true, lastProbe: makeProbe('smooth', 92) };
+    const smooth4kBackup = { ...smooth4kPrimary, isPrimary: false, lastProbe: null };
+    assert.equal(promoteMod.shouldAutoPromoteStream(smooth720Primary, smooth4kBackup, makeProbe('smooth', 85)), true);
+
+    // Untested 4K primary must NOT be demoted by unstable 720p backup
+    const untested4kPrimary = { ...smooth4kPrimary, lastProbe: null };
+    assert.equal(promoteMod.shouldAutoPromoteStream(untested4kPrimary, smooth720Backup, makeProbe('unstable', 45)), false);
+
+    // Dead primary MUST be replaced by unstable backup
+    const deadPrimary = { ...smooth4kPrimary, lastProbe: makeProbe('dead', 0) };
+    assert.equal(promoteMod.shouldAutoPromoteStream(deadPrimary, smooth720Backup, makeProbe('unstable', 45)), true);
+
+    // Better unstable backup promotes over worse unstable primary
+    const weakUnstablePrimary = { ...smooth720Primary, qualityTags: ['SD'], originalName: 'Sky F1 SD', lastProbe: makeProbe('unstable', 35) };
+    const betterUnstableBackup = { ...smooth4kBackup, lastProbe: null };
+    assert.equal(promoteMod.shouldAutoPromoteStream(weakUnstablePrimary, betterUnstableBackup, makeProbe('unstable', 58)), true);
+
+    // Pinned primary is NEVER demoted
+    const pinnedPrimary = { ...smooth720Primary, isPinned: true };
+    assert.equal(promoteMod.shouldAutoPromoteStream(pinnedPrimary, smooth4kBackup, makeProbe('smooth', 100)), false);
+  });
+
+  await testAsync('Round 2 Audit: BG local sync retry, reserved proto keys, local-sources exact cap, schedule-fetcher SSRF & cap', async () => {
+    // 1. evaluateBackgroundSyncDue: never permanently locks out local sync when lastLocalSyncMs === 0
+    const hourMs = 3_600_000;
+    const minMs = 60_000;
+    const now = 1_700_000_000_000;
+
+    // Startup failed 1 minute ago -> throttled by minRetryGapMs (5m)
+    assert.deepEqual(
+      evaluateBackgroundSyncDue({
+        now,
+        intervalMs: 3 * hourMs,
+        lastAttemptMs: now - 1 * minMs,
+        lastLocalSyncMs: 0,
+        enabledStoreSources: [],
+        hasEnabledLocal: true,
+      }),
+      { storeDue: false, localDue: false }
+    );
+
+    // Periodic tick 6 minutes after failed startup -> eligible to retry
+    assert.deepEqual(
+      evaluateBackgroundSyncDue({
+        now,
+        intervalMs: 3 * hourMs,
+        lastAttemptMs: now - 6 * minMs,
+        lastLocalSyncMs: 0,
+        enabledStoreSources: [],
+        hasEnabledLocal: true,
+      }),
+      { storeDue: false, localDue: true }
+    );
+
+    // Local config added/enabled after startup (lastAttemptMs === 0, lastLocalSyncMs === 0) -> eligible on periodic tick
+    assert.deepEqual(
+      evaluateBackgroundSyncDue({
+        now,
+        intervalMs: 3 * hourMs,
+        lastAttemptMs: 0,
+        lastLocalSyncMs: 0,
+        enabledStoreSources: [],
+        hasEnabledLocal: true,
+      }),
+      { storeDue: false, localDue: true }
+    );
+
+    // After successful local sync 10m ago -> not due yet; 4h ago -> due again
+    assert.deepEqual(
+      evaluateBackgroundSyncDue({
+        now,
+        intervalMs: 3 * hourMs,
+        lastAttemptMs: now - 10 * minMs,
+        lastLocalSyncMs: now - 10 * minMs,
+        enabledStoreSources: [],
+        hasEnabledLocal: true,
+      }),
+      { storeDue: false, localDue: false }
+    );
+    assert.deepEqual(
+      evaluateBackgroundSyncDue({
+        now,
+        intervalMs: 3 * hourMs,
+        lastAttemptMs: now - 10 * minMs,
+        lastLocalSyncMs: now - 4 * hourMs,
+        enabledStoreSources: [],
+        hasEnabledLocal: true,
+      }),
+      { storeDue: false, localDue: true }
+    );
+
+    // 2. validateStorePayload & migrateStoreIfNeeded: reject/strip reserved prototype keys & invalid settings types
+    const baseValid = {
+      settings: { engineHost: '127.0.0.1', enginePort: 6878 },
+      sources: [],
+      channels: {},
+      schedule: [],
+    };
+    const protoChannelPayload = JSON.parse(
+      '{"settings":{"engineHost":"127.0.0.1","enginePort":6878},"sources":[],"channels":{"__proto__":{"canonicalName":"Evil","ids":[]}},"schedule":[]}'
+    );
+    assert.equal(validateStorePayload(protoChannelPayload).ok, false);
+    assert.match(validateStorePayload(protoChannelPayload).error || '', /reserved prototype key/i);
+
+    assert.equal(
+      validateStorePayload({ ...baseValid, channels: { constructor: { canonicalName: 'Bad', ids: [] } } }).ok,
+      false
+    );
+    assert.equal(
+      validateStorePayload({ ...baseValid, channels: { prototype: { canonicalName: 'Bad', ids: [] } } }).ok,
+      false
+    );
+
+    const protoHiddenPayload = JSON.parse(
+      '{"settings":{"engineHost":"127.0.0.1","enginePort":6878},"sources":[],"channels":{},"schedule":[],"hiddenChannels":{"__proto__":"Evil"}}'
+    );
+    assert.equal(validateStorePayload(protoHiddenPayload).ok, false);
+    assert.equal(
+      validateStorePayload({ ...baseValid, hiddenChannels: { constructor: 'Evil' } }).ok,
+      false
+    );
+    assert.equal(
+      validateStorePayload({ ...baseValid, hiddenChannels: { prototype: 'Evil' } }).ok,
+      false
+    );
+
+    // Reject top-level & settings reserved prototype keys and invalid channel entries / empty channel keys
+    const protoRootPayload = JSON.parse(
+      '{"__proto__":{"polluted":1},"settings":{"engineHost":"127.0.0.1","enginePort":6878},"sources":[],"channels":{},"schedule":[]}'
+    );
+    assert.equal(validateStorePayload(protoRootPayload).ok, false);
+    assert.match(validateStorePayload(protoRootPayload).error || '', /reserved prototype key/i);
+
+    const protoSettingsPayload = JSON.parse(
+      '{"settings":{"__proto__":{"polluted":1},"engineHost":"127.0.0.1","enginePort":6878},"sources":[],"channels":{},"schedule":[]}'
+    );
+    assert.equal(validateStorePayload(protoSettingsPayload).ok, false);
+    assert.match(validateStorePayload(protoSettingsPayload).error || '', /reserved prototype key/i);
+
+    assert.equal(
+      validateStorePayload({ ...baseValid, channels: { '': { canonicalName: 'Empty', ids: [] } } }).ok,
+      false
+    );
+    assert.equal(
+      validateStorePayload({ ...baseValid, channels: { bad: 123 } }).ok,
+      false
+    );
+    assert.equal(
+      validateStorePayload({ ...baseValid, channels: { bad: { canonicalName: 'MissingIds' } } }).ok,
+      false
+    );
+
+    // Reject boolean/null/string coercion loopholes in settings
+    assert.equal(
+      validateStorePayload({ ...baseValid, settings: { engineHost: '127.0.0.1', enginePort: true } }).ok,
+      false
+    );
+    assert.equal(
+      validateStorePayload({ ...baseValid, settings: { engineHost: '127.0.0.1', enginePort: 6878, autoSyncIntervalHours: null } }).ok,
+      false
+    );
+    assert.equal(
+      validateStorePayload({ ...baseValid, settings: { engineHost: '127.0.0.1', enginePort: 6878, probeDurationSec: '10' } }).ok,
+      false
+    );
+
+    // migrateStoreIfNeeded strips reserved prototype keys (root, settings, channels, hiddenChannels) even on v4 stores
+    const craftedV4 = JSON.parse(
+      `{"storeVersion":${CURRENT_STORE_VERSION},"__proto__":{"evilRoot":1},"settings":{"__proto__":{"evilSetting":1},"engineHost":"127.0.0.1","enginePort":6878},"sources":[],"channels":{"__proto__":{"canonicalName":"Pollute","ids":[]},"constructor":{"canonicalName":"Ctor","ids":[]},"sky-f1":{"canonicalName":"Sky Sports F1","category":"f1","favorite":false,"manualCategory":null,"ids":[]}},"schedule":[],"hiddenChannels":{"__proto__":"Evil","prototype":"Bad","bbc":"BBC"}}`
+    );
+    const cleanedV4 = migrateStoreIfNeeded(craftedV4, null);
+    assert.equal(Object.prototype.hasOwnProperty.call(cleanedV4, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(cleanedV4.settings, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(cleanedV4.channels, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(cleanedV4.channels, 'constructor'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(cleanedV4.channels, 'sky-f1'), true);
+    assert.equal(Object.prototype.hasOwnProperty.call(cleanedV4.hiddenChannels, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(cleanedV4.hiddenChannels, 'prototype'), false);
+    assert.equal(cleanedV4.hiddenChannels.bbc, 'BBC');
+
+    // mergeExtracted ignores reserved forceChannelKey
+    const guardedChannels = {};
+    mergeExtracted(
+      guardedChannels,
+      [{ cid: 'a'.repeat(40), name: 'Test', protocol: 'acestream' }],
+      null,
+      { forceChannelKey: 'constructor' }
+    );
+    assert.equal(Object.prototype.hasOwnProperty.call(guardedChannels, 'constructor'), false);
+
+    // storeReducer SET_STORE strips reserved prototype keys from settings, channels & hiddenChannels
+    const reducerMod = await loadTsModule('src/state/storeReducer.ts');
+    const craftedReducerStore = JSON.parse(
+      '{"__proto__":{"evil":1},"settings":{"__proto__":{"p":1},"engineHost":"127.0.0.1","enginePort":6878},"sources":[],"channels":{"__proto__":{"canonicalName":"Evil","ids":[]},"constructor":{"canonicalName":"Bad","ids":[]},"ok-ch":{"canonicalName":"OK","category":"sports","favorite":false,"manualCategory":null,"ids":[]}},"schedule":[],"hiddenChannels":{"__proto__":"Bad","bbc":"BBC"}}'
+    );
+    const nextReducerState = reducerMod.storeReducer(reducerMod.defaultState, {
+      type: 'SET_STORE',
+      store: craftedReducerStore,
+    });
+    assert.equal(Object.prototype.hasOwnProperty.call(nextReducerState.store, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(nextReducerState.store.settings, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(nextReducerState.store.channels, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(nextReducerState.store.channels, 'constructor'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(nextReducerState.store.channels, 'ok-ch'), true);
+    assert.equal(Object.prototype.hasOwnProperty.call(nextReducerState.store.hiddenChannels, '__proto__'), false);
+    assert.equal(nextReducerState.store.hiddenChannels.bbc, 'BBC');
+
+    // 3. local-sources exact-boundary byte cap & fetchSafeExternal reuse (no >= off-by-one truncation)
+    const exactCid = 'a7'.repeat(20);
+    const exactJsonBody = JSON.stringify([{ name: 'Sky Sports F1', content_id: exactCid }]);
+    const exactByteLen = Buffer.byteLength(exactJsonBody, 'utf-8');
+    const overJsonBody = exactJsonBody + ' ';
+    const tmpCfg = join(__dirname, `.tmp-local-r2-${Date.now()}.json`);
+
+    await withMockHttpServer(
+      (req, res) => {
+        if (req.url === '/exact.json') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(exactJsonBody);
+          return;
+        }
+        if (req.url === '/over.json') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(overJsonBody);
+          return;
+        }
+        if (req.url === '/redir-ok') {
+          res.writeHead(302, { Location: '/exact.json' });
+          res.end();
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      },
+      async baseUrl => {
+        try {
+          writeFileSync(
+            tmpCfg,
+            JSON.stringify({
+              sources: [
+                { id: 'exact-json', name: 'Exact JSON', url: `${baseUrl}/exact.json`, type: 'json', enabled: true },
+                { id: 'over-json', name: 'Over JSON', url: `${baseUrl}/over.json`, type: 'json', enabled: true },
+                { id: 'redir-json', name: 'Redirect JSON', url: `${baseUrl}/redir-ok`, type: 'json', enabled: true },
+              ],
+            }),
+            'utf-8'
+          );
+
+          const fetched = await fetchLocalConfiguredSources({ configPath: tmpCfg, maxResponseBytes: exactByteLen });
+          const rExact = fetched.results.find(r => r.sourceId === 'local-exact-json');
+          const rOver = fetched.results.find(r => r.sourceId === 'local-over-json');
+          const rRedir = fetched.results.find(r => r.sourceId === 'local-redir-json');
+          assert.equal(rExact.status, 'ok');
+          assert.equal(rExact.extractedCount, 1);
+          assert.equal(rOver.status, 'error');
+          assert.match(rOver.error || '', /size limit/i);
+          assert.equal(rRedir.status, 'ok');
+          assert.equal(rRedir.extractedCount, 1);
+        } finally {
+          try { unlinkSync(tmpCfg); } catch {}
+        }
+      }
+    );
+
+    // 4. schedule-fetcher: SSRF redirect blocking, valid relative redirect, capped JSON guard & Jolpi SSRF block
+    const prevEspn = process.env.ACEDECK_ESPN_BASE_URL;
+    const prevJolpi = process.env.ACEDECK_JOLPI_F1_URL;
+    await withMockHttpServer(
+      (req, res) => {
+        const u = new URL(req.url, 'http://127.0.0.1');
+        if (u.pathname === '/espn/soccer/eng.1/scoreboard') {
+          res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
+          res.end();
+          return;
+        }
+        if (u.pathname === '/espn/soccer/uefa.champions/scoreboard') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ events: [], pad: 'X'.repeat(2048) }));
+          return;
+        }
+        if (u.pathname === '/espn/soccer/esp.1/scoreboard') {
+          res.writeHead(302, { Location: '/espn/laliga-real' });
+          res.end();
+          return;
+        }
+        if (u.pathname === '/espn/laliga-real') {
+          const soonIso = new Date(Date.now() + 3600 * 1000).toISOString();
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            events: [{
+              id: 'll-1',
+              date: soonIso,
+              name: 'Real Madrid vs Barcelona',
+              competitions: [{
+                date: soonIso,
+                competitors: [
+                  { homeAway: 'home', team: { shortDisplayName: 'Real Madrid', abbreviation: 'RMA' } },
+                  { homeAway: 'away', team: { shortDisplayName: 'Barcelona', abbreviation: 'BAR' } },
+                ],
+                status: { type: { state: 'pre', shortDetail: 'Upcoming' } },
+              }],
+            }],
+          }));
+          return;
+        }
+        if (u.pathname === '/espn/soccer/ita.1/scoreboard') {
+          res.writeHead(302, { Location: '/espn/soccer/ita.1/scoreboard' });
+          res.end();
+          return;
+        }
+        if (u.pathname === '/jolpi-ssrf') {
+          res.writeHead(302, { Location: 'http://[fd00:ec2::254]/latest/meta-data/' });
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ events: [] }));
+      },
+      async baseUrl => {
+        try {
+          process.env.ACEDECK_ESPN_BASE_URL = `${baseUrl}/espn`;
+          process.env.ACEDECK_JOLPI_F1_URL = `${baseUrl}/jolpi-ssrf`;
+          const { events, feedResults } = await fetchAllSchedules({}, { maxBytes: 1024 });
+
+          const epl = feedResults.find(r => r.league === 'EPL');
+          const ucl = feedResults.find(r => r.league === 'UCL');
+          const laliga = feedResults.find(r => r.league === 'LaLiga');
+          const seriea = feedResults.find(r => r.league === 'SerieA');
+          const f1 = feedResults.find(r => r.league === 'F1');
+
+          assert.equal(epl.status, 'error');
+          assert.match(epl.error || '', /blocked/i);
+          assert.equal(ucl.status, 'error');
+          assert.match(ucl.error || '', /size limit/i);
+          assert.equal(seriea.status, 'error');
+          assert.match(seriea.error || '', /too many redirects/i);
+          assert.equal(laliga.status, 'ok');
+          assert.equal(laliga.count, 1);
+          assert.ok(events.some(e => e.id === 'auto-laliga-ll-1'));
+          assert.equal(f1.count, 0); // Jolpi SSRF redirect was safely blocked
+        } finally {
+          if (prevEspn === undefined) delete process.env.ACEDECK_ESPN_BASE_URL;
+          else process.env.ACEDECK_ESPN_BASE_URL = prevEspn;
+          if (prevJolpi === undefined) delete process.env.ACEDECK_JOLPI_F1_URL;
+          else process.env.ACEDECK_JOLPI_F1_URL = prevJolpi;
+        }
+      }
+    );
   });
 
   console.log(`\nUnit tests: ${passed} passed, ${failed} failed\n`);

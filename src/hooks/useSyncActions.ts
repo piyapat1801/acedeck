@@ -1,4 +1,4 @@
-/* ── Source Sync, Schedule Sync, Curate & Presets Actions Hook ── */
+/* ── Source Sync, Per-Channel Backup Finder, Schedule Sync, Curate & Presets Actions Hook ── */
 
 import { useState, useCallback, useRef } from 'react';
 import type { Dispatch, MutableRefObject } from 'react';
@@ -8,6 +8,7 @@ import {
   curateStore,
   fetchPresets,
   fetchStore,
+  findChannelBackups,
   syncAllSources,
   syncSchedule,
   syncSingleSource,
@@ -32,12 +33,21 @@ export function useSyncActions({
   const [syncing, setSyncing] = useState(false);
   const [syncingSchedule, setSyncingSchedule] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
+  const [findingBackupsKey, setFindingBackupsKey] = useState<string | null>(null);
   const busyRef = useRef(false);
+  const syncingRef = useRef(false);
+  const syncingOneRef = useRef(false);
+  const syncingScheduleRef = useRef(false);
+  const findingBackupsRef = useRef<string | null>(null);
 
-  /* ── Sync All ── */
-  const handleSyncAll = useCallback(async () => {
-    if (busyRef.current) return;
+  /* ── Sync All (with Local Engine enrichment & dead-link auto-prune feedback) ── */
+  const handleSyncAll = useCallback(async (): Promise<boolean> => {
+    if (busyRef.current || syncingRef.current || syncingOneRef.current) {
+      notify('กำลังซิงค์ข้อมูลอยู่ กรุณารอสักครู่', 'info');
+      return false;
+    }
     busyRef.current = true;
+    syncingRef.current = true;
     setIsBusy(true);
     setSyncing(true);
     try {
@@ -59,51 +69,156 @@ export function useSyncActions({
           dispatch({ type: 'SET_SOURCES', sources: storeRes.sources });
         }
       }
-      const okCount = data.results.filter(r => r.status === 'ok').length;
-      notify(`ซิงค์เสร็จสิ้น (${okCount}/${data.results.length} แหล่งข้อมูล)`, 'info');
+      const localResults = Array.isArray(data.localConfigResults) ? data.localConfigResults : [];
+      const storeOkCount = data.results.filter(r => r.status === 'ok').length;
+      const localOkCount = localResults.filter(r => r.status === 'ok').length;
+      const totalAttempted = data.results.length + localResults.length;
+      const totalOk = storeOkCount + localOkCount;
+
+      if (totalOk === 0 && totalAttempted > 0) {
+        notify(`ซิงค์แหล่งข้อมูลไม่สำเร็จ (0/${totalAttempted} แหล่งข้อมูลล้มเหลว)`, 'error');
+      } else {
+        const extras: string[] = [];
+        if (typeof data.localConfigCount === 'number' && data.localConfigCount > 0) {
+          extras.push(`+${data.localConfigCount} จากแหล่งส่วนตัว`);
+        }
+        if (typeof data.localEngineCount === 'number' && data.localEngineCount > 0) {
+          extras.push(`+${data.localEngineCount} จาก Engine`);
+        }
+        if (typeof data.prunedStreams === 'number' && data.prunedStreams > 0) {
+          extras.push(`ล้างลิงก์ตาย ${data.prunedStreams}`);
+        }
+        const suffix = extras.length > 0 ? ` · ${extras.join(' · ')}` : '';
+        notify(`ซิงค์เสร็จสิ้น (${totalOk}/${totalAttempted} แหล่งข้อมูล${suffix})`, 'info');
+      }
+
+      // Also refresh live sports schedule silently against the newly synced channel library
+      if (!syncingScheduleRef.current) {
+        syncingScheduleRef.current = true;
+        setSyncingSchedule(true);
+        try {
+          const baseBeforeSched = storeRef.current;
+          const schedData = await syncSchedule();
+          if (Array.isArray(schedData.events)) {
+            if (storeRef.current === baseBeforeSched) skipNextSave();
+            dispatch({
+              type: 'SET_SCHEDULE',
+              schedule: schedData.events,
+              lastScheduleSyncAt: schedData.lastScheduleSyncAt,
+            });
+          }
+        } catch {
+          // Keep source sync outcome intact even if schedule APIs are temporarily unreachable
+        } finally {
+          syncingScheduleRef.current = false;
+          setSyncingSchedule(false);
+        }
+      }
+      return true;
     } catch {
       notify('ซิงค์แหล่งข้อมูลไม่สำเร็จ กรุณาลองใหม่', 'error');
+      return false;
     } finally {
       busyRef.current = false;
+      syncingRef.current = false;
       setIsBusy(false);
       setSyncing(false);
     }
-  }, [dispatch, flushStoreNow, notify, skipNextSave]);
+  }, [dispatch, flushStoreNow, notify, skipNextSave, storeRef]);
 
-  /* ── Sync Live Sports Schedule ── */
-  const handleSyncSchedule = useCallback(async () => {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    setIsBusy(true);
-    setSyncingSchedule(true);
-    try {
-      await flushStoreNow();
-      const baseBeforeSync = storeRef.current;
-      const data = await syncSchedule();
-      if (Array.isArray(data.events)) {
-        if (storeRef.current === baseBeforeSync) skipNextSave();
-        dispatch({ type: 'SET_SCHEDULE', schedule: data.events });
-        const feedResults = Array.isArray(data.feedResults) ? data.feedResults : [];
-        const failedFeeds = feedResults.filter(f => f.status !== 'ok');
-        if (feedResults.length > 0 && failedFeeds.length === feedResults.length) {
-          notify('ดึงตารางแข่งไม่สำเร็จ (ทุกฟีดไม่ตอบสนอง)', 'error');
-        } else if (failedFeeds.length > 0) {
+  /* ── Per-Channel On-Demand "Find More Backups" ── */
+  const handleFindMoreBackups = useCallback(
+    async (channelKey: string) => {
+      if (findingBackupsRef.current) {
+        notify('กำลังค้นหาลิงก์สำรองของช่องอื่นอยู่ กรุณารอสักครู่', 'info');
+        return;
+      }
+      findingBackupsRef.current = channelKey;
+      setFindingBackupsKey(channelKey);
+      const channelName =
+        Object.prototype.hasOwnProperty.call(storeRef.current.channels, channelKey)
+          ? storeRef.current.channels[channelKey]?.canonicalName || channelKey
+          : channelKey;
+      notify(`กำลังค้นหาลิงก์สำรองเพิ่มเติมสำหรับ ${channelName}...`, 'info');
+      try {
+        await flushStoreNow();
+        const baseBeforeBackups = storeRef.current;
+        const data = await findChannelBackups(channelKey);
+        if (data?.channels) {
+          if (storeRef.current === baseBeforeBackups) skipNextSave();
+          dispatch({ type: 'SET_CHANNELS', channels: data.channels });
+        }
+        if (data.added > 0) {
           notify(
-            `อัปเดตตารางแข่งแล้ว (${data.events.length} รายการ · ${failedFeeds.length} ลีกไม่ตอบสนอง)`,
+            `พบลิงก์สำรองเพิ่ม +${data.added} ลิงก์สำหรับ ${channelName} (รวม ${data.totalIds} ลิงก์)`,
             'info'
           );
         } else {
-          notify(`อัปเดตตารางแข่งแล้ว (${data.events.length} รายการ)`, 'info');
+          notify(`ยังไม่พบลิงก์สำรองใหม่เพิ่มเติมสำหรับ ${channelName}`, 'info');
         }
+      } catch {
+        notify(`ค้นหาลิงก์สำรองให้ ${channelName} ไม่สำเร็จ`, 'error');
+      } finally {
+        if (findingBackupsRef.current === channelKey) {
+          findingBackupsRef.current = null;
+        }
+        setFindingBackupsKey(prev => (prev === channelKey ? null : prev));
       }
-    } catch {
-      notify('ดึงตารางแข่งไม่สำเร็จ กรุณาลองใหม่', 'error');
-    } finally {
-      busyRef.current = false;
-      setIsBusy(false);
-      setSyncingSchedule(false);
-    }
-  }, [dispatch, flushStoreNow, notify, skipNextSave]);
+    },
+    [dispatch, flushStoreNow, notify, skipNextSave, storeRef]
+  );
+
+  /* ── Sync Live Sports Schedule ── */
+  const handleSyncSchedule = useCallback(
+    async (options?: { silent?: boolean }) => {
+      const silent = Boolean(options?.silent);
+      if (busyRef.current || syncingScheduleRef.current) {
+        if (!silent) notify('กำลังอัปเดตตารางแข่งอยู่ กรุณารอสักครู่', 'info');
+        return;
+      }
+      busyRef.current = true;
+      syncingScheduleRef.current = true;
+      setIsBusy(true);
+      setSyncingSchedule(true);
+      try {
+        await flushStoreNow();
+        const baseBeforeSync = storeRef.current;
+        const data = await syncSchedule();
+        if (!Array.isArray(data.events)) {
+          if (!silent) notify('รูปแบบข้อมูลตารางแข่งไม่ถูกต้อง', 'error');
+          return;
+        }
+        if (storeRef.current === baseBeforeSync) skipNextSave();
+        dispatch({
+          type: 'SET_SCHEDULE',
+          schedule: data.events,
+          lastScheduleSyncAt: data.lastScheduleSyncAt,
+        });
+        if (!silent) {
+          const feedResults = Array.isArray(data.feedResults) ? data.feedResults : [];
+          const failedFeeds = feedResults.filter(f => f.status !== 'ok');
+          if (feedResults.length > 0 && failedFeeds.length === feedResults.length) {
+            notify('ดึงตารางแข่งไม่สำเร็จ (ทุกฟีดไม่ตอบสนอง)', 'error');
+          } else if (failedFeeds.length > 0) {
+            notify(
+              `อัปเดตตารางแข่งแล้ว (${data.events.length} รายการ · ${failedFeeds.length} ลีกไม่ตอบสนอง)`,
+              'info'
+            );
+          } else {
+            notify(`อัปเดตตารางแข่งแล้ว (${data.events.length} รายการ)`, 'info');
+          }
+        }
+      } catch {
+        if (!silent) notify('ดึงตารางแข่งไม่สำเร็จ กรุณาลองใหม่', 'error');
+      } finally {
+        busyRef.current = false;
+        syncingScheduleRef.current = false;
+        setIsBusy(false);
+        setSyncingSchedule(false);
+      }
+    },
+    [dispatch, flushStoreNow, notify, skipNextSave, storeRef]
+  );
 
   /* ── Purge Junk Channels from Store ── */
   const handlePurgeJunk = useCallback(async () => {
@@ -128,13 +243,17 @@ export function useSyncActions({
       busyRef.current = false;
       setIsBusy(false);
     }
-  }, [dispatch, flushStoreNow, notify, skipNextSave]);
+  }, [dispatch, flushStoreNow, notify, skipNextSave, storeRef]);
 
   /* ── Sync One ── */
   const handleSyncOne = useCallback(
     async (sourceId: string) => {
-      if (busyRef.current) return;
+      if (busyRef.current || syncingRef.current || syncingOneRef.current) {
+        notify('กำลังซิงค์ข้อมูลอยู่ กรุณารอสักครู่', 'info');
+        return;
+      }
       busyRef.current = true;
+      syncingOneRef.current = true;
       setIsBusy(true);
       try {
         await flushStoreNow();
@@ -155,10 +274,11 @@ export function useSyncActions({
         notify('ซิงค์แหล่งข้อมูลไม่สำเร็จ', 'error');
       } finally {
         busyRef.current = false;
+        syncingOneRef.current = false;
         setIsBusy(false);
       }
     },
-    [dispatch, flushStoreNow, notify, skipNextSave]
+    [dispatch, flushStoreNow, notify, skipNextSave, storeRef]
   );
 
   /* ── Restore Verified Presets ── */
@@ -193,8 +313,10 @@ export function useSyncActions({
     syncing,
     syncingSchedule,
     isBusy,
+    findingBackupsKey,
     handleSyncAll,
     handleSyncOne,
+    handleFindMoreBackups,
     handleSyncSchedule,
     handlePurgeJunk,
     handleRestorePresets,

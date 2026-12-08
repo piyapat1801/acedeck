@@ -161,6 +161,8 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
     if (editingEvent && onUpdate) {
       const timeChanged =
         nextStartIso !== editingEvent.startTime || endTime !== editingEvent.endTime;
+      const isAutoEvent =
+        editingEvent.origin === 'auto' || String(editingEvent.id || '').startsWith('auto-');
       onUpdate({
         ...editingEvent,
         title: title.trim(),
@@ -171,7 +173,10 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
         status: timeChanged ? undefined : editingEvent.status,
         clockText: timeChanged ? undefined : editingEvent.clockText,
         linkedChannels: linked,
-        origin: 'manual',
+        confirmedChannels: linked,
+        manualLinks: true,
+        channelMatchQuality: 'manual',
+        origin: isAutoEvent ? 'auto' : 'manual',
       });
       return;
     }
@@ -184,6 +189,9 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
       startTime: nextStartIso,
       endTime,
       linkedChannels: linked,
+      confirmedChannels: linked,
+      manualLinks: true,
+      channelMatchQuality: 'manual',
       source: 'manual',
       origin: 'manual',
     });
@@ -249,11 +257,27 @@ export const AddEventDialog: React.FC<AddEventDialogProps> = ({
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div className="space-y-1.5">
                 <Label htmlFor="ev-date">วันที่</Label>
-                <Input id="ev-date" type="date" value={date} onChange={e => setDate(e.target.value)} />
+                <Input
+                  id="ev-date"
+                  type="date"
+                  value={date}
+                  onChange={e => {
+                    setDate(e.target.value);
+                    if (formError) setFormError('');
+                  }}
+                />
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="ev-time">เวลา (ICT)</Label>
-                <Input id="ev-time" type="time" value={time} onChange={e => setTime(e.target.value)} />
+                <Input
+                  id="ev-time"
+                  type="time"
+                  value={time}
+                  onChange={e => {
+                    setTime(e.target.value);
+                    if (formError) setFormError('');
+                  }}
+                />
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="ev-dur">ระยะเวลา (ชม.)</Label>

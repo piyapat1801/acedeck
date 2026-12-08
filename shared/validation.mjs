@@ -7,6 +7,9 @@ const BLOCKED_METADATA_HOSTS = new Set([
   '169.254.169.254',
   'metadata.google.internal',
   'metadata.goog',
+  'metadata.azure.internal',
+  'metadata',
+  'instance-data',
   '100.100.100.200',
   '0.0.0.0',
   '::',
@@ -17,6 +20,10 @@ export const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
 
 export function isPlainObject(v) {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+export function isReservedPrototypeKey(key) {
+  return typeof key === 'string' && FORBIDDEN_OBJECT_KEYS.has(key);
 }
 
 export function isForbiddenKey(k) {
@@ -219,9 +226,26 @@ export function sanitizeChannelsMap(raw) {
 
 export function validateStorePayload(body) {
   if (!isPlainObject(body)) return { ok: false, error: 'Store payload must be an object' };
+  for (const key of Object.keys(body)) {
+    if (isReservedPrototypeKey(key)) {
+      return { ok: false, error: `Invalid store payload key: reserved prototype key "${key}" is not allowed` };
+    }
+  }
   if (!isPlainObject(body.settings)) return { ok: false, error: 'Missing or invalid settings object' };
+  for (const key of Object.keys(body.settings)) {
+    if (isReservedPrototypeKey(key)) {
+      return { ok: false, error: `Invalid settings key: reserved prototype key "${key}" is not allowed` };
+    }
+  }
 
-  const { engineHost, enginePort, probeDurationSec } = body.settings;
+  const {
+    engineHost,
+    enginePort,
+    probeDurationSec,
+    preferredPlayer,
+    vlcNetworkCachingMs,
+    autoSyncIntervalHours,
+  } = body.settings;
   if (typeof engineHost !== 'string' || !isAllowedEngineHost(engineHost)) {
     return { ok: false, error: 'Invalid settings.engineHost (must be loopback or RFC1918 LAN IP)' };
   }
@@ -231,6 +255,19 @@ export function validateStorePayload(body) {
   if (probeDurationSec !== undefined) {
     if (typeof probeDurationSec !== 'number' || !Number.isFinite(probeDurationSec) || probeDurationSec < 1 || probeDurationSec > 60) {
       return { ok: false, error: 'Invalid settings.probeDurationSec (must be 1-60)' };
+    }
+  }
+  if (preferredPlayer !== undefined && !['auto', 'aceplayer', 'vlc'].includes(preferredPlayer)) {
+    return { ok: false, error: 'Invalid settings.preferredPlayer (must be auto, aceplayer, or vlc)' };
+  }
+  if (vlcNetworkCachingMs !== undefined) {
+    if (typeof vlcNetworkCachingMs !== 'number' || !Number.isFinite(vlcNetworkCachingMs) || vlcNetworkCachingMs < 500 || vlcNetworkCachingMs > 30000) {
+      return { ok: false, error: 'Invalid settings.vlcNetworkCachingMs (must be 500-30000)' };
+    }
+  }
+  if (autoSyncIntervalHours !== undefined) {
+    if (typeof autoSyncIntervalHours !== 'number' || !Number.isFinite(autoSyncIntervalHours) || autoSyncIntervalHours < 0 || autoSyncIntervalHours > 72) {
+      return { ok: false, error: 'Invalid settings.autoSyncIntervalHours (must be 0-72)' };
     }
   }
   if (!Array.isArray(body.sources)) return { ok: false, error: 'Missing or invalid sources array' };
@@ -246,11 +283,14 @@ export function validateStorePayload(body) {
   }
   if (!isPlainObject(body.channels)) return { ok: false, error: 'Missing or invalid channels map' };
   for (const [k, ch] of Object.entries(body.channels)) {
-    if (isForbiddenKey(k)) {
-      return { ok: false, error: 'Invalid channel key' };
+    if (!k) {
+      return { ok: false, error: 'Invalid channels key: empty key is not allowed' };
+    }
+    if (isReservedPrototypeKey(k)) {
+      return { ok: false, error: `Invalid channels key: reserved prototype key "${k}" is not allowed` };
     }
     if (!isPlainObject(ch)) {
-      return { ok: false, error: 'Invalid channel entry (must be an object)' };
+      return { ok: false, error: `Invalid channels entry "${k}" (must be an object with ids array)` };
     }
     if (typeof ch.canonicalName !== 'string') {
       return { ok: false, error: 'Invalid channel canonicalName (must be a string)' };
@@ -262,12 +302,20 @@ export function validateStorePayload(body) {
   if (!Array.isArray(body.schedule) || !body.schedule.every(isPlainObject)) {
     return { ok: false, error: 'Missing or invalid schedule array' };
   }
+  if (body.lastScheduleSyncAt !== undefined && body.lastScheduleSyncAt !== null) {
+    if (typeof body.lastScheduleSyncAt !== 'string' || body.lastScheduleSyncAt.length > 64) {
+      return { ok: false, error: 'Invalid lastScheduleSyncAt (must be ISO date string or null)' };
+    }
+  }
   if (body.hiddenChannels !== undefined) {
     if (!isPlainObject(body.hiddenChannels)) {
       return { ok: false, error: 'Invalid hiddenChannels map' };
     }
     for (const [k, v] of Object.entries(body.hiddenChannels)) {
-      if (isForbiddenKey(k) || typeof v !== 'string' || v.length > 200) {
+      if (isReservedPrototypeKey(k)) {
+        return { ok: false, error: `Invalid hiddenChannels key: reserved prototype key "${k}" is not allowed` };
+      }
+      if (!k || typeof v !== 'string' || v.length > 200) {
         return { ok: false, error: 'Invalid hiddenChannels entry (must map non-empty safe key to channel name string)' };
       }
     }
@@ -348,5 +396,36 @@ export function isSameOriginUrl(urlStr, baseUrl) {
     return u.origin === base.origin;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Resolve an Ace Stream Engine callback URL (`stat_url`, `command_url`, `playback_url`).
+ * Allows exact same-origin URLs OR rewrites engine-reported loopback (`127.0.0.1` on the
+ * same port) to the configured LAN engine host while rejecting `#` fragments and userinfo.
+ */
+export function resolveEngineCallbackUrl(rawUrl, engineUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    const trimmed = rawUrl.trim();
+    if (trimmed.includes('#')) return null;
+    const u = new URL(trimmed);
+    const eng = new URL(String(engineUrl || '').trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (u.username || u.password) return null;
+    if (u.origin === eng.origin) return u.toString();
+    const uHost = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const defaultPort = (proto) => (proto === 'https:' ? '443' : '80');
+    const uPort = u.port || defaultPort(u.protocol);
+    const engPort = eng.port || defaultPort(eng.protocol);
+    if (isLoopbackHost(uHost) && uPort === engPort) {
+      u.protocol = eng.protocol;
+      u.hostname = eng.hostname;
+      u.port = eng.port;
+      return u.toString();
+    }
+    return null;
+  } catch {
+    return null;
   }
 }

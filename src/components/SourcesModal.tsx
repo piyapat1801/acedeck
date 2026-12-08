@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import type { Source, AppStore } from '@/types';
+import type { NotifyFn } from '@/hooks/useToast';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import {
   Dialog,
@@ -32,6 +33,7 @@ interface SourcesModalProps {
   onExportM3U: () => void;
   onRestorePresets: () => Promise<void> | void;
   onPurgeJunk: () => Promise<{ purged: number; remaining: number } | null>;
+  onNotify?: NotifyFn;
 }
 
 type TabKey = 'sources' | 'add' | 'paste' | 'export';
@@ -53,6 +55,7 @@ export const SourcesModal: React.FC<SourcesModalProps> = ({
   onExportM3U,
   onRestorePresets,
   onPurgeJunk,
+  onNotify,
 }) => {
   const [tab, setTab] = useState<TabKey>('sources');
 
@@ -117,6 +120,7 @@ export const SourcesModal: React.FC<SourcesModalProps> = ({
                 store={store}
                 onImportStore={onImportStore}
                 onExportM3U={onExportM3U}
+                onNotify={onNotify}
               />
             </TabsContent>
           </div>

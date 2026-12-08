@@ -1,4 +1,4 @@
-/* ── Unified M3U Playlist Builder & Download Helper ── */
+/* ── Unified M3U Playlist Builder & Download Helper (with VLC Network Caching) ── */
 
 import type { Channel, Settings, StreamID } from '../types';
 
@@ -35,21 +35,28 @@ export function buildStreamUrl(sid: StreamID, settings: Pick<Settings, 'engineHo
   return sanitizeM3UUrl(`http://${hostPart}:${settings.enginePort}/ace/getstream?${param}=${cid}`);
 }
 
+function getVlcCachingOptLine(settings: Partial<Pick<Settings, 'vlcNetworkCachingMs'>>): string {
+  const raw = settings?.vlcNetworkCachingMs;
+  const ms = typeof raw === 'number' && Number.isFinite(raw) ? Math.max(500, Math.min(30000, Math.round(raw))) : 5000;
+  return `#EXTVLCOPT:network-caching=${ms}`;
+}
+
 export function buildSingleChannelM3U(
   channelName: string,
   sid: StreamID,
-  settings: Pick<Settings, 'engineHost' | 'enginePort'>
+  settings: Pick<Settings, 'engineHost' | 'enginePort'> & Partial<Pick<Settings, 'vlcNetworkCachingMs'>>
 ): string {
   const url = buildStreamUrl(sid, settings);
   if (!url) return '';
   const safeName = sanitizeM3UTitle(channelName);
-  return `#EXTM3U\n#EXTINF:-1,${safeName}\n${url}\n`;
+  return `#EXTM3U\n#EXTINF:-1,${safeName}\n${getVlcCachingOptLine(settings)}\n${url}\n`;
 }
 
 export function buildSmoothM3U(
   channels: Record<string, Channel>,
-  settings: Pick<Settings, 'engineHost' | 'enginePort'>
+  settings: Pick<Settings, 'engineHost' | 'enginePort'> & Partial<Pick<Settings, 'vlcNetworkCachingMs'>>
 ): string {
+  const vlcOpt = getVlcCachingOptLine(settings);
   let m3u = '#EXTM3U\n';
   for (const ch of Object.values(channels)) {
     const primary = ch.ids.find(id => id.isPrimary) || ch.ids[0];
@@ -57,7 +64,7 @@ export function buildSmoothM3U(
     const url = buildStreamUrl(primary, settings);
     if (!url) continue;
     const safeName = sanitizeM3UTitle(ch.canonicalName);
-    m3u += `#EXTINF:-1,${safeName}\n${url}\n`;
+    m3u += `#EXTINF:-1,${safeName}\n${vlcOpt}\n${url}\n`;
   }
   return m3u;
 }

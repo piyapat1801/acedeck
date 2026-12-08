@@ -1,6 +1,6 @@
 /* ── Primary Stream Block (Status, Telemetry & Action Bar) ── */
 
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Play,
   Activity,
@@ -13,6 +13,9 @@ import {
   FolderCog,
   EyeOff,
   Loader2,
+  SkipForward,
+  Zap,
+  Radar,
 } from 'lucide-react';
 import type { StreamID, Settings } from '@/types';
 import { Button } from '@/components/ui/button';
@@ -28,6 +31,7 @@ import { cn } from '@/lib/utils';
 import { useStreamActions } from './useStreamActions';
 import { HealthBadge } from './HealthBadge';
 import { TelemetrySummary } from './TelemetrySummary';
+import { getQualityBadgeStyle, selectTopQualityTags } from './qualityBadge';
 
 export interface PrimaryStreamBlockProps {
   channelKey: string;
@@ -36,14 +40,20 @@ export interface PrimaryStreamBlockProps {
   settings: Settings;
   engineOnline: boolean;
   isTesting: boolean;
+  hasBackups?: boolean;
+  isFindingBackups?: boolean;
+  isAnyFindingBackups?: boolean;
   onTest: () => void;
+  onTestChannelBest?: () => void;
+  onFindMoreBackups?: () => void;
+  onSwitchNextBackup?: () => Promise<boolean | void> | void;
   onPin: () => void;
   onEditLogo?: () => void;
   onEditCategory?: () => void;
   onRequestHide?: () => void;
   onNotify?: (message: string, tone?: 'info' | 'error') => void;
   onPlayHls?: (title: string, streamUrl: string, channelKey?: string) => void;
-  onPlayAceOverride?: () => Promise<void> | void;
+  onPlayAceOverride?: () => Promise<boolean | void> | void;
 }
 
 export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
@@ -53,7 +63,13 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
   settings,
   engineOnline,
   isTesting,
+  hasBackups = false,
+  isFindingBackups = false,
+  isAnyFindingBackups = false,
   onTest,
+  onTestChannelBest,
+  onFindMoreBackups,
+  onSwitchNextBackup,
   onPin,
   onEditLogo,
   onEditCategory,
@@ -72,10 +88,23 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
     onPlayAceOverride
   );
 
+  const [switchingBackup, setSwitchingBackup] = useState(false);
+
+  const handleSwitchNextBackup = async () => {
+    if (!onSwitchNextBackup || switchingBackup) return;
+    setSwitchingBackup(true);
+    try {
+      await onSwitchNextBackup();
+    } finally {
+      setSwitchingBackup(false);
+    }
+  };
+
   const probe = sid.lastProbe;
   const isDead = probe?.rating === 'dead';
   const canTest = isHLS || engineOnline;
-  const qualityTags = (sid.qualityTags || []).slice(0, 2);
+  const qualityTags = selectTopQualityTags(sid.qualityTags, 3);
+  const regionTags = (sid.regionTags || []).slice(0, 2);
 
   return (
     <div className="space-y-2.5">
@@ -85,15 +114,33 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
         <Badge variant="outline" className="font-mono text-[11px]">
           {isHLS ? 'HLS' : 'ACE'}
         </Badge>
-        {qualityTags.map(tag => (
-          <Badge key={tag} variant="secondary" className="font-mono text-[11px]">
-            {tag}
+        {regionTags.map(reg => (
+          <Badge
+            key={reg}
+            variant="outline"
+            className="border-blue-500/30 bg-blue-500/10 font-mono text-[11px] text-blue-300"
+          >
+            {reg}
           </Badge>
         ))}
+        {qualityTags.map(tag => {
+          const style = getQualityBadgeStyle(tag);
+          return (
+            <Badge key={tag} variant={style.variant} className={cn('text-[11px]', style.className)}>
+              {tag}
+            </Badge>
+          );
+        })}
         {sid.isPinned && (
           <Badge variant="outline" className="border-amber-500/30 text-amber-400">
             <Pin className="h-3 w-3" />
             ปักหมุด
+          </Badge>
+        )}
+        {isFindingBackups && (
+          <Badge variant="secondary" className="text-[11px]">
+            <Loader2 className="h-3 w-3 animate-spin text-primary" />
+            <span>กำลังหาลิงก์สำรอง...</span>
           </Badge>
         )}
         {playErr && <span className="text-xs font-medium text-red-400">{playErr}</span>}
@@ -108,7 +155,7 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
           variant={isDead ? 'outline' : 'contrast'}
           size="sm"
           onClick={playStream}
-          disabled={launching}
+          disabled={launching || switchingBackup}
           className={cn(
             'h-9 flex-1 sm:h-8 sm:flex-none sm:px-3.5',
             isDead && 'text-muted-foreground hover:text-foreground'
@@ -149,6 +196,24 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
           <Activity className={cn('h-3.5 w-3.5', isTesting && 'animate-spin text-primary')} />
         </Button>
 
+        {hasBackups && onSwitchNextBackup && (
+          <Button
+            variant="outline"
+            size="icon-sm"
+            onClick={() => void handleSwitchNextBackup()}
+            disabled={launching || switchingBackup}
+            aria-label="สลับลิงก์สำรองถัดไป"
+            title={switchingBackup ? 'กำลังสลับลิงก์สำรอง...' : 'กระตุก? สลับไปลิงก์สำรองถัดไปทันที'}
+            className="h-9 w-9 sm:h-8 sm:w-8"
+          >
+            {switchingBackup ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <SkipForward className="h-3.5 w-3.5" />
+            )}
+          </Button>
+        )}
+
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button
@@ -161,6 +226,26 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
+            {onTestChannelBest && hasBackups && (
+              <DropdownMenuItem onClick={onTestChannelBest} disabled={!canTest || isTesting}>
+                <Zap className="h-3.5 w-3.5 text-amber-400" />
+                <span>คัดลิงก์ที่ลื่นที่สุด</span>
+              </DropdownMenuItem>
+            )}
+            {onFindMoreBackups && (
+              <DropdownMenuItem
+                onClick={onFindMoreBackups}
+                disabled={isFindingBackups || isAnyFindingBackups}
+              >
+                {isFindingBackups ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+                ) : (
+                  <Radar className="h-3.5 w-3.5 text-blue-400" />
+                )}
+                <span>{isFindingBackups ? 'กำลังหาลิงก์สำรอง...' : 'หาลิงก์สำรองเพิ่ม'}</span>
+              </DropdownMenuItem>
+            )}
+            {((onTestChannelBest && hasBackups) || onFindMoreBackups) && <DropdownMenuSeparator />}
             <DropdownMenuItem onClick={onPin}>
               <Pin className="h-3.5 w-3.5" />
               <span>{sid.isPinned ? 'ยกเลิกปักหมุดหลัก' : 'ปักหมุดเป็นลิงก์หลัก'}</span>

@@ -2,6 +2,7 @@
 
 import type { CategoryKey, Channel, CurationFilterMode, StreamID } from '../types';
 import { CATEGORIES } from '../types';
+import { isUltraHdStream } from '../../shared/channel-rules.mjs';
 import { getChannelCuration, getHealthPriority, TIER_ORDER } from './curator';
 import { isHLSStream } from './m3u';
 
@@ -9,10 +10,20 @@ const NAME_COLLATOR = new Intl.Collator();
 
 export interface ChannelFilterOptions {
   activeCategory: CategoryKey;
+  sourceFilter?: string | null;
   curationMode: CurationFilterMode;
   searchQuery: string;
   filterSmooth: boolean;
+  filterUltraHd?: boolean;
   filterHideDead: boolean;
+}
+
+export function hasChannelSource(ch: Channel, sourceId: string): boolean {
+  return Array.isArray(ch.ids) && ch.ids.some(id => Array.isArray(id.sources) && id.sources.includes(sourceId));
+}
+
+export function hasChannelUltraHd(ch: Channel): boolean {
+  return Array.isArray(ch.ids) && ch.ids.some(id => isUltraHdStream(id));
 }
 
 export function matchesCurationMode(ch: Channel, curationMode: CurationFilterMode): boolean {
@@ -26,17 +37,29 @@ export function filterChannels(
   channels: Record<string, Channel>,
   opts: ChannelFilterOptions
 ): Record<string, Channel> {
-  const { activeCategory, curationMode, searchQuery, filterSmooth, filterHideDead } = opts;
+  const {
+    activeCategory,
+    sourceFilter = null,
+    curationMode,
+    searchQuery,
+    filterSmooth,
+    filterUltraHd = false,
+    filterHideDead,
+  } = opts;
   const q = searchQuery.trim().toLowerCase();
   const entries = Object.entries(channels);
 
   return Object.fromEntries(
     entries.filter(([_, ch]) => {
-      if (activeCategory !== 'favorites' && !matchesCurationMode(ch, curationMode)) return false;
-      if (activeCategory === 'favorites' && !ch.favorite) return false;
-      if (activeCategory !== 'all' && activeCategory !== 'favorites') {
-        const effectiveCat = ch.manualCategory || ch.category;
-        if (effectiveCat !== activeCategory) return false;
+      if (sourceFilter) {
+        if (!hasChannelSource(ch, sourceFilter)) return false;
+      } else {
+        if (activeCategory !== 'favorites' && !matchesCurationMode(ch, curationMode)) return false;
+        if (activeCategory === 'favorites' && !ch.favorite) return false;
+        if (activeCategory !== 'all' && activeCategory !== 'favorites') {
+          const effectiveCat = ch.manualCategory || ch.category;
+          if (effectiveCat !== activeCategory) return false;
+        }
       }
       if (q) {
         const match =
@@ -52,6 +75,7 @@ export function filterChannels(
       const primary = ch.ids.find(id => id.isPrimary) || ch.ids[0];
       const rating = primary?.lastProbe?.rating;
       if (filterSmooth && rating !== 'smooth') return false;
+      if (filterUltraHd && !hasChannelUltraHd(ch)) return false;
       if (filterHideDead && rating === 'dead') return false;
       return true;
     })
@@ -127,11 +151,39 @@ export function computeCategoryCounts(
   return counts;
 }
 
+export function computeSourceChannelCounts(
+  channels: Record<string, Channel>,
+  sourceIds: string[]
+): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const sid of sourceIds) counts[sid] = 0;
+  if (sourceIds.length === 0) return counts;
+
+  for (const ch of Object.values(channels)) {
+    for (const sid of sourceIds) {
+      if (hasChannelSource(ch, sid)) counts[sid]++;
+    }
+  }
+  return counts;
+}
+
 export function countSmoothChannels(channels: Record<string, Channel>): number {
   let count = 0;
   for (const ch of Object.values(channels)) {
     const primary = ch.ids.find(id => id.isPrimary) || ch.ids[0];
     if (primary?.lastProbe?.rating === 'smooth') count++;
+  }
+  return count;
+}
+
+export function countUltraHdChannels(
+  channels: Record<string, Channel>,
+  curationMode: CurationFilterMode = 'curated'
+): number {
+  let count = 0;
+  for (const ch of Object.values(channels)) {
+    if (!matchesCurationMode(ch, curationMode)) continue;
+    if (hasChannelUltraHd(ch)) count++;
   }
   return count;
 }

@@ -5,6 +5,7 @@ export {
   FORBIDDEN_OBJECT_KEYS,
   hasOwn,
   isPlainObject,
+  isReservedPrototypeKey,
   isForbiddenKey,
   buildEngineUrl,
   isAllowedEngineHost,
@@ -16,4 +17,5 @@ export {
   isAllowedEngineUrl,
   isAllowedEngineOrigin,
   isSameOriginUrl,
+  resolveEngineCallbackUrl,
 } from '../shared/validation.mjs';

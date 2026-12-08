@@ -15,6 +15,9 @@ import {
   EyeOff,
   ChevronDown,
   Loader2,
+  SkipForward,
+  Zap,
+  Radar,
 } from 'lucide-react';
 import type { CategoryKey, Channel, ScheduleEvent, StreamID, Settings } from '@/types';
 import { CATEGORIES } from '@/types';
@@ -41,6 +44,7 @@ export interface ChannelListRowProps {
   settings: Settings;
   engineOnline: boolean;
   testingCid: string | null;
+  findingBackupsKey?: string | null;
   liveEvent?: ScheduleEvent;
   isLastPlayed?: boolean;
   onToggleFavorite: (key: string) => void;
@@ -54,6 +58,9 @@ export interface ChannelListRowProps {
       cidIndex?: number;
     }
   ) => void;
+  onTestChannelBest?: (channelKey: string) => void;
+  onFindMoreBackups?: (channelKey: string) => Promise<void> | void;
+  onSwitchNextBackup?: (channelKey: string) => Promise<boolean | void> | void;
   onPinPrimary: (channelKey: string, cidIndex: number) => void;
   onPromote: (channelKey: string, cidIndex: number) => void;
   onUpdateBanner?: (channelKey: string, bannerUrl: string | undefined) => void;
@@ -61,7 +68,8 @@ export interface ChannelListRowProps {
   onHideChannel?: (channelKey: string) => void;
   onNotify?: (message: string, tone?: 'info' | 'error') => void;
   onPlayHls?: (title: string, streamUrl: string, channelKey?: string) => void;
-  onPlayPrimary?: (channelKey: string) => Promise<void> | void;
+  onPlayPrimary?: (channelKey: string) => Promise<boolean | void> | void;
+  onPlayBackup?: (channelKey: string, cidIndex: number) => Promise<boolean | void> | void;
 }
 
 const ASSIGNABLE_CATEGORIES = CATEGORIES.filter(
@@ -90,10 +98,14 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
     settings,
     engineOnline,
     testingCid,
+    findingBackupsKey,
     liveEvent,
     isLastPlayed = false,
     onToggleFavorite,
     onTestId,
+    onTestChannelBest,
+    onFindMoreBackups,
+    onSwitchNextBackup,
     onPinPrimary,
     onPromote,
     onUpdateBanner,
@@ -102,6 +114,7 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
     onNotify,
     onPlayHls,
     onPlayPrimary,
+    onPlayBackup,
   }: ChannelListRowProps) {
     const [expanded, setExpanded] = useState(false);
     const [imgError, setImgError] = useState(false);
@@ -111,6 +124,7 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
     const [editingCategory, setEditingCategory] = useState(false);
     const [categoryDraft, setCategoryDraft] = useState<string>(channel.manualCategory || '');
     const [confirmingHide, setConfirmingHide] = useState(false);
+    const [switchingBackup, setSwitchingBackup] = useState(false);
 
     const rawLogoSrc = channel.bannerUrl || channel.logoUrl || '';
     const activeLogoSrc = /^https?:\/\//i.test(rawLogoSrc) ? rawLogoSrc : '';
@@ -158,6 +172,7 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
       onUpdateBanner?.(channelKey, trimmed || undefined);
       setBannerError('');
       setEditingBanner(false);
+      onNotify?.(trimmed ? 'อัปเดตโลโก้ช่องแล้ว' : 'ลบโลโก้ช่องแล้ว', 'info');
     };
 
     const clearBanner = () => {
@@ -165,6 +180,17 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
       setBannerError('');
       onUpdateBanner?.(channelKey, undefined);
       setEditingBanner(false);
+      onNotify?.('ลบโลโก้ช่องแล้ว', 'info');
+    };
+
+    const handleSwitchNextBackup = async () => {
+      if (!onSwitchNextBackup || switchingBackup) return;
+      setSwitchingBackup(true);
+      try {
+        await onSwitchNextBackup(channelKey);
+      } finally {
+        setSwitchingBackup(false);
+      }
     };
 
     const saveCategory = () => {
@@ -224,12 +250,37 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
                     ล่าสุด
                   </Badge>
                 )}
+                {primary.isPinned && (
+                  <Badge
+                    variant="outline"
+                    className="border-amber-500/30 px-1.5 py-0 text-[10px] text-amber-400"
+                  >
+                    <Pin className="h-2.5 w-2.5" /> ปักหมุด
+                  </Badge>
+                )}
+                {findingBackupsKey === channelKey && (
+                  <Badge variant="secondary" className="text-[11px]">
+                    <Loader2 className="h-3 w-3 animate-spin text-primary" />
+                    <span>กำลังหาลิงก์สำรอง...</span>
+                  </Badge>
+                )}
+                {switchingBackup && (
+                  <Badge variant="secondary" className="text-[11px]">
+                    <Loader2 className="h-3 w-3 animate-spin text-primary" />
+                    <span>กำลังสลับ...</span>
+                  </Badge>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs leading-normal text-muted-foreground">
                 <span>{CATEGORY_LABEL[effectiveCategory] || effectiveCategory}</span>
                 {tier === 'S' && <span className="font-mono text-[11px] font-semibold text-amber-400">Tier S</span>}
                 <span className="font-mono text-[11px]">{isHLS ? 'HLS' : 'ACE'}</span>
+                {(primary.regionTags || []).slice(0, 2).map(reg => (
+                  <span key={reg} className="font-mono text-[11px] text-blue-300">
+                    {reg}
+                  </span>
+                ))}
                 {probe && probe.rating !== 'untested' && !isHLS && probe.peers >= 0 && (
                   <span className="font-mono text-[11px] tabular-nums">{probe.peers} peers</span>
                 )}
@@ -265,7 +316,7 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
               variant={isDead ? 'outline' : 'contrast'}
               size="sm"
               onClick={playStream}
-              disabled={launching}
+              disabled={launching || switchingBackup}
               className={cn('h-8 px-3', isDead && 'text-muted-foreground hover:text-foreground')}
             >
               {launching ? (
@@ -312,11 +363,52 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
+                {backups.length > 0 && onSwitchNextBackup && (
+                  <DropdownMenuItem
+                    onClick={() => void handleSwitchNextBackup()}
+                    disabled={switchingBackup}
+                  >
+                    {switchingBackup ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+                    ) : (
+                      <SkipForward className="h-3.5 w-3.5" />
+                    )}
+                    <span>{switchingBackup ? 'กำลังสลับ...' : 'สลับลิงก์สำรองถัดไป'}</span>
+                  </DropdownMenuItem>
+                )}
+                {backups.length > 0 && onTestChannelBest && (
+                  <DropdownMenuItem onClick={() => onTestChannelBest(channelKey)} disabled={!canTest || isTesting}>
+                    <Zap className="h-3.5 w-3.5 text-amber-400" />
+                    <span>คัดลิงก์ที่ลื่นที่สุด</span>
+                  </DropdownMenuItem>
+                )}
+                {onFindMoreBackups && (
+                  <DropdownMenuItem
+                    onClick={() => void onFindMoreBackups(channelKey)}
+                    disabled={Boolean(findingBackupsKey)}
+                  >
+                    {findingBackupsKey === channelKey ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+                    ) : (
+                      <Radar className="h-3.5 w-3.5 text-blue-400" />
+                    )}
+                    <span>{findingBackupsKey === channelKey ? 'กำลังหาลิงก์สำรอง...' : 'หาลิงก์สำรองเพิ่ม'}</span>
+                  </DropdownMenuItem>
+                )}
+                {(backups.length > 0 || onFindMoreBackups) && <DropdownMenuSeparator />}
                 <DropdownMenuItem onClick={downloadVlcPlaylist}>
                   <Tv className="h-3.5 w-3.5" />
                   <span>ดาวน์โหลด .m3u (VLC)</span>
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => onPinPrimary(channelKey, primaryIdx)}>
+                <DropdownMenuItem
+                  onClick={() => {
+                    onPinPrimary(channelKey, primaryIdx);
+                    onNotify?.(
+                      primary.isPinned ? 'ยกเลิกปักหมุดหลักแล้ว' : 'ปักหมุดเป็นลิงก์หลักแล้ว',
+                      'info'
+                    );
+                  }}
+                >
                   <Pin className="h-3.5 w-3.5" />
                   <span>{primary.isPinned ? 'ยกเลิกปักหมุดหลัก' : 'ปักหมุดเป็นลิงก์หลัก'}</span>
                 </DropdownMenuItem>
@@ -494,9 +586,13 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
                       cidIndex: idx,
                     })
                   }
-                  onPromote={() => onPromote(channelKey, idx)}
+                  onPromote={() => {
+                    onPromote(channelKey, idx);
+                    onNotify?.('ตั้งลิงก์สำรองเป็นลิงก์หลักแล้ว', 'info');
+                  }}
                   onNotify={onNotify}
                   onPlayHls={onPlayHls ? (title, url) => onPlayHls(title, url, channelKey) : undefined}
+                  onPlayAceOverride={onPlayBackup ? () => onPlayBackup(channelKey, idx) : undefined}
                 />
               );
             })}

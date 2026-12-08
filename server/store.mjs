@@ -1,4 +1,4 @@
-// ── AceDeck Server — Store Persistence, Presets, Write Mutex & v2 Auto-Migration ──
+// ── AceDeck Server — Store Persistence, Presets, Write Mutex & v4 Auto-Migration ──
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync, renameSync, copyFileSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -7,12 +7,15 @@ import {
   normalizeChannelName,
   generateChannelKey,
   categorizeChannel,
-  curateChannel,
+  isValidStreamEntry,
+  rankStreamIds,
 } from '../shared/channel-rules.mjs';
+import { reconcileAndMergeChannels } from './channel-merge.mjs';
 import {
   hasOwn,
   isPlainObject,
   isForbiddenKey,
+  isReservedPrototypeKey,
   sanitizeHiddenChannels,
   sanitizeChannelsMap,
 } from './validation.mjs';
@@ -22,9 +25,14 @@ const DATA_DIR = process.env.ACEDECK_DATA_DIR || join(__dirname, '..', 'data');
 const STORE_PATH = join(DATA_DIR, 'store.json');
 const PRESETS_PATH = join(__dirname, 'verified-presets.json');
 
+export const CURRENT_STORE_VERSION = 4;
+
 const OBSOLETE_PRESET_IDS = new Set([
   'preset-acestream-api-sport',
   'preset-acestream-api-bein',
+  'preset-search-ace-f1',
+  'preset-search-ace-bein',
+  'preset-search-ace-sky',
 ]);
 
 const TRANSIENT_READ_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'EMFILE', 'ENFILE', 'EAGAIN']);
@@ -94,8 +102,16 @@ export function withStoreLock(fn) {
 
 export function defaultStore() {
   return {
-    storeVersion: 2,
-    settings: { engineHost: '127.0.0.1', enginePort: 6878, probeDurationSec: 10, autoPromote: true },
+    storeVersion: CURRENT_STORE_VERSION,
+    settings: {
+      engineHost: '127.0.0.1',
+      enginePort: 6878,
+      probeDurationSec: 10,
+      autoPromote: true,
+      preferredPlayer: 'auto',
+      vlcNetworkCachingMs: 5000,
+      autoSyncIntervalHours: 3,
+    },
     sources: [],
     channels: {},
     schedule: [],
@@ -103,6 +119,15 @@ export function defaultStore() {
   };
 }
 
+function sanitizeSettings(raw) {
+  const out = { ...defaultStore().settings };
+  if (!isPlainObject(raw)) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    if (!k || isReservedPrototypeKey(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
 export function loadPresets() {
   if (cachedPresets !== null) {
     return cloneJson(cachedPresets);
@@ -153,12 +178,26 @@ export function migrateStoreIfNeeded(parsed, storePath = null, options = {}) {
   if (!isPlainObject(parsed)) return parsed;
   const fsOps = options.fsOps || defaultFsOps;
   const currentVersion = typeof parsed.storeVersion === 'number' ? parsed.storeVersion : 0;
+  const hasReservedRootKey = Object.keys(parsed).some(isReservedPrototypeKey);
+  const rawSettings = isPlainObject(parsed.settings) ? parsed.settings : null;
+  const hasReservedSettingsKey = rawSettings ? Object.keys(rawSettings).some(isReservedPrototypeKey) : false;
   const rawChannels = isPlainObject(parsed.channels) ? parsed.channels : {};
   const hasEmptyKey = hasOwn(rawChannels, '');
+  const hasReservedChannelKey = Object.keys(rawChannels).some(isReservedPrototypeKey);
+  const rawHidden = isPlainObject(parsed.hiddenChannels) ? parsed.hiddenChannels : null;
+  const hasReservedHiddenKey = rawHidden ? Object.keys(rawHidden).some(isReservedPrototypeKey) : false;
 
-  if (currentVersion >= 2 && !hasEmptyKey) {
+  if (
+    currentVersion >= CURRENT_STORE_VERSION &&
+    !hasReservedRootKey &&
+    !hasReservedSettingsKey &&
+    !hasEmptyKey &&
+    !hasReservedChannelKey &&
+    !hasReservedHiddenKey
+  ) {
     return {
       ...parsed,
+      settings: sanitizeSettings(parsed.settings),
       channels: sanitizeChannelsMap(rawChannels),
       hiddenChannels: sanitizeHiddenChannels(parsed.hiddenChannels),
     };
@@ -174,11 +213,11 @@ export function migrateStoreIfNeeded(parsed, storePath = null, options = {}) {
     }
   }
 
-  // 2. Copy all non-empty, non-forbidden channel entries and split any legacy channels[''] bucket
-  const migratedChannels = {};
+  // 2. Copy all non-empty, non-reserved channel entries and split any legacy channels[''] bucket
+  const preMergedChannels = {};
   for (const [k, ch] of Object.entries(rawChannels)) {
     if (isForbiddenKey(k) || !isPlainObject(ch)) continue;
-    migratedChannels[k] = {
+    preMergedChannels[k] = {
       ...ch,
       canonicalName: typeof ch.canonicalName === 'string' ? ch.canonicalName : k,
       ids: Array.isArray(ch.ids) ? ch.ids.filter(isPlainObject).map(id => ({ ...id })) : [],
@@ -189,13 +228,13 @@ export function migrateStoreIfNeeded(parsed, storePath = null, options = {}) {
     for (const id of rawChannels[''].ids) {
       if (!isPlainObject(id)) continue;
       const rawName = id.originalName || id.cid || id.streamUrl || 'unknown';
-      const { canonical, tags: qualityTags } = normalizeChannelName(rawName);
+      const { canonical, tags: qualityTags, regions: regionTags } = normalizeChannelName(rawName);
       const newKey = generateChannelKey(canonical, id.cid || id.streamUrl || rawName);
       if (isForbiddenKey(newKey)) continue;
       const idTags = Array.isArray(id.tags) ? id.tags : [];
 
-      if (!hasOwn(migratedChannels, newKey)) {
-        migratedChannels[newKey] = {
+      if (!hasOwn(preMergedChannels, newKey)) {
+        preMergedChannels[newKey] = {
           canonicalName: canonical,
           category: categorizeChannel(canonical, idTags),
           favorite: false,
@@ -203,11 +242,12 @@ export function migrateStoreIfNeeded(parsed, storePath = null, options = {}) {
           ids: [{
             ...id,
             qualityTags: Array.isArray(id.qualityTags) && id.qualityTags.length > 0 ? id.qualityTags : qualityTags,
+            regionTags: regionTags.length > 0 ? regionTags : id.regionTags,
             isPrimary: true,
           }],
         };
       } else {
-        const target = migratedChannels[newKey];
+        const target = preMergedChannels[newKey];
         const dup = target.ids.some(existing =>
           (id.cid && existing.cid === id.cid) ||
           (id.streamUrl && existing.streamUrl === id.streamUrl)
@@ -216,6 +256,7 @@ export function migrateStoreIfNeeded(parsed, storePath = null, options = {}) {
           target.ids.push({
             ...id,
             qualityTags: Array.isArray(id.qualityTags) && id.qualityTags.length > 0 ? id.qualityTags : qualityTags,
+            regionTags: regionTags.length > 0 ? regionTags : id.regionTags,
             isPrimary: target.ids.length === 0,
           });
         }
@@ -223,14 +264,19 @@ export function migrateStoreIfNeeded(parsed, storePath = null, options = {}) {
     }
   }
 
-  // 3. Re-categorize every channel (respecting manualCategory) and re-curate
-  for (const [k, ch] of Object.entries(migratedChannels)) {
-    const tags = Array.isArray(ch.ids) ? ch.ids.flatMap(i => (Array.isArray(i.tags) ? i.tags : [])) : [];
-    const category = ch.manualCategory || categorizeChannel(ch.canonicalName, tags);
-    const updated = { ...ch, category };
-    const { tier, curationScore } = curateChannel(updated);
-    migratedChannels[k] = { ...updated, tier, curationScore };
-  }
+  // 3. Reconcile fragmented channels, extract regionTags, re-rank streams & re-curate
+  const { channels: migratedChannels, keyRemap } = reconcileAndMergeChannels(preMergedChannels);
+
+  // Remap any schedule linkedChannels whose keys were merged in step 3
+  const rawSchedule = Array.isArray(parsed.schedule) ? parsed.schedule : [];
+  const hasRemap = Object.keys(keyRemap).length > 0;
+  const migratedSchedule = hasRemap
+    ? rawSchedule.map(ev => {
+        if (!ev || !Array.isArray(ev.linkedChannels)) return ev;
+        const mapped = [...new Set(ev.linkedChannels.map(k => (hasOwn(keyRemap, k) ? keyRemap[k] : k)))];
+        return { ...ev, linkedChannels: mapped };
+      })
+    : rawSchedule;
 
   // 4. Upgrade legacy presets ONLY when store already has at least one preset-* source
   let migratedSources = Array.isArray(parsed.sources) ? [...parsed.sources] : [];
@@ -248,13 +294,14 @@ export function migrateStoreIfNeeded(parsed, storePath = null, options = {}) {
   }
 
   const migrated = {
-    ...defaultStore(),
-    ...parsed,
-    storeVersion: 2,
-    settings: { ...defaultStore().settings, ...(isPlainObject(parsed.settings) ? parsed.settings : {}) },
+    storeVersion: CURRENT_STORE_VERSION,
+    settings: sanitizeSettings(parsed.settings),
     sources: migratedSources,
     channels: migratedChannels,
-    schedule: Array.isArray(parsed.schedule) ? parsed.schedule : [],
+    schedule: migratedSchedule,
+    ...(typeof parsed.lastScheduleSyncAt === 'string' && parsed.lastScheduleSyncAt
+      ? { lastScheduleSyncAt: parsed.lastScheduleSyncAt }
+      : {}),
     hiddenChannels: sanitizeHiddenChannels(parsed.hiddenChannels),
   };
 
@@ -262,6 +309,27 @@ export function migrateStoreIfNeeded(parsed, storePath = null, options = {}) {
     saveStore(migrated, storePath, options);
   }
   return migrated;
+}
+
+function sanitizeChannelsInMemory(store) {
+  if (!isPlainObject(store) || !isPlainObject(store.channels)) return store;
+  const cleanChannels = {};
+  for (const [key, ch] of Object.entries(store.channels)) {
+    if (!key || isReservedPrototypeKey(key) || !isPlainObject(ch)) continue;
+    if (Array.isArray(ch.ids) && ch.ids.length > 0) {
+      const validIds = ch.ids.filter(isValidStreamEntry);
+      if (validIds.length !== ch.ids.length) {
+        if (validIds.length > 0 && !validIds.some(id => id.isPrimary)) {
+          ch.ids = validIds.map((id, idx) => ({ ...id, isPrimary: idx === 0 }));
+        } else {
+          ch.ids = validIds;
+        }
+      }
+    }
+    cleanChannels[key] = ch;
+  }
+  store.channels = cleanChannels;
+  return store;
 }
 
 export function loadStore(storePath = STORE_PATH, options = {}) {
@@ -323,18 +391,18 @@ export function loadStore(storePath = STORE_PATH, options = {}) {
     return defaultStore();
   }
 
-  const base = {
-    ...defaultStore(),
-    ...parsed,
-    storeVersion: typeof parsed.storeVersion === 'number' ? parsed.storeVersion : 0,
-    settings: { ...defaultStore().settings, ...(isPlainObject(parsed.settings) ? parsed.settings : {}) },
-    sources: Array.isArray(parsed.sources) ? parsed.sources.filter(isPlainObject) : [],
-    channels: isPlainObject(parsed.channels) ? parsed.channels : {},
-    schedule: Array.isArray(parsed.schedule) ? parsed.schedule.filter(isPlainObject) : [],
-    hiddenChannels: sanitizeHiddenChannels(parsed.hiddenChannels),
-  };
-
-  const result = migrateStoreIfNeeded(base, storePath, options);
+  const migrated = migrateStoreIfNeeded(parsed, storePath, options);
+  const normalized = sanitizeChannelsInMemory({
+    storeVersion: typeof migrated.storeVersion === 'number' ? migrated.storeVersion : CURRENT_STORE_VERSION,
+    settings: sanitizeSettings(migrated.settings),
+    sources: Array.isArray(migrated.sources) ? migrated.sources.filter(isPlainObject) : [],
+    channels: isPlainObject(migrated.channels) ? migrated.channels : {},
+    schedule: Array.isArray(migrated.schedule) ? migrated.schedule.filter(isPlainObject) : [],
+    ...(typeof migrated.lastScheduleSyncAt === 'string' && migrated.lastScheduleSyncAt
+      ? { lastScheduleSyncAt: migrated.lastScheduleSyncAt }
+      : {}),
+    hiddenChannels: sanitizeHiddenChannels(migrated.hiddenChannels),
+  });
 
   if (useCache) {
     try {
@@ -344,14 +412,14 @@ export function loadStore(storePath = STORE_PATH, options = {}) {
         ctimeMs: st.ctimeMs,
         size: st.size,
         ino: st.ino,
-        data: cloneJson(result),
+        data: cloneJson(normalized),
       });
     } catch {
       storeCache.delete(storePath);
     }
   }
 
-  return result;
+  return normalized;
 }
 
 function backupCorruptStore(storePath, fsOps) {
@@ -379,9 +447,11 @@ export function saveStore(store, targetPath = STORE_PATH, options = {}) {
       useCache &&
       isPlainObject(store) &&
       typeof store.storeVersion === 'number' &&
-      store.storeVersion >= 2 &&
+      store.storeVersion >= CURRENT_STORE_VERSION &&
+      !Object.keys(store).some(isReservedPrototypeKey) &&
       isPlainObject(store.channels) &&
-      !hasOwn(store.channels, '');
+      !hasOwn(store.channels, '') &&
+      !Object.keys(store.channels).some(isReservedPrototypeKey);
     if (canCacheSaved) {
       try {
         const st = statSync(targetPath);
@@ -406,3 +476,5 @@ export function saveStore(store, targetPath = STORE_PATH, options = {}) {
     throw err;
   }
 }
+
+export { rankStreamIds };

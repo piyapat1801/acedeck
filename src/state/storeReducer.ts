@@ -24,9 +24,11 @@ export interface AppState {
   store: AppStore;
   engine: EngineStatus;
   activeCategory: CategoryKey;
+  activeSourceFilter: string | null;
   curationMode: CurationFilterMode;
   searchQuery: string;
   filterSmooth: boolean;
+  filterUltraHd: boolean;
   filterHideDead: boolean;
   sortBy: 'score' | 'name' | 'peers';
   showSources: boolean;
@@ -38,14 +40,18 @@ export type Action =
   | { type: 'SET_STORE'; store: AppStore }
   | { type: 'SET_ENGINE'; engine: EngineStatus }
   | { type: 'SET_CATEGORY'; category: CategoryKey }
+  | { type: 'SET_SOURCE_FILTER'; sourceId: string | null }
   | { type: 'SET_CURATION_MODE'; mode: CurationFilterMode }
   | { type: 'SET_SEARCH'; query: string }
   | { type: 'TOGGLE_SMOOTH' }
+  | { type: 'TOGGLE_ULTRA_HD' }
   | { type: 'TOGGLE_HIDE_DEAD' }
   | { type: 'SET_SORT'; sortBy: 'score' | 'name' | 'peers' }
   | { type: 'UPDATE_PROBE'; channelKey: string; cidIndex: number; telemetry: TelemetryResult }
+  | { type: 'UPDATE_STREAM_KIND'; channelKey: string; cidIndex: number; streamKind: 'content_id' | 'infohash' }
+  | { type: 'RECORD_PLAY_FAILURE'; channelKey: string; cidIndex: number; reason?: string }
   | { type: 'SET_CHANNELS'; channels: Record<string, Channel>; unhidePresent?: boolean }
-  | { type: 'SET_SCHEDULE'; schedule: ScheduleEvent[] }
+  | { type: 'SET_SCHEDULE'; schedule: ScheduleEvent[]; lastScheduleSyncAt?: string }
   | { type: 'TOGGLE_FAVORITE'; channelKey: string }
   | { type: 'PIN_PRIMARY'; channelKey: string; cidIndex: number }
   | { type: 'PROMOTE'; channelKey: string; cidIndex: number }
@@ -70,7 +76,15 @@ export type Action =
   | { type: 'LOAD_DEMO' };
 
 export const defaultStore: AppStore = {
-  settings: { engineHost: '127.0.0.1', enginePort: 6878, probeDurationSec: 10, autoPromote: true },
+  settings: {
+    engineHost: '127.0.0.1',
+    enginePort: 6878,
+    probeDurationSec: 10,
+    autoPromote: true,
+    preferredPlayer: 'auto',
+    vlcNetworkCachingMs: 5000,
+    autoSyncIntervalHours: 3,
+  },
   sources: [],
   channels: {},
   schedule: [],
@@ -81,9 +95,11 @@ export const defaultState: AppState = {
   store: defaultStore,
   engine: { online: false, version: null, host: '127.0.0.1', port: 6878 },
   activeCategory: 'all',
+  activeSourceFilter: null,
   curationMode: 'curated',
   searchQuery: '',
   filterSmooth: false,
+  filterUltraHd: false,
   filterHideDead: false,
   sortBy: 'score',
   showSources: false,
@@ -96,7 +112,6 @@ export function storeReducer(state: AppState, action: Action): AppState {
 
   switch (action.type) {
     case 'SET_STORE': {
-      const rawStore = isPlainObject(action.store) ? action.store : {};
       const rawSettings: Record<string, unknown> = isPlainObject(action.store?.settings)
         ? action.store.settings
         : {};
@@ -123,6 +138,26 @@ export function storeReducer(state: AppState, action: Action): AppState {
           typeof rawSettings.autoPromote === 'boolean'
             ? rawSettings.autoPromote
             : defaultStore.settings.autoPromote,
+        preferredPlayer:
+          rawSettings.preferredPlayer === 'auto' ||
+          rawSettings.preferredPlayer === 'aceplayer' ||
+          rawSettings.preferredPlayer === 'vlc'
+            ? rawSettings.preferredPlayer
+            : defaultStore.settings.preferredPlayer,
+        vlcNetworkCachingMs:
+          typeof rawSettings.vlcNetworkCachingMs === 'number' &&
+          Number.isFinite(rawSettings.vlcNetworkCachingMs) &&
+          rawSettings.vlcNetworkCachingMs >= 500 &&
+          rawSettings.vlcNetworkCachingMs <= 30000
+            ? rawSettings.vlcNetworkCachingMs
+            : defaultStore.settings.vlcNetworkCachingMs,
+        autoSyncIntervalHours:
+          typeof rawSettings.autoSyncIntervalHours === 'number' &&
+          Number.isFinite(rawSettings.autoSyncIntervalHours) &&
+          rawSettings.autoSyncIntervalHours >= 0 &&
+          rawSettings.autoSyncIntervalHours <= 72
+            ? rawSettings.autoSyncIntervalHours
+            : defaultStore.settings.autoSyncIntervalHours,
       };
       const safeChannels = sanitizeChannelsMap<Record<string, Channel>>(action.store?.channels);
       const safeHidden = sanitizeHiddenChannels(action.store?.hiddenChannels);
@@ -132,11 +167,22 @@ export function storeReducer(state: AppState, action: Action): AppState {
       const safeSchedule = Array.isArray(action.store?.schedule)
         ? (action.store.schedule.filter(isPlainObject) as unknown as ScheduleEvent[])
         : [];
+      const safeLastScheduleSyncAt =
+        action.store?.lastScheduleSyncAt === null ||
+        (typeof action.store?.lastScheduleSyncAt === 'string' &&
+          action.store.lastScheduleSyncAt.length <= 64)
+          ? action.store.lastScheduleSyncAt
+          : undefined;
       return {
         ...state,
         store: {
           ...defaultStore,
-          ...rawStore,
+          ...(typeof action.store?.storeVersion === 'number'
+            ? { storeVersion: action.store.storeVersion }
+            : {}),
+          ...(safeLastScheduleSyncAt !== undefined
+            ? { lastScheduleSyncAt: safeLastScheduleSyncAt }
+            : {}),
           settings: safeSettings,
           sources: safeSources,
           channels: safeChannels,
@@ -148,16 +194,27 @@ export function storeReducer(state: AppState, action: Action): AppState {
     case 'SET_ENGINE':
       return { ...state, engine: action.engine };
     case 'SET_CATEGORY':
-      return { ...state, activeCategory: action.category };
+      return { ...state, activeCategory: action.category, activeSourceFilter: null };
+    case 'SET_SOURCE_FILTER':
+      return {
+        ...state,
+        activeSourceFilter: action.sourceId,
+        ...(action.sourceId ? { activeCategory: 'all' as CategoryKey } : {}),
+      };
     case 'SET_CURATION_MODE':
       return { ...state, curationMode: action.mode };
     case 'SET_SCHEDULE':
       s.store.schedule = action.schedule;
+      if (action.lastScheduleSyncAt) {
+        s.store.lastScheduleSyncAt = action.lastScheduleSyncAt;
+      }
       return s;
     case 'SET_SEARCH':
       return { ...state, searchQuery: action.query };
     case 'TOGGLE_SMOOTH':
       return { ...state, filterSmooth: !state.filterSmooth };
+    case 'TOGGLE_ULTRA_HD':
+      return { ...state, filterUltraHd: !state.filterUltraHd };
     case 'TOGGLE_HIDE_DEAD':
       return { ...state, filterHideDead: !state.filterHideDead };
     case 'SET_SORT':
@@ -166,9 +223,11 @@ export function storeReducer(state: AppState, action: Action): AppState {
       return {
         ...state,
         activeCategory: 'all',
+        activeSourceFilter: null,
         curationMode: 'curated',
         searchQuery: '',
         filterSmooth: false,
+        filterUltraHd: false,
         filterHideDead: false,
       };
 
@@ -179,7 +238,68 @@ export function storeReducer(state: AppState, action: Action): AppState {
       if (action.cidIndex < 0 || action.cidIndex >= existing.ids.length) return state;
 
       const ids = [...existing.ids];
-      ids[action.cidIndex] = { ...ids[action.cidIndex], lastProbe: action.telemetry };
+      const prevId = ids[action.cidIndex];
+      const nextFailCount =
+        action.telemetry.rating === 'dead'
+          ? (typeof prevId.failCount === 'number' ? prevId.failCount : 0) + 1
+          : 0;
+      ids[action.cidIndex] = {
+        ...prevId,
+        lastProbe: action.telemetry,
+        failCount: nextFailCount,
+      };
+      const updated: Channel = { ...existing, ids };
+      const { tier, curationScore } = curateChannel(updated);
+      updated.tier = tier;
+      updated.curationScore = curationScore;
+
+      s.store.channels = { ...s.store.channels, [action.channelKey]: updated };
+      return s;
+    }
+
+    case 'UPDATE_STREAM_KIND': {
+      if (!Object.prototype.hasOwnProperty.call(s.store.channels, action.channelKey)) return state;
+      const existing = s.store.channels[action.channelKey];
+      if (!existing || !Array.isArray(existing.ids)) return state;
+      if (action.cidIndex < 0 || action.cidIndex >= existing.ids.length) return state;
+
+      const prevId = existing.ids[action.cidIndex];
+      if (prevId.streamKind === action.streamKind) return state;
+
+      const ids = [...existing.ids];
+      ids[action.cidIndex] = { ...prevId, streamKind: action.streamKind };
+      s.store.channels = {
+        ...s.store.channels,
+        [action.channelKey]: { ...existing, ids },
+      };
+      return s;
+    }
+
+    case 'RECORD_PLAY_FAILURE': {
+      if (!Object.prototype.hasOwnProperty.call(s.store.channels, action.channelKey)) return state;
+      const existing = s.store.channels[action.channelKey];
+      if (!existing || !Array.isArray(existing.ids)) return state;
+      if (action.cidIndex < 0 || action.cidIndex >= existing.ids.length) return state;
+
+      const ids = [...existing.ids];
+      const prevId = ids[action.cidIndex];
+      const nextFailCount = (typeof prevId.failCount === 'number' ? prevId.failCount : 0) + 1;
+      ids[action.cidIndex] = {
+        ...prevId,
+        failCount: nextFailCount,
+        lastProbe: {
+          score: 0,
+          rating: 'dead',
+          startupMs: null,
+          avgSpeedKbps: 0,
+          peakSpeedKbps: 0,
+          minSpeedKbps: 0,
+          peers: 0,
+          rebufferCount: 0,
+          finalStatus: action.reason || 'play-offline',
+          testedAt: new Date().toISOString(),
+        },
+      };
       const updated: Channel = { ...existing, ids };
       const { tier, curationScore } = curateChannel(updated);
       updated.tier = tier;

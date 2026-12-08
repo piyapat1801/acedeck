@@ -443,6 +443,8 @@ function startBackend() {
       ...process.env,
       ACEDECK_PORT: String(APP_PORT),
       ACEDECK_DATA_DIR: TEMP_DATA_DIR,
+      ACEDECK_DISABLE_BG_SYNC: '1',
+      ACEDECK_LOCAL_SOURCES_PATH: join(TEMP_DATA_DIR, 'sources.local.json'),
       ACEDECK_DISCOVER_API_URL: `${MOCK_SOURCE_URL}/discover-api`,
       ACEDECK_ESPN_BASE_URL: `${MOCK_SOURCE_URL}/espn`,
       ACEDECK_JOLPI_F1_URL: `${MOCK_SOURCE_URL}/jolpi-f1`,
@@ -1827,11 +1829,15 @@ async function testJourney13CardBackupsAndListView(page) {
 
   const primaryAfterPromote = (await oneCard.textContent()) || '';
   const swappedToOther =
-    hasOkPrimary && primaryAfterPromote.includes(ID_FAILOVER_DEAD.slice(0, 10));
+    hasOkPrimary &&
+    primaryAfterPromote.includes('ออฟไลน์') &&
+    primaryAfterPromote.includes('0 peers') &&
+    !primaryAfterPromote.includes(ID_FAILOVER_OK.slice(0, 10));
   // Promote working link back so card stays healthy
   await oneCard.locator('button[aria-label="ตั้งเป็นลิงก์หลัก"]').click();
+  const restoredPrimaryText = (await oneCard.textContent()) || '';
   record(
-    backupRowVisible && swappedToOther,
+    backupRowVisible && swappedToOther && restoredPrimaryText.includes(ID_FAILOVER_OK.slice(0, 10)),
     'J13.1 Expanding ลิงก์สำรอง and clicking ตั้งเป็นลิงก์หลัก swaps primary CID'
   );
 
@@ -1882,7 +1888,7 @@ async function testJourney13CardBackupsAndListView(page) {
   const lastPlayedBadgeCard = await isVisibleSafe(skyCard.getByText('ล่าสุด', { exact: true }), 5000);
 
   await page.locator('button[aria-label="มุมมองรายการกะทัดรัด"]').click();
-  const listRowSky = page.locator('main > div > div').filter({
+  const listRowSky = page.locator('main > div > div > div').filter({
     has: page.locator('h3', { hasText: /^Sky Sports Premier League$/ }),
   }).first();
   const lastPlayedInList = await isVisibleSafe(listRowSky.getByText('ล่าสุด', { exact: true }), 4000);
@@ -1946,11 +1952,15 @@ async function testJourney14ScheduleDiscoverSettings(page) {
 
   const discoverDialog = page.locator('[role="dialog"]', { hasText: 'ค้นหาช่องสด' });
   await discoverDialog.waitFor({ state: 'visible', timeout: 5000 });
+  const emptyDiscoverVisible = await isVisibleSafe(discoverDialog.getByText('ไม่พบช่องที่ตรงกับคำค้นหา'), 8000);
   const prefilledVal = await discoverDialog.locator('input[aria-label="คำค้นหาช่องสด"]').inputValue();
-  const emptyDiscoverVisible = await isVisibleSafe(discoverDialog.getByText('ไม่พบช่องที่ตรงกับคำค้นหา'), 6000);
+  const j144Notes = emptyDiscoverVisible && prefilledVal === 'zzzzempty'
+    ? ''
+    : `prefilled=${prefilledVal}, empty=${emptyDiscoverVisible}`;
   record(
     prefilledVal === 'zzzzempty' && emptyDiscoverVisible,
-    'J14.4 No-match search CTA opens Discover with prefilled query and renders empty results state'
+    'J14.4 No-match search CTA opens Discover with prefilled query and renders empty results state',
+    j144Notes
   );
 
   // J14.5: Direct Play from DiscoverDialog
@@ -1983,7 +1993,7 @@ async function testJourney14ScheduleDiscoverSettings(page) {
 
   await sidebar.locator('button[aria-label="ตั้งค่า"]').click();
   await settingsDialog.waitFor({ state: 'visible', timeout: 4000 });
-  const savedDurationVisible = await isVisibleSafe(settingsDialog.getByText('12 วินาที'), 3000);
+  const savedDurationVisible = await isVisibleSafe(settingsDialog.getByText('12 วินาที', { exact: true }), 3000);
   const autoPromoteUnchecked =
     (await settingsDialog.locator('#settings-autopromote').getAttribute('aria-checked')) === 'false';
   record(
@@ -2001,6 +2011,805 @@ async function testJourney14ScheduleDiscoverSettings(page) {
     demoCount > 0,
     'J14.7 Confirming Demo Data load replaces library and renders demo channels',
     `demoCards=${demoCount}`
+  );
+}
+
+// ══════════════════════════════════════════════════════════════
+//  JOURNEY 15: COMPREHENSIVE INTERACTIVE CONTROLS, PARITY & ASYNC FEEDBACK AUDIT
+// ══════════════════════════════════════════════════════════════
+
+async function dismissToastIfVisible(page) {
+  const dismissBtn = page.locator('button[aria-label="ปิดการแจ้งเตือน"]');
+  if (await dismissBtn.isVisible().catch(() => false)) {
+    await dismissBtn.click().catch(() => {});
+    await sleep(100);
+  }
+}
+
+async function testJourney15InteractiveControlsAudit(page) {
+  console.log('\n── Journey 15: Comprehensive Interactive Controls, Parity & Async Feedback Audit ──');
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const sidebar = getDesktopSidebar(page);
+
+  // J15.1: BackupExportTab — Export JSON toast, invalid source URL rejection, and clean import setup
+  await sidebar.locator('button[aria-label="แหล่งข้อมูล"]').click();
+  const sourcesDialog = page.locator('[role="dialog"]', { hasText: 'จัดการแหล่งข้อมูล' });
+  await sourcesDialog.waitFor({ state: 'visible', timeout: 5000 });
+  await sourcesDialog.getByRole('tab', { name: 'สำรองและส่งออก' }).click();
+
+  await dismissToastIfVisible(page);
+  const [jsonDl] = await Promise.all([
+    page.waitForEvent('download', { timeout: 5000 }),
+    sourcesDialog.getByRole('button', { name: 'ดาวน์โหลดไฟล์สำรอง (.json)' }).click(),
+  ]);
+  const jsonExportToast = await isVisibleSafe(
+    page.locator('[role="status"]').filter({ hasText: 'ดาวน์โหลดไฟล์สำรอง (.json) แล้ว' }),
+    4000
+  );
+  record(
+    jsonDl.suggestedFilename().endsWith('.json') && jsonExportToast,
+    'J15.1 Export JSON triggers download and confirmation toast',
+    jsonDl.suggestedFilename()
+  );
+
+  // Import JSON with invalid source URL (ftp://bad) -> rejected with Thai error
+  const importBtn = sourcesDialog.getByRole('button', { name: 'นำเข้าจากไฟล์สำรอง' });
+  const [invalidUrlChooser] = await Promise.all([
+    page.waitForEvent('filechooser', { timeout: 5000 }),
+    importBtn.click(),
+  ]);
+  await invalidUrlChooser.setFiles({
+    name: 'invalid-source-url.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(
+      JSON.stringify({
+        settings: { engineHost: '127.0.0.1', enginePort: MOCK_ENGINE_PORT, probeDurationSec: 4, autoPromote: true },
+        sources: [{ id: 'bad-src', name: 'Bad FTP', type: 'm3u', url: 'ftp://bad', enabled: true }],
+        channels: {},
+        schedule: [],
+      }),
+      'utf-8'
+    ),
+  });
+  const badSourceUrlErr = await isVisibleSafe(
+    sourcesDialog.getByText('ข้อมูลแหล่งข้อมูลไม่ถูกต้อง — URL ทุกแหล่งต้องขึ้นต้นด้วย http:// หรือ https://'),
+    3000
+  );
+  record(badSourceUrlErr, 'J15.2 JSON Import rejects source URL starting with ftp://bad');
+
+  // Import valid clean backup for Journey 15 with 2 sources + deterministic channels
+  const j15BackupPayload = {
+    storeVersion: 2,
+    settings: {
+      engineHost: '127.0.0.1',
+      enginePort: MOCK_ENGINE_PORT,
+      probeDurationSec: 4,
+      autoPromote: true,
+      preferredPlayer: 'auto',
+      vlcNetworkCachingMs: 5000,
+      autoSyncIntervalHours: 3,
+    },
+    sources: [
+      { id: 'src-a', name: 'Mock Source A', type: 'm3u', url: `${MOCK_SOURCE_URL}/playlist.m3u`, enabled: true },
+      { id: 'src-b', name: 'Mock Source B', type: 'm3u', url: `${MOCK_SOURCE_URL}/live.m3u8`, enabled: true },
+    ],
+    channels: {
+      'sky-sports-premier-league': {
+        canonicalName: 'Sky Sports Premier League',
+        category: 'football',
+        favorite: false,
+        manualCategory: null,
+        tier: 'S',
+        curationScore: 95,
+        ids: [
+          {
+            cid: ID_SMOOTH,
+            protocol: 'acestream',
+            streamKind: 'content_id',
+            originalName: 'Sky Sports Premier League HD',
+            qualityTags: ['HD'],
+            sources: ['src-a'],
+            isPrimary: true,
+            isPinned: false,
+            lastProbe: { score: 88, rating: 'smooth', startupMs: 1200, avgSpeedKbps: 800, peakSpeedKbps: 900, peers: 40, rebufferCount: 0, finalStatus: 'dl', testedAt: new Date().toISOString() },
+          },
+          {
+            cid: ID_BEIN_1,
+            protocol: 'acestream',
+            streamKind: 'content_id',
+            originalName: 'Sky Sports PL Backup',
+            qualityTags: [],
+            sources: ['src-a'],
+            isPrimary: false,
+            isPinned: false,
+            lastProbe: null,
+          },
+        ],
+      },
+      'ch-3': {
+        canonicalName: 'ช่อง 3',
+        category: 'thai',
+        favorite: false,
+        manualCategory: null,
+        tier: 'S',
+        curationScore: 90,
+        ids: [
+          {
+            cid: '',
+            streamUrl: `${MOCK_SOURCE_URL}/live.m3u8`,
+            protocol: 'hls',
+            originalName: 'ช่อง 3 HD',
+            qualityTags: ['HD'],
+            sources: ['src-a'],
+            isPrimary: true,
+            isPinned: false,
+            lastProbe: null,
+          },
+        ],
+      },
+      'thai-only-ch': {
+        canonicalName: 'ช่องไทยล้วน',
+        category: 'thai',
+        favorite: false,
+        manualCategory: null,
+        tier: 'S',
+        curationScore: 85,
+        ids: [
+          {
+            cid: '',
+            streamUrl: `${MOCK_SOURCE_URL}/live.m3u8`,
+            protocol: 'hls',
+            originalName: 'ช่องไทยล้วน',
+            qualityTags: [],
+            sources: ['src-b'],
+            isPrimary: true,
+            isPinned: false,
+            lastProbe: null,
+          },
+        ],
+      },
+      'bein-invalid-hls': {
+        canonicalName: 'beIN SPORTS Test HLS',
+        category: 'bein',
+        favorite: false,
+        manualCategory: null,
+        tier: 'A',
+        curationScore: 80,
+        ids: [
+          {
+            cid: '',
+            streamUrl: 'ftp://bad-hls',
+            protocol: 'hls',
+            originalName: 'beIN Invalid HLS',
+            qualityTags: [],
+            sources: ['src-a'],
+            isPrimary: true,
+            isPinned: false,
+            lastProbe: null,
+          },
+        ],
+      },
+    },
+    schedule: [],
+    hiddenChannels: {},
+  };
+
+  await dismissToastIfVisible(page);
+  const [validChooser] = await Promise.all([
+    page.waitForEvent('filechooser', { timeout: 5000 }),
+    importBtn.click(),
+  ]);
+  await validChooser.setFiles({
+    name: 'j15-valid-backup.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(j15BackupPayload), 'utf-8'),
+  });
+  await sourcesDialog.getByRole('button', { name: 'ยืนยันนำเข้าข้อมูล' }).click();
+  const importToastOk = await isVisibleSafe(
+    page.locator('[role="status"]').filter({ hasText: 'นำเข้าข้อมูลสำรองเรียบร้อยแล้ว' }),
+    4000
+  );
+  record(importToastOk, 'J15.3 Confirming valid JSON import emits toast notification');
+
+  await page.keyboard.press('Escape');
+  await waitHidden(sourcesDialog, 4000);
+
+  // J15.4: Invalid HLS streamUrl probe skips /api/probe and emits Thai error toast (before backend sync strips non-http URLs)
+  let invalidHlsProbeCalls = 0;
+  await page.route('**/api/probe', async (route) => {
+    invalidHlsProbeCalls++;
+    await route.continue();
+  });
+  let invalidHlsGuardOk = false;
+  try {
+    const invalidHlsCard = getCardByName(page, 'beIN SPORTS Test HLS');
+    await invalidHlsCard.scrollIntoViewIfNeeded();
+    await dismissToastIfVisible(page);
+    await invalidHlsCard.locator('button[aria-label="ทดสอบความลื่นไหล"]').click();
+    const invalidHlsToast = await isVisibleSafe(
+      page.locator('[role="alert"]').filter({ hasText: 'ไม่พบลิงก์สตรีม HLS สำหรับทดสอบ' }),
+      4000
+    );
+    invalidHlsGuardOk = invalidHlsToast && invalidHlsProbeCalls === 0;
+  } finally {
+    await page.unroute('**/api/probe');
+  }
+  record(
+    invalidHlsGuardOk,
+    'J15.4 Invalid HLS streamUrl probe skips /api/probe and shows Thai error toast'
+  );
+
+  // J15.5: Single-source sync locks other single-source sync buttons and ซิงค์ทั้งหมด until finished
+  await sidebar.locator('button[aria-label="แหล่งข้อมูล"]').click();
+  await sourcesDialog.waitFor({ state: 'visible', timeout: 5000 });
+  await sourcesDialog.getByRole('tab', { name: /^แหล่งข้อมูล/ }).click();
+  await page.route('**/api/sources/sync/*', async (route) => {
+    await sleep(600);
+    await route.continue();
+  });
+  try {
+    await dismissToastIfVisible(page);
+    const syncABtn = sourcesDialog.locator('button[aria-label="ซิงค์ Mock Source A"]');
+    const syncBBtn = sourcesDialog.locator('button[aria-label="ซิงค์ Mock Source B"]');
+    const syncAllModalBtn = sourcesDialog.getByRole('button', { name: /ซิงค์ทั้งหมด|กำลังซิงค์/ });
+
+    await syncABtn.click();
+    await sleep(100);
+    const bLocked = await syncBBtn.isDisabled();
+    const allLocked = await syncAllModalBtn.isDisabled();
+    const syncDoneToast = await isVisibleSafe(
+      page.locator('[role="status"]').filter({ hasText: 'ซิงค์สำเร็จ (พบ' }),
+      8000
+    );
+    await sleep(150);
+    const bUnlockedAfter = !(await syncBBtn.isDisabled());
+    record(
+      bLocked && allLocked && syncDoneToast && bUnlockedAfter,
+      'J15.5 Single-source sync mutually locks other source sync buttons and ซิงค์ทั้งหมด until done',
+      `bLocked=${bLocked}, allLocked=${allLocked}, unlockedAfter=${bUnlockedAfter}`
+    );
+  } finally {
+    await page.unroute('**/api/sources/sync/*');
+  }
+
+  await page.keyboard.press('Escape');
+  await waitHidden(sourcesDialog, 4000);
+
+  // J15.6: Channel Card VLC download emits clean trimmed filename + toast (ASCII & Thai-only fallback)
+  const skyCard = getCardByName(page, 'Sky Sports Premier League');
+  await skyCard.scrollIntoViewIfNeeded();
+  await dismissToastIfVisible(page);
+  const [skyVlcDl] = await Promise.all([
+    page.waitForEvent('download', { timeout: 5000 }),
+    skyCard.getByRole('button', { name: 'VLC' }).click(),
+  ]);
+  const skyVlcToast = await isVisibleSafe(
+    page.locator('[role="status"]').filter({ hasText: 'ดาวน์โหลดไฟล์ .m3u สำหรับ Sky Sports Premier League แล้ว' }),
+    4000
+  );
+
+  const thaiOnlyCard = getCardByName(page, 'ช่องไทยล้วน');
+  await thaiOnlyCard.scrollIntoViewIfNeeded();
+  await dismissToastIfVisible(page);
+  const [thaiVlcDl] = await Promise.all([
+    page.waitForEvent('download', { timeout: 5000 }),
+    thaiOnlyCard.getByRole('button', { name: 'VLC' }).click(),
+  ]);
+  const thaiVlcToast = await isVisibleSafe(
+    page.locator('[role="status"]').filter({ hasText: 'ดาวน์โหลดไฟล์ .m3u สำหรับ ช่องไทยล้วน แล้ว' }),
+    4000
+  );
+  record(
+    skyVlcDl.suggestedFilename() === 'Sky_Sports_Premier_League_HD.m3u' &&
+      skyVlcToast &&
+      thaiVlcDl.suggestedFilename() === 'stream_hls.m3u' &&
+      thaiVlcToast,
+    'J15.6 Channel Card VLC download emits clean trimmed filenames and toast confirmations',
+    `sky=${skyVlcDl.suggestedFilename()}, thai=${thaiVlcDl.suggestedFilename()}`
+  );
+
+  // J15.7: หาลิงก์สำรองเพิ่ม shows inline กำลังหาลิงก์สำรอง... badge while in flight + completion toast
+  await skyCard.scrollIntoViewIfNeeded();
+  await page.route('**/api/channels/*/find-backups', async (route) => {
+    await sleep(600);
+    await route.continue();
+  });
+  try {
+    await dismissToastIfVisible(page);
+    await skyCard.locator('button[aria-label="ตัวเลือกเพิ่มเติม"]').click();
+    const findBackupsItem = page.getByRole('menuitem', { name: 'หาลิงก์สำรองเพิ่ม' });
+    await findBackupsItem.waitFor({ state: 'visible', timeout: 4000 });
+    await findBackupsItem.click();
+
+    const inlineFindingBadge = skyCard.getByText('กำลังหาลิงก์สำรอง...');
+    const badgeShownInFlight = await isVisibleSafe(inlineFindingBadge, 3000);
+    const completionToast = await isVisibleSafe(
+      page.locator('[role="status"]').filter({ hasText: /ยังไม่พบลิงก์สำรองใหม่เพิ่มเติมสำหรับ Sky Sports Premier League|พบลิงก์สำรองเพิ่ม/ }),
+      8000
+    );
+    await waitHidden(inlineFindingBadge, 3000);
+    record(
+      badgeShownInFlight && completionToast && !(await inlineFindingBadge.isVisible()),
+      'J15.7 หาลิงก์สำรองเพิ่ม displays inline loading badge in flight and completion toast'
+    );
+  } finally {
+    await page.unroute('**/api/channels/*/find-backups');
+  }
+
+  // J15.8: Compact List View parity — pin badge + toast, logo save & clear (ลบ) + toast, backup switch กำลังสลับ... & Play disabled
+  await page.locator('button[aria-label="มุมมองรายการกะทัดรัด"]').click();
+  const listRowSky = page.locator('main > div > div > div').filter({
+    has: page.locator('h3', { hasText: /^Sky Sports Premier League$/ }),
+  }).first();
+  await listRowSky.waitFor({ state: 'visible', timeout: 4000 });
+
+  // Pin primary in List View
+  await dismissToastIfVisible(page);
+  await listRowSky.locator('button[aria-label="ตัวเลือกเพิ่มเติม"]').click();
+  await page.getByRole('menuitem', { name: 'ปักหมุดเป็นลิงก์หลัก' }).click();
+  await waitHidden(page.locator('[role="menu"]'), 4000);
+  const listPinBadge = await isVisibleSafe(listRowSky.getByText('ปักหมุด'), 3000);
+  const listPinToast = await isVisibleSafe(
+    page.locator('[role="status"]').filter({ hasText: 'ปักหมุดเป็นลิงก์หลักแล้ว' }),
+    3000
+  );
+
+  // Edit logo in List View -> save -> reopen -> verify ลบ button -> clear with toast
+  await dismissToastIfVisible(page);
+  await listRowSky.locator('button[aria-label="ตัวเลือกเพิ่มเติม"]').click();
+  await page.getByRole('menuitem', { name: 'แก้ไขโลโก้ช่อง' }).click();
+  await waitHidden(page.locator('[role="menu"]'), 4000);
+  const listLogoInput = listRowSky.locator('input[placeholder*="วาง URL โลโก้"]');
+  await listLogoInput.fill(`${MOCK_SOURCE_URL}/logo.png`);
+  await listRowSky.getByRole('button', { name: 'บันทึก' }).click();
+  await waitHidden(listLogoInput, 3000);
+  const listLogoSavedToast = await isVisibleSafe(
+    page.locator('[role="status"]').filter({ hasText: 'อัปเดตโลโก้ช่องแล้ว' }),
+    3000
+  );
+
+  await dismissToastIfVisible(page);
+  await listRowSky.locator('button[aria-label="ตัวเลือกเพิ่มเติม"]').click();
+  await page.getByRole('menuitem', { name: 'แก้ไขโลโก้ช่อง' }).click();
+  await waitHidden(page.locator('[role="menu"]'), 4000);
+  const listClearLogoBtn = listRowSky.getByRole('button', { name: 'ลบ', exact: true });
+  const listClearBtnVisible = await isVisibleSafe(listClearLogoBtn, 3000);
+  if (listClearBtnVisible) {
+    await listClearLogoBtn.click();
+    await waitHidden(listLogoInput, 3000);
+  }
+  const listLogoClearedToast = await isVisibleSafe(
+    page.locator('[role="status"]').filter({ hasText: 'ลบโลโก้ช่องแล้ว' }),
+    3000
+  );
+
+  // Backup switch in List View -> กำลังสลับ... + Play button disabled while switching
+  await page.route('**/api/engine/play', async (route) => {
+    await sleep(600);
+    await route.continue();
+  });
+  let switchBadgeShown = false;
+  let playDisabledWhileSwitching = false;
+  let switchCompletedOk = false;
+  try {
+    await dismissToastIfVisible(page);
+    await listRowSky.locator('button[aria-label="ตัวเลือกเพิ่มเติม"]').click();
+    await page.getByRole('menuitem', { name: 'สลับลิงก์สำรองถัดไป' }).click();
+    const switchingBadge = listRowSky.getByText('กำลังสลับ...');
+    switchBadgeShown = await isVisibleSafe(switchingBadge, 3000);
+    const playBtnInRow = listRowSky.getByRole('button', { name: /^(เล่น|เปิด\.\.\.)$/ });
+    playDisabledWhileSwitching = await playBtnInRow.isDisabled();
+    await waitHidden(switchingBadge, 8000);
+    switchCompletedOk = !(await playBtnInRow.isDisabled());
+  } finally {
+    await page.unroute('**/api/engine/play');
+  }
+
+  record(
+    listPinBadge &&
+      listPinToast &&
+      listLogoSavedToast &&
+      listClearBtnVisible &&
+      listLogoClearedToast &&
+      switchBadgeShown &&
+      playDisabledWhileSwitching &&
+      switchCompletedOk,
+    'J15.8 Compact List View parity: pin badge+toast, logo ลบ clear+toast, and switching indicator+disabled Play'
+  );
+
+  await page.locator('button[aria-label="มุมมองการ์ด"]').click();
+
+  // J15.9: Desktop กำลังแข่งสด KPI chip toggles schedule panel cleanly
+  const liveKpiChipBtn = page.locator('button', { has: page.locator('[data-testid="workspace-live-count"]') }).first();
+  const schedOpenBefore = await isVisibleSafe(getDesktopSchedule(page), 3000);
+  await liveKpiChipBtn.click();
+  await sleep(150);
+  const schedClosedAfterClick = (await getDesktopSchedule(page).count()) === 0;
+  await liveKpiChipBtn.click();
+  const schedReopenedAfterClick = await isVisibleSafe(getDesktopSchedule(page), 3000);
+  record(
+    schedOpenBefore && schedClosedAfterClick && schedReopenedAfterClick,
+    'J15.9 Desktop กำลังแข่งสด KPI chip toggles SchedulePanel closed and open'
+  );
+
+  // J15.10: Schedule Panel & EventRow — AddEventDialog duration=0 validation, add/delete toasts, EventRow chip spinner
+  const schedulePanel = getDesktopSchedule(page);
+  await schedulePanel.locator('button[aria-label="เพิ่มรายการแข่ง"]').click();
+  await page.getByRole('menuitem', { name: 'เพิ่มรายการเอง' }).click();
+  await waitHidden(page.locator('[role="menu"]'), 4000);
+
+  const addDialog = page.locator('[role="dialog"]', { hasText: 'เพิ่มรายการแข่งขัน' });
+  await addDialog.waitFor({ state: 'visible', timeout: 4000 });
+  await addDialog.locator('#ev-title').fill('EPL Big Match');
+  await addDialog.locator('#ev-dur').fill('0');
+  await addDialog.locator('#ev-ch-search').fill('Sky Sports Premier League');
+  await addDialog.locator('label', { hasText: 'Sky Sports Premier League' }).first().click();
+  await addDialog.getByRole('button', { name: 'เพิ่มรายการ', exact: true }).click();
+  const durErrVisible = await isVisibleSafe(
+    addDialog.getByText('กรุณาระบุระยะเวลาที่มากกว่า 0 ชั่วโมง'),
+    3000
+  );
+
+  await dismissToastIfVisible(page);
+  await addDialog.locator('#ev-dur').fill('2');
+  await addDialog.getByRole('button', { name: 'เพิ่มรายการ', exact: true }).click();
+  await waitHidden(addDialog, 4000);
+  const addEventToast = await isVisibleSafe(
+    page.locator('[role="status"]').filter({ hasText: 'เพิ่มรายการแข่งขันแล้ว' }),
+    4000
+  );
+
+  // EventRow linked channel chip spinner + disabled state during async play
+  engineState.openedCids = [];
+  await page.route('**/api/engine/play', async (route) => {
+    await sleep(600);
+    await route.continue();
+  });
+  let chipDisabledInFlight = false;
+  let chipSpinnerInFlight = false;
+  let chipPlayedInEngine = false;
+  try {
+    const matchRow = schedulePanel.locator('div.px-4.py-3').filter({ hasText: 'EPL Big Match' }).first();
+    const chipBtn = matchRow.getByRole('button', { name: /Sky Sports Premier League/ });
+    await chipBtn.click();
+    await sleep(100);
+    chipDisabledInFlight = await chipBtn.isDisabled();
+    chipSpinnerInFlight = await chipBtn.locator('svg.animate-spin').isVisible();
+    await page.waitForFunction(
+      (title) => {
+        const rows = Array.from(document.querySelectorAll('div.px-4.py-3'));
+        const row = rows.find(r => r.textContent && r.textContent.includes(title));
+        const btn = row ? Array.from(row.querySelectorAll('button')).find(b => b.textContent && b.textContent.includes('Sky Sports Premier League')) : null;
+        return Boolean(btn && !btn.disabled);
+      },
+      'EPL Big Match',
+      { timeout: 8000 }
+    );
+    chipPlayedInEngine = engineState.openedCids.length > 0;
+  } finally {
+    await page.unroute('**/api/engine/play');
+  }
+
+  // Delete event toast
+  await dismissToastIfVisible(page);
+  const matchRowToDel = schedulePanel.locator('div.px-4.py-3').filter({ hasText: 'EPL Big Match' }).first();
+  await matchRowToDel.locator('button[aria-label="ลบรายการแข่ง"]').click();
+  await matchRowToDel.locator('button[aria-label="ยืนยันลบรายการ"]').click();
+  const delEventToast = await isVisibleSafe(
+    page.locator('[role="status"]').filter({ hasText: 'ลบรายการแข่งขันแล้ว' }),
+    4000
+  );
+  record(
+    durErrVisible &&
+      addEventToast &&
+      chipDisabledInFlight &&
+      chipSpinnerInFlight &&
+      chipPlayedInEngine &&
+      delEventToast,
+    'J15.10 AddEventDialog duration=0 validation, add/delete toasts, and EventRow chip async spinner'
+  );
+
+  // J15.11: Settings Dialog — buffer error renders in text-amber-300 (NOT text-emerald-300) + async save closes cleanly
+  await page.route('**/api/engine/settings', async (route) => {
+    if (route.request().method() === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          online: true,
+          version: '3.2.1-ui-mock',
+          platform: 'win32',
+          supported: true,
+          currentSettings: null,
+          recommended: { liveBufferSec: 25, vodBufferSec: 15 },
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await page.route('**/api/store', async (route) => {
+    if (route.request().method() === 'POST') {
+      await sleep(500);
+    }
+    await route.continue();
+  });
+
+  let bufferErrorNonGreen = false;
+  let savingGuardWorked = false;
+  let settingsSavedToast = false;
+  try {
+    await sidebar.locator('button[aria-label="ตั้งค่า"]').click();
+    const settingsDialog = page.locator('[role="dialog"]', { hasText: 'ตั้งค่าระบบ' });
+    await settingsDialog.waitFor({ state: 'visible', timeout: 4000 });
+
+    const applyBufferBtn = settingsDialog.getByRole('button', { name: 'ใช้ค่าแนะนำ (Live Buffer 25s)' });
+    await applyBufferBtn.waitFor({ state: 'visible', timeout: 4000 });
+    await applyBufferBtn.click();
+
+    const bufMsgEl = settingsDialog.getByText(/Local Ace Stream Engine|ตั้งค่า Live Buffer|ไม่สามารถส่งคำสั่ง/);
+    if (await isVisibleSafe(bufMsgEl, 4000)) {
+      const cls = (await bufMsgEl.getAttribute('class')) || '';
+      bufferErrorNonGreen = cls.includes('text-amber-300') && !cls.includes('text-emerald-300');
+    }
+
+    await dismissToastIfVisible(page);
+    await settingsDialog.locator('#settings-duration').fill('10');
+    await settingsDialog.getByRole('button', { name: 'บันทึกการตั้งค่า' }).click();
+    const savingBtn = settingsDialog.getByRole('button', { name: 'กำลังบันทึก...' });
+    const savingShown = await isVisibleSafe(savingBtn, 2000);
+    const savingDisabled = savingShown ? await savingBtn.isDisabled() : false;
+    await page.keyboard.press('Escape');
+    const stayedOpenWhileSaving = await settingsDialog.isVisible();
+    savingGuardWorked = savingShown && savingDisabled && stayedOpenWhileSaving;
+
+    await waitHidden(settingsDialog, 6000);
+    settingsSavedToast = await isVisibleSafe(
+      page.locator('[role="status"]').filter({ hasText: 'บันทึกการตั้งค่าแล้ว' }),
+      4000
+    );
+  } finally {
+    await page.unroute('**/api/engine/settings');
+    await page.unroute('**/api/store');
+  }
+  record(
+    bufferErrorNonGreen && savingGuardWorked && settingsSavedToast,
+    'J15.11 Settings buffer error renders in text-amber-300 and async save guards Escape + closes on success'
+  );
+
+  // J15.12: Discover Direct Play toast + Batch Test completion summary toast
+  await sidebar.locator('button[aria-label="ค้นหาช่องสด"]').click();
+  const discoverDialog = page.locator('[role="dialog"]', { hasText: 'ค้นหาช่องสด' });
+  await discoverDialog.waitFor({ state: 'visible', timeout: 4000 });
+  await discoverDialog.getByRole('button', { name: 'UFC', exact: true }).click();
+  const ufcDiscoverRow = discoverDialog.locator('div.flex.flex-col').filter({ hasText: 'UFC 310 Live' }).first();
+  await ufcDiscoverRow.waitFor({ state: 'visible', timeout: 6000 });
+  await dismissToastIfVisible(page);
+  await ufcDiscoverRow.getByRole('button', { name: 'เล่น' }).click();
+  const discoverPlayToast = await isVisibleSafe(
+    page.locator('[role="status"]').filter({ hasText: 'กำลังเปิดช่อง UFC 310 Live' }),
+    6000
+  );
+  await page.keyboard.press('Escape');
+  await waitHidden(discoverDialog, 4000);
+
+  // Batch test visible (filtered to fast HLS channel 'ช่อง 3') emits completion summary toast
+  const headerSearch = page.locator('header input[placeholder*="ค้นหาช่อง"]');
+  await headerSearch.fill('ช่อง 3');
+  await dismissToastIfVisible(page);
+  await page.locator('header button[aria-label="ทดสอบช่อง"]').click();
+  const batchSummaryToast = await isVisibleSafe(
+    page.locator('[role="status"]').filter({ hasText: /ทดสอบช่องเสร็จสิ้น \(\d+\/\d+/ }),
+    8000
+  );
+  await page.locator('header button[aria-label="ล้างคำค้นหา"]').click();
+
+  record(
+    discoverPlayToast && batchSummaryToast,
+    'J15.12 Discover direct play toast and batch test summary toast both appear cleanly'
+  );
+}
+
+// ── Journey 16: F1 4K/UHD Filter, Badges, Official Apple TV 4K / F1 TV Launchers & Discover ──
+async function testJourney16F1UltraHdAndAppleTv(page) {
+  console.log('\n── Journey 16: F1 4K/UHD Filter, Badges & Official Launchers ──');
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const sidebar = getDesktopSidebar(page);
+
+  // Seed store via Backup JSON Import with 2 4K F1 channels + 1 non-4K channel + 1 F1 schedule event
+  await sidebar.locator('button[aria-label="แหล่งข้อมูล"]').click();
+  const sourcesDialog = page.locator('[role="dialog"]', { hasText: 'จัดการแหล่งข้อมูล' });
+  await sourcesDialog.waitFor({ state: 'visible', timeout: 5000 });
+  await sourcesDialog.getByRole('tab', { name: 'สำรองและส่งออก' }).click();
+
+  const futureStart = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
+  const futureEnd = new Date(Date.now() + 4 * 3600 * 1000).toISOString();
+  const j16BackupPayload = {
+    storeVersion: 4,
+    settings: {
+      engineHost: '127.0.0.1',
+      enginePort: MOCK_ENGINE_PORT,
+      probeDurationSec: 4,
+      autoPromote: true,
+      preferredPlayer: 'auto',
+      vlcNetworkCachingMs: 5000,
+      autoSyncIntervalHours: 3,
+    },
+    sources: [],
+    channels: {
+      'apple-tv-f1': {
+        canonicalName: 'Apple TV F1',
+        category: 'f1',
+        favorite: false,
+        manualCategory: null,
+        tier: 'S',
+        curationScore: 98,
+        ids: [
+          {
+            cid: ID_SMOOTH,
+            protocol: 'acestream',
+            streamKind: 'content_id',
+            originalName: 'Apple TV+ F1 4K Dolby Vision 60fps [US]',
+            qualityTags: ['4K', 'DV', '60FPS'],
+            regionTags: ['US'],
+            sources: ['manual'],
+            isPrimary: true,
+            isPinned: false,
+            lastProbe: { score: 96, rating: 'smooth', startupMs: 900, avgSpeedKbps: 1500, peakSpeedKbps: 1800, peers: 50, rebufferCount: 0, finalStatus: 'dl', testedAt: new Date().toISOString() },
+          },
+        ],
+      },
+      'dazn-f1': {
+        canonicalName: 'DAZN F1',
+        category: 'f1',
+        favorite: false,
+        manualCategory: null,
+        tier: 'S',
+        curationScore: 94,
+        ids: [
+          {
+            cid: ID_BEIN_1,
+            protocol: 'acestream',
+            streamKind: 'content_id',
+            originalName: 'DAZN F1 4K --> NEW ERA',
+            qualityTags: ['4K'],
+            sources: ['manual'],
+            isPrimary: true,
+            isPinned: false,
+            lastProbe: null,
+          },
+        ],
+      },
+      'sky-pl-hd': {
+        canonicalName: 'Sky Sports Premier League',
+        category: 'football',
+        favorite: false,
+        manualCategory: null,
+        tier: 'S',
+        curationScore: 90,
+        ids: [
+          {
+            cid: ID_SMOOTH,
+            protocol: 'acestream',
+            streamKind: 'content_id',
+            originalName: 'Sky Sports Premier League HD',
+            qualityTags: ['HD'],
+            sources: ['manual'],
+            isPrimary: true,
+            isPinned: false,
+            lastProbe: null,
+          },
+        ],
+      },
+    },
+    schedule: [
+      {
+        id: 'auto-f1-j16',
+        title: 'Abu Dhabi Grand Prix — Race',
+        competition: 'Formula 1',
+        league: 'F1',
+        startTime: futureStart,
+        endTime: futureEnd,
+        status: 'upcoming',
+        broadcastHints: ['Apple TV'],
+        linkedChannels: ['apple-tv-f1'],
+        confirmedChannels: ['apple-tv-f1'],
+        channelMatchQuality: 'confirmed',
+        source: 'epg',
+        origin: 'auto',
+      },
+    ],
+    hiddenChannels: {},
+  };
+
+  await dismissToastIfVisible(page);
+  const importBtn = sourcesDialog.getByRole('button', { name: 'นำเข้าจากไฟล์สำรอง' });
+  const [chooser] = await Promise.all([
+    page.waitForEvent('filechooser', { timeout: 5000 }),
+    importBtn.click(),
+  ]);
+  await chooser.setFiles({
+    name: 'j16-f1-uhd.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(j16BackupPayload), 'utf-8'),
+  });
+  await sourcesDialog.getByRole('button', { name: 'ยืนยันนำเข้าข้อมูล' }).click();
+  await page.locator('[role="status"]').filter({ hasText: 'นำเข้าข้อมูลสำรองเรียบร้อยแล้ว' }).waitFor({ state: 'visible', timeout: 4000 });
+  await page.keyboard.press('Escape');
+  await waitHidden(sourcesDialog, 4000);
+
+  // J16.1: 4K / UHD filter chip shows count=2 and filters grid down to 4K channels only
+  const uhdCountText = (await page.locator('[data-testid="workspace-uhd-count"]').textContent())?.trim();
+  const uhdFilterBtn = page.getByRole('button', { name: /4K \/ UHD/ });
+  await uhdFilterBtn.click();
+  const uhdPressed = await uhdFilterBtn.getAttribute('aria-pressed');
+  const appleVisibleInUhd = await isVisibleSafe(getCardByName(page, 'Apple TV F1'), 3000);
+  const daznVisibleInUhd = await isVisibleSafe(getCardByName(page, 'DAZN F1'), 3000);
+  const skyHiddenInUhd = !(await isVisibleSafe(getCardByName(page, 'Sky Sports Premier League'), 1000));
+  record(
+    uhdCountText === '2' && uhdPressed === 'true' && appleVisibleInUhd && daznVisibleInUhd && skyHiddenInUhd,
+    'J16.1 Workspace 4K/UHD filter chip shows accurate count and filters grid to 4K/HDR channels only',
+    `count=${uhdCountText}, pressed=${uhdPressed}, apple=${appleVisibleInUhd}, dazn=${daznVisibleInUhd}, skyHidden=${skyHiddenInUhd}`
+  );
+
+  // J16.2: Highlighted 4K / DV / 60FPS badges render on Apple TV F1 card
+  const appleCard = getCardByName(page, 'Apple TV F1');
+  const badge4kClass = (await appleCard.getByText('4K', { exact: true }).first().getAttribute('class')) || '';
+  const badgeDvClass = (await appleCard.getByText('DV', { exact: true }).first().getAttribute('class')) || '';
+  const badge60Class = (await appleCard.getByText('60FPS', { exact: true }).first().getAttribute('class')) || '';
+  record(
+    badge4kClass.includes('text-amber-300') && badgeDvClass.includes('text-amber-300') && badge60Class.includes('text-sky-300'),
+    'J16.2 Channel card highlights 4K & DV tags in amber and 60FPS tag in sky blue',
+    `4K=${badge4kClass.includes('text-amber-300')}, DV=${badgeDvClass.includes('text-amber-300')}, 60FPS=${badge60Class.includes('text-sky-300')}`
+  );
+
+  // Reset filter via ล้างตัวกรอง
+  await page.getByRole('button', { name: 'ล้างตัวกรอง' }).click();
+  const uhdResetOk = (await uhdFilterBtn.getAttribute('aria-pressed')) === 'false';
+
+  // J16.3: F1 category header shows official Apple TV 4K & F1 TV external links
+  await sidebar.getByRole('button', { name: /F1 & มอเตอร์สปอร์ต/ }).click();
+  const headerAppleLink = page.locator('a[href="https://tv.apple.com/sports"]', { hasText: 'Apple TV 4K' }).first();
+  const headerF1TvLink = page.locator('a[href="https://f1tv.formula1.com/"]', { hasText: 'F1 TV' }).first();
+  const headerAppleVisible = await isVisibleSafe(headerAppleLink, 3000);
+  const headerF1TvVisible = await isVisibleSafe(headerF1TvLink, 3000);
+  const headerTargetBlank = (await headerAppleLink.getAttribute('target')) === '_blank';
+  record(
+    uhdResetOk && headerAppleVisible && headerF1TvVisible && headerTargetBlank,
+    'J16.3 Reset clears 4K filter and F1 category header renders official Apple TV 4K & F1 TV links',
+    `reset=${uhdResetOk}, apple=${headerAppleVisible}, f1tv=${headerF1TvVisible}`
+  );
+
+  // J16.4: F1 schedule row renders official Apple TV 4K / F1 TV links and plays linked Apple TV F1 stream
+  const f1Row = page.locator('div.px-4.py-3').filter({ hasText: 'Abu Dhabi Grand Prix — Race' }).first();
+  await f1Row.waitFor({ state: 'visible', timeout: 4000 });
+  const rowHasAppleLink = await isVisibleSafe(f1Row.locator('a[href="https://tv.apple.com/sports"]'), 2000);
+  const rowHasF1TvLink = await isVisibleSafe(f1Row.locator('a[href="https://f1tv.formula1.com/"]'), 2000);
+  await dismissToastIfVisible(page);
+  await f1Row.getByRole('button', { name: /Apple TV F1/ }).click();
+  const playF1Toast = await isVisibleSafe(
+    page.locator('[role="status"]').filter({ hasText: /เปิดช่อง Apple TV F1|กำลังเปิดช่อง Apple TV F1/ }),
+    6000
+  );
+  record(
+    rowHasAppleLink && rowHasF1TvLink && playF1Toast,
+    'J16.4 F1 schedule row shows official Apple TV 4K & F1 TV links and launches linked F1 channel cleanly',
+    `appleLink=${rowHasAppleLink}, f1tvLink=${rowHasF1TvLink}, playToast=${playF1Toast}`
+  );
+
+  // J16.5: DiscoverDialog exposes F1 4K & Sky Sports F1 quick-picks
+  await sidebar.locator('button[aria-label="ค้นหาช่องสด"]').click();
+  const discoverDialog = page.locator('[role="dialog"]', { hasText: 'ค้นหาช่องสด' });
+  await discoverDialog.waitFor({ state: 'visible', timeout: 4000 });
+  const hasF14kPick = await isVisibleSafe(discoverDialog.getByRole('button', { name: 'F1 4K', exact: true }), 2000);
+  const hasSkyF1Pick = await isVisibleSafe(discoverDialog.getByRole('button', { name: 'Sky Sports F1', exact: true }), 2000);
+  await page.keyboard.press('Escape');
+  await waitHidden(discoverDialog, 4000);
+  record(
+    hasF14kPick && hasSkyF1Pick,
+    'J16.5 DiscoverDialog renders F1 4K and Sky Sports F1 quick-pick buttons',
+    `f1_4k=${hasF14kPick}, sky_f1=${hasSkyF1Pick}`
   );
 }
 
@@ -2054,7 +2863,7 @@ async function main() {
       }
     });
 
-    // Execute all 14 journeys (catch per-journey unexpected exceptions so table always prints)
+    // Execute all 15 journeys (catch per-journey unexpected exceptions so table always prints)
     const journeys = [
       ['Journey 1', testJourney1Onboarding],
       ['Journey 2', testJourney2CategoriesAndFilters],
@@ -2070,6 +2879,8 @@ async function main() {
       ['Journey 12', testJourney12SourcesFullActions],
       ['Journey 13', testJourney13CardBackupsAndListView],
       ['Journey 14', testJourney14ScheduleDiscoverSettings],
+      ['Journey 15', testJourney15InteractiveControlsAudit],
+      ['Journey 16', testJourney16F1UltraHdAndAppleTv],
     ];
     for (const [name, fn] of journeys) {
       try {
@@ -2083,12 +2894,12 @@ async function main() {
     console.log('\n── Global Runtime Hygiene ──');
     record(
       pageErrors.length === 0,
-      'Global: 0 uncaught pageerrors across all 14 journeys',
+      'Global: 0 uncaught pageerrors across all 16 journeys',
       pageErrors.length ? pageErrors.join(' | ') : 'clean'
     );
     record(
       unexpectedConsoleErrors.length === 0,
-      'Global: 0 unexpected console.errors across all 14 journeys',
+      'Global: 0 unexpected console.errors across all 16 journeys',
       unexpectedConsoleErrors.length ? unexpectedConsoleErrors.join(' | ') : 'clean'
     );
 

@@ -4,24 +4,13 @@ import { Router } from 'express';
 import { asyncHandler } from '../middleware/security.mjs';
 import {
   fetchAllSchedules as defaultFetchAllSchedules,
-  linkEventsToChannels,
+  mergeSyncedSchedule,
 } from '../schedule-fetcher.mjs';
 import {
   loadStore as defaultLoadStore,
   saveStore as defaultSaveStore,
   withStoreLock as defaultWithStoreLock,
 } from '../store.mjs';
-
-function compareStartTime(a, b) {
-  const tA = new Date(a?.startTime).getTime();
-  const tB = new Date(b?.startTime).getTime();
-  const validA = Number.isFinite(tA);
-  const validB = Number.isFinite(tB);
-  if (validA && validB) return tA - tB;
-  if (validA) return -1;
-  if (validB) return 1;
-  return 0;
-}
 
 export function createScheduleRouter(deps = {}) {
   const router = Router();
@@ -35,22 +24,18 @@ export function createScheduleRouter(deps = {}) {
   async function runScheduleSync() {
     const { events: autoEvents, feedResults } = await fetchAllSchedules({}, { linkChannels: false });
 
-    const merged = await withStoreLock(() => {
+    const { merged, syncedAt } = await withStoreLock(() => {
       const latestStore = loadStore();
-      const linkedAutoEvents = linkEventsToChannels(autoEvents, latestStore.channels);
-
-      // Preserve manual events (never wipe user-created items)
-      const manualEvents = (latestStore.schedule || []).filter(
-        ev => ev.origin !== 'auto' && !String(ev.id || '').startsWith('auto-')
-      );
-      const nextSchedule = [...manualEvents, ...linkedAutoEvents].sort(compareStartTime);
+      const nextSchedule = mergeSyncedSchedule(latestStore.schedule, autoEvents, latestStore.channels);
+      const nowIso = new Date().toISOString();
 
       latestStore.schedule = nextSchedule;
+      latestStore.lastScheduleSyncAt = nowIso;
       saveStore(latestStore);
-      return nextSchedule;
+      return { merged: nextSchedule, syncedAt: nowIso };
     });
 
-    return { events: merged, feedResults };
+    return { events: merged, feedResults, lastScheduleSyncAt: syncedAt };
   }
 
   // Sync live sports schedules from public APIs & auto-link to real channels (single-flight coalesced)

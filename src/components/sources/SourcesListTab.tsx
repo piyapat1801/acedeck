@@ -53,9 +53,10 @@ export const SourcesListTab: React.FC<SourcesListTabProps> = ({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const enabledCount = sources.filter(s => s.enabled).length;
-  const isBusy = syncing || externalBusy || Boolean(syncingId) || purging;
+  const isBusy = syncing || externalBusy || Boolean(syncingId) || purging || restoring;
 
   const handleRestore = async () => {
+    if (isBusy) return;
     setRestoring(true);
     try {
       await onRestorePresets();
@@ -100,7 +101,7 @@ export const SourcesListTab: React.FC<SourcesListTabProps> = ({
           กู้คืนรายการแหล่งข้อมูลแนะนำที่ตรวจสอบแล้ว หรือเพิ่ม URL ของคุณเอง
         </p>
         <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-          <Button size="sm" onClick={handleRestore} disabled={restoring}>
+          <Button size="sm" onClick={handleRestore} disabled={isBusy}>
             <Sparkles className={cn('h-3.5 w-3.5', restoring && 'animate-pulse')} />
             <span>{restoring ? 'กำลังโหลด...' : 'กู้คืนแหล่งข้อมูลแนะนำ'}</span>
           </Button>
@@ -122,7 +123,7 @@ export const SourcesListTab: React.FC<SourcesListTabProps> = ({
         </span>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <Button variant="outline" size="sm" onClick={handleRestore} disabled={restoring}>
+          <Button variant="outline" size="sm" onClick={handleRestore} disabled={isBusy}>
             <Sparkles className="h-3.5 w-3.5" />
             <span>{restoring ? 'กำลังโหลด...' : 'กู้คืนค่าแนะนำ'}</span>
           </Button>

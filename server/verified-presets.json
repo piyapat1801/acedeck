@@ -43,11 +43,55 @@
     "extractedCount": 0
   },
   {
+    "id": "preset-acestream-api-f1-uhd",
+    "name": "Ace Stream API — F1 4K / UHD & Broadcasts",
+    "type": "acestream-api",
+    "url": "https://api.acestream.me/search?api_version=1.0&api_key=test_api_key",
+    "keywords": ["sky sports f1", "dazn f1", "f1 4k", "f1 uhd", "f1 tv", "formula 1", "apple tv"],
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
     "id": "preset-acestream-api-entertainment",
     "name": "Ace Stream API — Movies, Docs & News",
     "type": "acestream-api",
     "url": "https://api.acestream.me/search?api_version=1.0&api_key=test_api_key",
     "keywords": ["hbo", "movie", "cinema", "discovery", "nat geo", "bbc", "cnn"],
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-search-ace-sports",
+    "name": "search-ace.stream — Live Sports Multi-Query",
+    "type": "html",
+    "url": "https://search-ace.stream/",
+    "keywords": ["sport", "sky", "bein", "dazn", "premier", "tnt", "bt", "movistar", "f1", "eurosport", "espn", "ufc"],
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-search-ace-f1-uhd",
+    "name": "search-ace.stream — F1 4K / Sky F1 / DAZN F1",
+    "type": "html",
+    "url": "https://search-ace.stream/",
+    "keywords": ["sky sports f1", "dazn f1", "f1 4k", "f1 uhd", "f1 tv", "formula 1", "apple tv"],
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-search-ace-community",
+    "name": "search-ace.stream — New Era / Elcano / Shickat",
+    "type": "html",
+    "url": "https://search-ace.stream/",
+    "keywords": ["new era", "elcano", "shickat", "canal", "motogp", "nba"],
     "enabled": true,
     "lastSyncStatus": null,
     "lastSyncAt": null,
@@ -64,30 +108,67 @@
     "extractedCount": 0
   },
   {
-    "id": "preset-search-ace-f1",
-    "name": "search-ace.stream ?query=f1",
-    "type": "html",
-    "url": "https://search-ace.stream/?query=f1",
+    "id": "preset-community-pinovski-sports",
+    "name": "Community Sports Catalog (Pinovski AceStream)",
+    "type": "m3u",
+    "url": "https://raw.githubusercontent.com/Pinovski/Pinovski-acestream/main/hashes-experimental-sport-tv.m3u",
+    "mirrorUrls": [
+      "https://raw.githubusercontent.com/Pinovski/Pinovski-acestream/main/hashes.m3u"
+    ],
     "enabled": true,
     "lastSyncStatus": null,
     "lastSyncAt": null,
     "extractedCount": 0
   },
   {
-    "id": "preset-search-ace-bein",
-    "name": "search-ace.stream ?query=bein",
-    "type": "html",
-    "url": "https://search-ace.stream/?query=bein",
+    "id": "preset-community-ciriaco-sports",
+    "name": "Community New Loop / Elcano Sports (Ciriaco)",
+    "type": "m3u",
+    "url": "https://raw.githubusercontent.com/titoflorenn/ciriaco-acestream/main/canales.m3u",
     "enabled": true,
     "lastSyncStatus": null,
     "lastSyncAt": null,
     "extractedCount": 0
   },
   {
-    "id": "preset-search-ace-sky",
-    "name": "search-ace.stream ?query=sky",
+    "id": "preset-community-newera-elcano",
+    "name": "Community New Era / Elcano AceStream M3U",
+    "type": "m3u",
+    "url": "https://raw.githubusercontent.com/crecio-358/acestream/main/hWn7mX3R.m3u",
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-community-daily-matches",
+    "name": "Community Daily Live Sports AceStream",
+    "type": "m3u",
+    "url": "https://raw.githubusercontent.com/huuvinhtv/acestream/main/playlist.m3u",
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-community-elcano-html",
+    "name": "Elcano AceStream Mirror (GitHub + IPNS Fallback)",
     "type": "html",
-    "url": "https://search-ace.stream/?query=sky",
+    "url": "https://raw.githubusercontent.com/antuanct78/Canales-Acestream-Elcano.top/main/index.html",
+    "mirrorUrls": [
+      "https://ipfs.io/ipns/elcano.top",
+      "https://dweb.link/ipns/elcano.top"
+    ],
+    "enabled": true,
+    "lastSyncStatus": null,
+    "lastSyncAt": null,
+    "extractedCount": 0
+  },
+  {
+    "id": "preset-freetv-iptv",
+    "name": "Free-TV Curated HLS IPTV",
+    "type": "m3u",
+    "url": "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8",
     "enabled": true,
     "lastSyncStatus": null,
     "lastSyncAt": null,

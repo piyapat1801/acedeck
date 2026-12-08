@@ -1,9 +1,10 @@
 export const FORBIDDEN_OBJECT_KEYS: Set<string>;
-export function hasOwn(obj: object, k: string): boolean;
+export function hasOwn(obj: unknown, k: string): boolean;
 export function isPlainObject(v: unknown): v is Record<string, unknown>;
+export function isReservedPrototypeKey(key: unknown): boolean;
 export function isForbiddenKey(k: unknown): boolean;
 export function buildEngineUrl(engineHost: string, enginePort: number): string;
-export function isAllowedEngineHost(host: string): boolean;
+export function isAllowedEngineHost(host: unknown): boolean;
 export function isValidHttpUrl(urlStr: string): boolean;
 export function isValidExternalHttpUrl(urlStr: string): boolean;
 export function sanitizeHiddenChannels(raw: unknown): Record<string, string>;
@@ -16,3 +17,7 @@ export function isAllowedEngineOrigin(
   configuredPort?: number
 ): boolean;
 export function isSameOriginUrl(urlStr: string, baseUrl: string): boolean;
+export function resolveEngineCallbackUrl(
+  rawUrl: string | null | undefined,
+  engineUrl: string
+): string | null;

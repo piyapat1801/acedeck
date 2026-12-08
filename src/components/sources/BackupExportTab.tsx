@@ -4,95 +4,126 @@ import React, { useState, useMemo } from 'react';
 import { Download, Upload } from 'lucide-react';
 import type { AppStore } from '@/types';
 import { getTodayICTDateString } from '@/utils/parser';
+import type { NotifyFn } from '@/hooks/useToast';
 import { Button } from '@/components/ui/button';
+import { isNativeAndroid } from '@/native/platform';
+import { saveTextExport } from '@/native/saveFile';
 import {
   isAllowedEngineHost,
   isPlainObject,
   validateStorePayload,
 } from '../../../shared/validation.mjs';
 
+function formatBackupValidationError(err?: string): string {
+  const msg = String(err || '');
+  if (/engineHost|enginePort/i.test(msg)) {
+    return 'ค่าการตั้งค่า Engine ไม่ถูกต้อง — engineHost ต้องเป็น loopback หรือ IP วงแลน และ enginePort ต้องเป็นจำนวนเต็ม 1–65535';
+  }
+  if (/source URL|mirrorUrls/i.test(msg)) {
+    return 'ข้อมูลแหล่งข้อมูลไม่ถูกต้อง — URL ทุกแหล่งต้องขึ้นต้นด้วย http:// หรือ https://';
+  }
+  if (/Store payload must be an object|Missing or invalid (settings|sources|channels)/i.test(msg)) {
+    return 'รูปแบบไฟล์ไม่ถูกต้อง — ต้องมี settings, sources และ channels';
+  }
+  if (/probeDurationSec|preferredPlayer|vlcNetworkCachingMs|autoSyncIntervalHours/i.test(msg)) {
+    return `ค่าการตั้งค่าไม่ถูกต้อง — ${msg}`;
+  }
+  if (/reserved prototype key/i.test(msg)) {
+    return `พบคีย์ระบบต้องห้ามในไฟล์สำรอง — ${msg}`;
+  }
+  if (/Invalid channels|schedule|lastScheduleSyncAt|hiddenChannels/i.test(msg)) {
+    return `ข้อมูลไฟล์สำรองไม่ถูกต้อง — ${msg}`;
+  }
+  return msg
+    ? `รูปแบบไฟล์สำรองไม่ถูกต้อง — ${msg}`
+    : 'รูปแบบไฟล์ไม่ถูกต้อง — ต้องมี settings, sources และ channels';
+}
+
 export interface BackupExportTabProps {
   store: AppStore;
-  onImportStore: (store: AppStore) => Promise<boolean> | boolean | void;
+  onImportStore: (store: AppStore) => Promise<boolean | void> | boolean | void;
   onExportM3U: () => void;
+  onNotify?: NotifyFn;
 }
 
 export const BackupExportTab: React.FC<BackupExportTabProps> = ({
   store,
   onImportStore,
   onExportM3U,
+  onNotify,
 }) => {
   const [importError, setImportError] = useState('');
   const [importSuccess, setImportSuccess] = useState('');
   const [importing, setImporting] = useState(false);
   const [pendingImport, setPendingImport] = useState<AppStore | null>(null);
 
-  const exportJSON = () => {
-    const blob = new Blob([JSON.stringify(store, null, 2)], { type: 'application/json' });
-    const blobUrl = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = blobUrl;
-    a.download = `acedeck-backup-${getTodayICTDateString()}.json`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+  const exportJSON = async () => {
+    const filename = `acedeck-backup-${getTodayICTDateString()}.json`;
+    const res = await saveTextExport(filename, JSON.stringify(store, null, 2), 'application/json');
+    if (isNativeAndroid()) {
+      if (res.ok) {
+        onNotify?.(
+          res.location === 'Share'
+            ? 'เปิดหน้าต่างแชร์ไฟล์สำรอง (.json) แล้ว'
+            : 'บันทึกไฟล์สำรอง (.json) ลงโฟลเดอร์ Download แล้ว',
+          'info'
+        );
+      } else {
+        onNotify?.(res.error || 'ไม่สามารถบันทึกไฟล์สำรองได้', 'error');
+      }
+      return;
+    }
+    if (res.ok) {
+      onNotify?.('ดาวน์โหลดไฟล์สำรอง (.json) แล้ว', 'info');
+    } else {
+      onNotify?.(res.error || 'ไม่สามารถบันทึกไฟล์สำรองได้', 'error');
+    }
   };
 
   const importJSON = () => {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = '.json';
+    input.accept = '.json,application/json';
+    input.style.display = 'none';
+    input.addEventListener('cancel', () => input.remove(), { once: true });
     input.onchange = async () => {
       const file = input.files?.[0];
       if (!file) return;
       try {
         const text = await file.text();
         const data = JSON.parse(text);
-        if (
-          isPlainObject(data) &&
-          isPlainObject(data.settings) &&
-          Array.isArray(data.sources) &&
-          isPlainObject(data.channels)
-        ) {
-          const host = data.settings.engineHost;
-          const port = data.settings.enginePort;
-          const validHost = typeof host === 'string' && isAllowedEngineHost(host);
-          const validPort =
-            typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535;
-          if (!validHost || !validPort) {
-            setPendingImport(null);
-            setImportSuccess('');
-            setImportError(
-              'ค่าการตั้งค่า Engine ไม่ถูกต้อง — engineHost ต้องเป็น localhost, 127.0.0.1, ::1 หรือ IP เครือข่ายภายใน และ enginePort ต้องเป็นจำนวนเต็ม 1–65535'
-            );
-            return;
-          }
-
-          const candidate: AppStore = {
-            ...(data as unknown as AppStore),
-            schedule: Array.isArray(data.schedule) ? data.schedule : [],
-          };
-          const check = validateStorePayload(candidate);
-          if (!check.ok) {
-            setPendingImport(null);
-            setImportSuccess('');
-            setImportError(`ไฟล์สำรองไม่ถูกต้องตามโครงสร้างข้อมูล — ${check.error}`);
-            return;
-          }
-
-          setPendingImport(candidate);
-          setImportError('');
-          setImportSuccess('');
-        } else {
+        const candidate = isPlainObject(data)
+          ? {
+              ...data,
+              schedule: data.schedule === undefined ? [] : data.schedule,
+            }
+          : data;
+        const check = validateStorePayload(candidate);
+        if (!check.ok) {
           setPendingImport(null);
           setImportSuccess('');
-          setImportError('รูปแบบไฟล์ไม่ถูกต้อง — ต้องมี settings, sources และ channels');
+          setImportError(formatBackupValidationError(check.error));
+          return;
         }
+        const verified = candidate as unknown as AppStore;
+        if (!isAllowedEngineHost(verified.settings.engineHost)) {
+          setPendingImport(null);
+          setImportSuccess('');
+          setImportError(formatBackupValidationError('engineHost'));
+          return;
+        }
+        setPendingImport(verified);
+        setImportError('');
+        setImportSuccess('');
       } catch {
         setPendingImport(null);
         setImportSuccess('');
         setImportError('ไม่สามารถอ่านไฟล์ JSON ได้ กรุณาตรวจสอบไฟล์');
+      } finally {
+        input.remove();
       }
     };
+    document.body.appendChild(input);
     input.click();
   };
 

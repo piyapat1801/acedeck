@@ -50,6 +50,10 @@ export function useStorePersistence({
     skipNextSaveRef.current = true;
   }, [clearPendingSaveTimer]);
 
+  const hasPendingSave = useCallback(() => {
+    return Boolean(saveTimer.current || inFlightSaveRef.current);
+  }, []);
+
   /* ── Load store on mount (guarded against overlapping retries / unmount) ── */
   const fetchInitialStore = useCallback(async () => {
     loadAbortRef.current?.abort();
@@ -241,8 +245,20 @@ export function useStorePersistence({
       }
 
       const rawSettings = isPlainObject(rawImport?.settings) ? rawImport.settings : {};
+      const safeLastScheduleSyncAt =
+        rawImport?.lastScheduleSyncAt === null ||
+        (typeof rawImport?.lastScheduleSyncAt === 'string' &&
+          rawImport.lastScheduleSyncAt.length <= 64)
+          ? rawImport.lastScheduleSyncAt
+          : undefined;
       const nextStore: AppStore = {
         ...defaultStore,
+        ...(typeof rawImport?.storeVersion === 'number'
+          ? { storeVersion: rawImport.storeVersion }
+          : {}),
+        ...(safeLastScheduleSyncAt !== undefined
+          ? { lastScheduleSyncAt: safeLastScheduleSyncAt }
+          : {}),
         settings: { ...defaultStore.settings, ...rawSettings },
         sources: Array.isArray(rawImport?.sources) ? rawImport.sources : [],
         channels: sanitizeChannelsMap<Record<string, Channel>>(rawImport?.channels),
@@ -295,6 +311,7 @@ export function useStorePersistence({
     fetchInitialStore,
     flushStoreNow,
     skipNextSave,
+    hasPendingSave,
     handleSaveSettings,
     handleImportStore,
   };

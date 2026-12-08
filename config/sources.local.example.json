@@ -1,0 +1,37 @@
+{
+  "sources": [
+    {
+      "id": "local-example-html",
+      "name": "Example Custom HTML Source (Template)",
+      "url": "https://example.com/channels.html",
+      "enabled": false,
+      "type": "html",
+      "tags": ["Custom"],
+      "extract": {
+        "labelSelector": ".channel-title",
+        "idPattern": "acestream://([a-fA-F0-9]{40})",
+        "idGroup": 1,
+        "lookbackChars": 800
+      }
+    },
+    {
+      "id": "local-example-pair-regex",
+      "name": "Example Pair-Regex HTML Source (Template)",
+      "url": "https://example.com/list.html",
+      "enabled": false,
+      "type": "html",
+      "extract": {
+        "pairPattern": "<div[^>]*class=\"title\"[^>]*>([^<]+)</div>[\\s\\S]{0,400}?acestream://([a-fA-F0-9]{40})",
+        "labelGroup": 1,
+        "idGroup": 2
+      }
+    },
+    {
+      "id": "local-example-m3u",
+      "name": "Example Custom M3U Source (Template)",
+      "url": "https://example.com/playlist.m3u",
+      "enabled": false,
+      "type": "m3u"
+    }
+  ]
+}

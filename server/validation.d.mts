@@ -1,0 +1,18 @@
+export {
+  FORBIDDEN_OBJECT_KEYS,
+  hasOwn,
+  isPlainObject,
+  isReservedPrototypeKey,
+  isForbiddenKey,
+  buildEngineUrl,
+  isAllowedEngineHost,
+  isValidHttpUrl,
+  isValidExternalHttpUrl,
+  sanitizeHiddenChannels,
+  sanitizeChannelsMap,
+  validateStorePayload,
+  isAllowedEngineUrl,
+  isAllowedEngineOrigin,
+  isSameOriginUrl,
+  resolveEngineCallbackUrl,
+} from '../shared/validation.d.mts';

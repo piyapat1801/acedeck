@@ -18,12 +18,14 @@ import {
   Globe,
   PanelLeftClose,
   PanelLeftOpen,
+  FolderDot,
 } from 'lucide-react';
 import type { CategoryKey, EngineStatus, Settings } from '@/types';
 import { CATEGORIES } from '@/types';
+import type { LocalSourceSummary } from '@/api/acedeckApi';
 import { Button } from '@/components/ui/button';
-import { Separator } from '@/components/ui/separator';
 import { cn } from '@/lib/utils';
+import { AceDeckPlayer, isNativeAndroid } from '@/native/platform';
 
 const CATEGORY_ICONS: Record<CategoryKey, React.FC<{ className?: string }>> = {
   all: LayoutGrid,
@@ -42,13 +44,17 @@ const CATEGORY_ICONS: Record<CategoryKey, React.FC<{ className?: string }>> = {
 export interface SidebarNavProps {
   collapsed: boolean;
   activeCategory: CategoryKey;
+  activeSourceFilter?: string | null;
   categoryCounts: Record<string, number>;
+  localSources?: LocalSourceSummary[];
+  localSourceCounts?: Record<string, number>;
   sourcesCount: number;
   hiddenCount?: number;
   engine: EngineStatus;
   settings: Pick<Settings, 'engineHost' | 'enginePort'>;
   onToggleCollapse?: () => void;
   onSelectCategory: (category: CategoryKey) => void;
+  onSelectSourceFilter?: (sourceId: string | null) => void;
   onOpenDiscover: () => void;
   onOpenSources: () => void;
   onOpenSettings: () => void;
@@ -58,13 +64,17 @@ export interface SidebarNavProps {
 export const SidebarNav: React.FC<SidebarNavProps> = ({
   collapsed,
   activeCategory,
+  activeSourceFilter = null,
   categoryCounts,
+  localSources = [],
+  localSourceCounts = {},
   sourcesCount,
   hiddenCount = 0,
   engine,
   settings,
   onToggleCollapse,
   onSelectCategory,
+  onSelectSourceFilter,
   onOpenDiscover,
   onOpenSources,
   onOpenSettings,
@@ -74,7 +84,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     {/* Brand Header */}
     <div
       className={cn(
-        'flex h-14 items-center border-b border-border px-3',
+        'flex h-14 shrink-0 items-center border-b border-border px-3',
         collapsed ? 'justify-center' : 'justify-between'
       )}
     >
@@ -100,7 +110,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     </div>
 
     {/* Prominent Discover Entry (Core Workflow — above categories) */}
-    <div className="border-b border-border px-2 py-2.5">
+    <div className="shrink-0 border-b border-border px-2 py-2.5">
       <button
         type="button"
         onClick={() => {
@@ -120,13 +130,13 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     </div>
 
     {/* Category Navigation */}
-    <div className="flex-1 space-y-1 overflow-y-auto px-2 py-3">
+    <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2 py-2">
       {!collapsed && (
-        <div className="px-2 pb-1.5 text-xs font-medium text-muted-foreground">หมวดหมู่ช่อง</div>
+        <div className="px-2 pb-1 text-xs font-medium text-muted-foreground">หมวดหมู่ช่อง</div>
       )}
       {CATEGORIES.map(cat => {
         const Icon = CATEGORY_ICONS[cat.key];
-        const active = activeCategory === cat.key;
+        const active = activeCategory === cat.key && !activeSourceFilter;
         return (
           <button
             key={cat.key}
@@ -139,7 +149,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
             aria-label={cat.label}
             aria-current={active ? 'page' : undefined}
             className={cn(
-              'flex h-9 w-full items-center gap-2.5 rounded-md px-2.5 text-xs font-medium leading-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              'flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-xs font-medium leading-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
               collapsed && 'justify-center px-0',
               active
                 ? 'bg-accent text-foreground'
@@ -159,10 +169,55 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
         );
       })}
 
-      <Separator className="my-3" />
+      {/* Dynamic Local Config Sources (auto-populated from config/sources.local.json) */}
+      {localSources.filter(s => s.enabled).length > 0 && onSelectSourceFilter && (
+        <div className="mt-2 border-t border-border/70 pt-2">
+          {!collapsed && (
+            <div className="px-2 pb-1 text-xs font-medium text-muted-foreground">แหล่งส่วนตัว</div>
+          )}
+          {localSources
+            .filter(s => s.enabled)
+            .map(src => {
+              const active = activeSourceFilter === src.id;
+              return (
+                <button
+                  key={src.id}
+                  type="button"
+                  onClick={() => {
+                    onSelectSourceFilter(src.id);
+                    onSelectClose?.();
+                  }}
+                  title={src.name}
+                  aria-label={src.name}
+                  aria-current={active ? 'page' : undefined}
+                  className={cn(
+                    'flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-xs font-medium leading-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    collapsed && 'justify-center px-0',
+                    active
+                      ? 'bg-accent text-foreground'
+                      : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground'
+                  )}
+                >
+                  <FolderDot className={cn('h-4 w-4 shrink-0', active ? 'text-amber-400' : 'text-amber-400/80')} />
+                  {!collapsed && (
+                    <>
+                      <span className="flex-1 truncate py-0.5 text-left">{src.name}</span>
+                      <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                        {localSourceCounts[src.id] || 0}
+                      </span>
+                    </>
+                  )}
+                </button>
+              );
+            })}
+        </div>
+      )}
+    </div>
 
+    {/* System Actions (Pinned above Engine Footer) */}
+    <div className="shrink-0 space-y-0.5 border-t border-border px-2 py-1.5">
       {!collapsed && (
-        <div className="px-2 pb-1.5 text-xs font-medium text-muted-foreground">ระบบ</div>
+        <div className="px-2 pb-1 text-xs font-medium text-muted-foreground">ระบบ</div>
       )}
 
       <button
@@ -174,7 +229,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
         title="แหล่งข้อมูล"
         aria-label="แหล่งข้อมูล"
         className={cn(
-          'flex h-9 w-full items-center gap-2.5 rounded-md px-2.5 text-xs font-medium leading-normal text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+          'flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-xs font-medium leading-normal text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
           collapsed && 'justify-center px-0'
         )}
       >
@@ -196,7 +251,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
         title="ตั้งค่า"
         aria-label="ตั้งค่า"
         className={cn(
-          'flex h-9 w-full items-center gap-2.5 rounded-md px-2.5 text-xs font-medium leading-normal text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+          'flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-xs font-medium leading-normal text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
           collapsed && 'justify-center px-0'
         )}
       >
@@ -218,10 +273,21 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     </div>
 
     {/* Engine Status Footer */}
-    <div className="border-t border-border p-2.5">
+    <div className="shrink-0 border-t border-border p-2.5">
       <button
         type="button"
         onClick={() => {
+          if (!engine.online && isNativeAndroid()) {
+            void AceDeckPlayer.launchAceStreamApp()
+              .then(res => {
+                if (!res.ok) {
+                  onOpenSettings();
+                }
+              })
+              .catch(() => onOpenSettings());
+            onSelectClose?.();
+            return;
+          }
           onOpenSettings();
           onSelectClose?.();
         }}
