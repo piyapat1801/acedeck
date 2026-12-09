@@ -1,12 +1,13 @@
 /* ── Stream Playback, Built-in HLS Target, Hybrid Auto-Failover & Quick Backup Switching Hook ── */
 
-import { useState, useCallback, useRef } from 'react';
+import { useState, useCallback, useRef, useEffect } from 'react';
 import type { Dispatch, MutableRefObject } from 'react';
 import type { AppStore, Channel, DiscoverItem, EngineStatus, StreamID } from '@/types';
 import type { Action } from '@/state/storeReducer';
 import type { HlsBackupOption, HlsPlayerTarget } from '@/components/HlsPlayerDialog';
 import { buildSingleChannelM3U, downloadM3U, isHLSStream, isInfohashStream } from '@/utils/m3u';
 import { computeStreamRank } from '@/utils/categorizer';
+import { resolveChannelStreamIndex } from '@/utils/playbackHelpers';
 import { playInEngine } from '@/api/acedeckApi';
 import { AceDeckPlayer, isNativeAndroid } from '@/native/platform';
 import type { NativePlayerLaunchResult } from '@/native/platform';
@@ -51,6 +52,14 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
     tried: new Set(),
   });
   const playRequestIdRef = useRef(0);
+  const playAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      playAbortRef.current?.abort();
+      playAbortRef.current = null;
+    };
+  }, []);
 
   const updateHlsTarget = useCallback((next: HlsPlayerTarget | null) => {
     hlsTargetRef.current = next;
@@ -59,18 +68,23 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
 
   const closeHlsPlayer = useCallback(() => {
     playRequestIdRef.current += 1;
+    playAbortRef.current?.abort();
+    playAbortRef.current = null;
     updateHlsTarget(null);
   }, [updateHlsTarget]);
 
   /* ── Deferred PROMOTE for HLS streams once real video playback is confirmed ── */
   const onPlaybackHealthy = useCallback(
-    (channelKey: string, cidIndex: number) => {
+    (channelKey: string, cidIndex: number, streamUrl?: string) => {
       if (!Object.prototype.hasOwnProperty.call(storeRef.current.channels, channelKey)) return;
       const ch = storeRef.current.channels[channelKey];
-      if (!ch || cidIndex < 0 || cidIndex >= ch.ids.length) return;
-      const targetSid = ch.ids[cidIndex];
+      const resolvedIdx = resolveChannelStreamIndex(ch, cidIndex, {
+        streamUrl: streamUrl || hlsTargetRef.current?.streamUrl,
+      });
+      if (!ch || resolvedIdx === -1) return;
+      const targetSid = ch.ids[resolvedIdx];
       if (!targetSid || targetSid.isPrimary) return;
-      dispatch({ type: 'PROMOTE', channelKey, cidIndex });
+      dispatch({ type: 'PROMOTE', channelKey, cidIndex: resolvedIdx });
     },
     [dispatch, storeRef]
   );
@@ -79,6 +93,8 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
   const handlePlayHls = useCallback(
     (title: string, streamUrl: string, channelKey?: string) => {
       playRequestIdRef.current += 1;
+      playAbortRef.current?.abort();
+      playAbortRef.current = null;
       const cleanUrl = streamUrl.trim();
       if (HTTP_URL_RE.test(cleanUrl)) {
         let backups: HlsBackupOption[] | undefined;
@@ -158,6 +174,10 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
       opts?: { isFailover?: boolean }
     ): Promise<boolean> => {
       const reqId = opts?.isFailover ? playRequestIdRef.current : ++playRequestIdRef.current;
+      if (!opts?.isFailover) {
+        playAbortRef.current?.abort();
+        playAbortRef.current = null;
+      }
 
       const currentStore = storeRef.current;
       if (!Object.prototype.hasOwnProperty.call(currentStore.channels, channelKey)) {
@@ -213,12 +233,15 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
         if (cleanPrimaryUrl && !(isKnownDeadHlsPrimary && hasValidNonDeadBackup)) {
           if (playRequestIdRef.current !== reqId) return true;
           setLastPlayedKey(channelKey);
+          const failedBeforeThis = opts?.isFailover
+            ? new Set(Array.from(triedFailoverRef.current.tried).filter(i => i !== primaryIdx))
+            : undefined;
           updateHlsTarget({
             title: ch.canonicalName,
             streamUrl: cleanPrimaryUrl,
             channelKey,
             activeCidIndex: primaryIdx,
-            backups: buildHlsBackupOptions(ch),
+            backups: buildHlsBackupOptions(ch, failedBeforeThis),
           });
           return true;
         }
@@ -292,13 +315,19 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
 
           if (!engineOnline) continue;
 
+          const playController = new AbortController();
+          playAbortRef.current?.abort();
+          playAbortRef.current = playController;
+
           try {
             const data = await playInEngine(
               candidate.sid.cid,
               isInfohashStream(candidate.sid) ? 'infohash' : 'content_id',
               preferredPlayer,
-              ch.canonicalName
+              ch.canonicalName,
+              playController.signal
             );
+            if (playAbortRef.current === playController) playAbortRef.current = null;
             if (playRequestIdRef.current !== reqId) return true;
 
             if (data?.ok) {
@@ -306,9 +335,9 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
               const latestCh = Object.prototype.hasOwnProperty.call(latestChannels, channelKey)
                 ? latestChannels[channelKey]
                 : null;
-              const resolvedIdx = latestCh
-                ? latestCh.ids.findIndex(id => id.cid === candidate.sid.cid)
-                : -1;
+              const resolvedIdx = resolveChannelStreamIndex(latestCh, candidate.idx, {
+                cid: candidate.sid.cid,
+              });
               const targetIdx = resolvedIdx !== -1 ? resolvedIdx : candidate.idx;
               if (data.resolvedAs === 'infohash' && !isInfohashStream(candidate.sid) && resolvedIdx !== -1) {
                 dispatch({
@@ -340,12 +369,21 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
               sawDead = true;
               failedIndicesInRun.add(candidate.idx);
               triedFailoverRef.current.tried.add(candidate.idx);
-              dispatch({
-                type: 'RECORD_PLAY_FAILURE',
-                channelKey,
-                cidIndex: candidate.idx,
-                reason: data.reason || 'offline',
+              const latestChannels = storeRef.current.channels;
+              const latestCh = Object.prototype.hasOwnProperty.call(latestChannels, channelKey)
+                ? latestChannels[channelKey]
+                : null;
+              const failedResolvedIdx = resolveChannelStreamIndex(latestCh, candidate.idx, {
+                cid: candidate.sid.cid,
               });
+              if (failedResolvedIdx !== -1) {
+                dispatch({
+                  type: 'RECORD_PLAY_FAILURE',
+                  channelKey,
+                  cidIndex: failedResolvedIdx,
+                  reason: data.reason || 'offline',
+                });
+              }
               if (attemptIdx + 1 < candidates.length) {
                 const nextIsHls = isHLSStream(candidates[attemptIdx + 1].sid);
                 notify(
@@ -360,6 +398,8 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
               return false;
             }
             // Non-dead engine failure (e.g. HTTP 500 or { ok: false, error: 'No players available' })
+            failedIndicesInRun.add(candidate.idx);
+            triedFailoverRef.current.tried.add(candidate.idx);
             const nextHlsCandidate = candidates
               .slice(attemptIdx + 1)
               .find(c => isHLSStream(c.sid) && Boolean(c.sid.streamUrl && HTTP_URL_RE.test(c.sid.streamUrl.trim())));
@@ -383,8 +423,17 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
               'error'
             );
             return false;
-          } catch {
-            if (playRequestIdRef.current !== reqId) return true;
+          } catch (err) {
+            if (playAbortRef.current === playController) playAbortRef.current = null;
+            if (
+              playRequestIdRef.current !== reqId ||
+              playController.signal.aborted ||
+              (err instanceof Error && err.name === 'AbortError')
+            ) {
+              return true;
+            }
+            failedIndicesInRun.add(candidate.idx);
+            triedFailoverRef.current.tried.add(candidate.idx);
             const nextHlsCandidate = candidates
               .slice(attemptIdx + 1)
               .find(c => isHLSStream(c.sid) && Boolean(getCleanHttpUrl(c.sid.streamUrl)));
@@ -458,6 +507,7 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
             ok: false,
             error: 'ไม่สามารถเรียกแอป Ace Stream ได้',
           }));
+          if (playRequestIdRef.current !== reqId) return true;
           if (res.ok) {
             notify(`กำลังเปิดช่อง ${ch.canonicalName} ใน Ace Stream`, 'info');
             return true;
@@ -575,24 +625,31 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
 
   /* ── Auto-Failover when Built-in HLS Player hits a Fatal Error (HLS -> Next HLS / Ace Stream) ── */
   const handleHlsFatalError = useCallback(
-    async (channelKey: string, failedCidIndex: number): Promise<boolean> => {
+    async (channelKey: string, failedCidIndex: number, failedStreamUrl?: string): Promise<boolean> => {
       const reqId = playRequestIdRef.current;
       const currentStore = storeRef.current;
       if (!Object.prototype.hasOwnProperty.call(currentStore.channels, channelKey)) return false;
       const ch = currentStore.channels[channelKey];
       if (!ch || ch.ids.length <= 1) return false;
 
-      dispatch({
-        type: 'RECORD_PLAY_FAILURE',
-        channelKey,
-        cidIndex: failedCidIndex,
-        reason: 'hls-fatal',
+      const resolvedFailedIdx = resolveChannelStreamIndex(ch, failedCidIndex, {
+        streamUrl: failedStreamUrl || hlsTargetRef.current?.streamUrl,
       });
 
+      if (resolvedFailedIdx !== -1) {
+        dispatch({
+          type: 'RECORD_PLAY_FAILURE',
+          channelKey,
+          cidIndex: resolvedFailedIdx,
+          reason: 'hls-fatal',
+        });
+      }
+
+      const effectiveFailedIdx = resolvedFailedIdx !== -1 ? resolvedFailedIdx : failedCidIndex;
       if (triedFailoverRef.current.channelKey !== channelKey) {
-        triedFailoverRef.current = { channelKey, tried: new Set([failedCidIndex]) };
+        triedFailoverRef.current = { channelKey, tried: new Set([effectiveFailedIdx]) };
       } else {
-        triedFailoverRef.current.tried.add(failedCidIndex);
+        triedFailoverRef.current.tried.add(effectiveFailedIdx);
       }
 
       const nowMs = Date.now();
@@ -600,7 +657,7 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
       const nextCandidates = ch.ids
         .map((sid, idx) => ({ sid, idx, rank: computeStreamRank(sid, nowMs) }))
         .filter(({ sid, idx }) => {
-          if (idx === failedCidIndex || triedFailoverRef.current.tried.has(idx)) return false;
+          if (idx === effectiveFailedIdx || triedFailoverRef.current.tried.has(idx)) return false;
           if (sid.lastProbe?.rating === 'dead') return false;
           if (isHLSStream(sid)) return Boolean(getCleanHttpUrl(sid.streamUrl));
           return engineOnline && Boolean(sid.cid);
@@ -631,6 +688,10 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
   /* ── Discover: Play Item directly (returns Promise<void> for per-item loading spinner) ── */
   const handlePlayDiscoverItem = useCallback(
     async (item: DiscoverItem): Promise<void> => {
+      const reqId = ++playRequestIdRef.current;
+      playAbortRef.current?.abort();
+      playAbortRef.current = null;
+
       const displayName = item.canonicalName || item.name || 'AceDeck Stream';
       const isHls = item.protocol === 'hls' || (!item.cid && Boolean(item.streamUrl));
 
@@ -653,13 +714,17 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
       const isInfohash = streamKind === 'infohash';
 
       if (engineRef.current.online) {
+        const playController = new AbortController();
+        playAbortRef.current = playController;
         try {
           const data = await playInEngine(
             cid,
             streamKind,
             storeRef.current.settings.preferredPlayer,
-            displayName
+            displayName,
+            playController.signal
           );
+          if (playRequestIdRef.current !== reqId) return;
           if (data?.ok) {
             const playerNote = data.player ? ` ใน ${data.player}` : '';
             const metaNote =
@@ -680,9 +745,20 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
             'error'
           );
           return;
-        } catch {
+        } catch (err) {
+          if (
+            playRequestIdRef.current !== reqId ||
+            playController.signal.aborted ||
+            (err instanceof Error && err.name === 'AbortError')
+          ) {
+            return;
+          }
           notify('เชื่อมต่อ Ace Stream Engine ไม่สำเร็จ', 'error');
           return;
+        } finally {
+          if (playAbortRef.current === playController) {
+            playAbortRef.current = null;
+          }
         }
       }
 
@@ -692,6 +768,7 @@ export function usePlayback({ storeRef, engineRef, dispatch, notify }: UsePlayba
             ok: false,
             error: 'ไม่สามารถเรียกแอป Ace Stream ได้',
           }));
+          if (playRequestIdRef.current !== reqId) return;
           if (res.ok) {
             notify(`กำลังเปิดช่อง ${displayName} ใน Ace Stream`, 'info');
           } else {

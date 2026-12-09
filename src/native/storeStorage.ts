@@ -8,7 +8,15 @@ import {
   isValidStreamEntry,
 } from '../../shared/channel-rules.mjs';
 import { reconcileAndMergeChannels } from '../../server/channel-merge.mjs';
-import { hasOwn, isPlainObject, isReservedPrototypeKey, validateStorePayload } from '../../server/validation.mjs';
+import {
+  hasOwn,
+  isPlainObject,
+  isReservedPrototypeKey,
+  sanitizeChannelsMap,
+  sanitizeHiddenChannels,
+  sanitizeSettings,
+  validateStorePayload,
+} from '../../shared/validation.mjs';
 import verifiedPresets from '../../server/verified-presets.json';
 
 export const CURRENT_STORE_VERSION = 4;
@@ -29,6 +37,38 @@ const OBSOLETE_PRESET_IDS = new Set([
 
 let cachedStore: AppStore | null = null;
 let writeChain: Promise<void> = Promise.resolve();
+let storeLockTail: Promise<void> = Promise.resolve();
+
+export function cloneJson<T>(v: T): T {
+  if (v === null || typeof v !== 'object') return v;
+  if (Array.isArray(v)) {
+    const len = v.length;
+    const out = new Array(len);
+    for (let i = 0; i < len; i++) {
+      const item = v[i];
+      out[i] = item === undefined ? null : cloneJson(item);
+    }
+    return out as unknown as T;
+  }
+  const out: Record<string, unknown> = {};
+  for (const k in v as Record<string, unknown>) {
+    if (hasOwn(v, k)) {
+      const val = (v as Record<string, unknown>)[k];
+      if (val !== undefined) out[k] = cloneJson(val);
+    }
+  }
+  return out as T;
+}
+
+/**
+ * FIFO async mutex serializing all mutating read-modify-write standalone store operations
+ * so concurrent sync, curate, schedule sync, and backup finder runs never lose updates.
+ */
+export function withStoreLock<T>(fn: () => Promise<T> | T): Promise<T> {
+  const run = storeLockTail.then(() => fn(), () => fn());
+  storeLockTail = run.then(() => undefined, () => undefined);
+  return run;
+}
 
 export function getPresets(): Source[] {
   const list = verifiedPresets as unknown;
@@ -97,6 +137,7 @@ async function readRawStore(): Promise<unknown | null> {
 }
 
 async function writeRawStore(store: AppStore): Promise<void> {
+  let idbErr: unknown = null;
   try {
     const db = await openDb();
     try {
@@ -110,33 +151,21 @@ async function writeRawStore(store: AppStore): Promise<void> {
     } finally {
       db.close();
     }
-  } catch {
+  } catch (err) {
+    idbErr = err;
     try {
-      window.localStorage.setItem(LS_FALLBACK_KEY, JSON.stringify(store));
-    } catch {
-      // Ignore storage quota fallback errors
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(LS_FALLBACK_KEY, JSON.stringify(store));
+        return;
+      }
+      throw new Error('localStorage unavailable');
+    } catch (lsErr) {
+      const msg =
+        (lsErr instanceof Error ? lsErr.message : String(lsErr || '')) ||
+        (idbErr instanceof Error ? idbErr.message : String(idbErr || 'Storage write failed'));
+      throw new Error(`Failed to persist store to IndexedDB and localStorage: ${msg}`);
     }
   }
-}
-
-function sanitizeSettings(raw: unknown, defaults: AppStore['settings']): AppStore['settings'] {
-  const out: Record<string, unknown> = { ...defaults };
-  if (!isPlainObject(raw)) return out as unknown as AppStore['settings'];
-  for (const [k, v] of Object.entries(raw)) {
-    if (!k || isReservedPrototypeKey(k)) continue;
-    out[k] = v;
-  }
-  return out as unknown as AppStore['settings'];
-}
-
-function sanitizeHiddenChannels(raw: unknown): Record<string, string> {
-  if (!isPlainObject(raw)) return {};
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(raw)) {
-    if (!k || isReservedPrototypeKey(k) || typeof v !== 'string') continue;
-    out[k] = v.slice(0, 200);
-  }
-  return out;
 }
 
 function sanitizeChannelsInMemory(store: AppStore): AppStore {
@@ -176,7 +205,7 @@ function migrateStoreIfNeeded(parsed: Record<string, unknown>): { store: AppStor
     storeVersion: currentVersion || CURRENT_STORE_VERSION,
     settings: sanitizeSettings(parsed.settings, defaults.settings),
     sources: Array.isArray(parsed.sources) ? (parsed.sources as Source[]) : [],
-    channels: rawChannels,
+    channels: sanitizeChannelsMap<Record<string, Channel>>(rawChannels),
     schedule: Array.isArray(parsed.schedule) ? (parsed.schedule as AppStore['schedule']) : [],
     lastScheduleSyncAt:
       typeof parsed.lastScheduleSyncAt === 'string' ? parsed.lastScheduleSyncAt : null,
@@ -286,45 +315,60 @@ function migrateStoreIfNeeded(parsed: Record<string, unknown>): { store: AppStor
 
 export async function loadStandaloneStore(): Promise<AppStore> {
   if (cachedStore) {
-    return cachedStore;
+    return cloneJson(cachedStore);
   }
 
   const raw = await readRawStore();
   if (!isPlainObject(raw)) {
     const fresh = createDefaultStandaloneStore();
-    cachedStore = fresh;
-    await saveStandaloneStore(fresh);
-    return fresh;
+    cachedStore = cloneJson(fresh);
+    await saveStandaloneStore(fresh).catch(() => {});
+    return cloneJson(cachedStore);
   }
 
   const { store, migrated } = migrateStoreIfNeeded(raw);
-  cachedStore = store;
+  cachedStore = cloneJson(store);
   if (migrated) {
-    await saveStandaloneStore(store);
+    await saveStandaloneStore(store).catch(() => {});
   }
-  return store;
+  return cloneJson(cachedStore);
 }
 
-export async function saveStandaloneStore(store: AppStore): Promise<{ ok: boolean; error?: string }> {
+export async function saveStandaloneStore(
+  store: AppStore
+): Promise<{ ok: boolean; error?: string; storageError?: boolean }> {
   const check = validateStorePayload(store);
   if (!check.ok) {
     return { ok: false, error: check.error };
   }
 
-  const sanitized: AppStore = {
+  const defaults = createDefaultStandaloneStore();
+  const sanitized = cloneJson<AppStore>({
     storeVersion: CURRENT_STORE_VERSION,
-    settings: store.settings,
-    sources: store.sources,
-    channels: store.channels,
-    schedule: store.schedule,
+    settings: sanitizeSettings(store.settings, defaults.settings),
+    sources: Array.isArray(store.sources) ? store.sources : [],
+    channels: sanitizeChannelsMap<Record<string, Channel>>(store.channels),
+    schedule: Array.isArray(store.schedule) ? store.schedule : [],
     ...(store.lastScheduleSyncAt ? { lastScheduleSyncAt: store.lastScheduleSyncAt } : {}),
     hiddenChannels: sanitizeHiddenChannels(store.hiddenChannels),
-  };
+  });
 
-  cachedStore = sanitized;
-  writeChain = writeChain
+  const writeOp = writeChain
     .catch(() => {})
-    .then(() => writeRawStore(sanitized));
-  await writeChain;
-  return { ok: true };
+    .then(async () => {
+      await writeRawStore(sanitized);
+      cachedStore = cloneJson(sanitized);
+    });
+  writeChain = writeOp.catch(() => {});
+
+  try {
+    await writeOp;
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      storageError: true,
+      error: err instanceof Error ? err.message : String(err || 'Storage write failed'),
+    };
+  }
 }

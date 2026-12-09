@@ -29,12 +29,12 @@ export function fetchAllSources(sources: Source[]): Promise<{
 export function searchLocalEngine(
   query: string,
   engineUrl: string,
-  opts?: { category?: string; pageSize?: number }
+  opts?: { category?: string; pageSize?: number; signal?: AbortSignal }
 ): Promise<{ ok: boolean; items: ExtractedStreamItem[]; error?: string }>;
 
 export function searchMultiSource(
   query: string,
-  opts?: { engineUrl?: string }
+  opts?: { engineUrl?: string; signal?: AbortSignal }
 ): Promise<{
   ok: boolean;
   items: ExtractedStreamItem[];

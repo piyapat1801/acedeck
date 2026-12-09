@@ -26,6 +26,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
+import { isNativeAndroid } from '@/native/platform';
 import { getQualityBadgeStyle, selectTopQualityTags } from '@/components/channel-card/qualityBadge';
 
 export interface DiscoverDialogProps {
@@ -323,7 +324,7 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
                   aria-pressed={isSelected}
                   onClick={() => handleQuickPick(chip)}
                   className={cn(
-                    'rounded-md border px-2.5 py-1 text-xs font-medium leading-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    'min-h-[34px] rounded-md border px-2.5 py-1 text-xs font-medium leading-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-[28px]',
                     isSelected
                       ? 'border-zinc-500 bg-accent text-foreground'
                       : 'border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground'
@@ -439,7 +440,11 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
                     พบ {results.length} ช่องสำหรับ “{activeQuery}”
                   </span>
                   {!engineOnline && (
-                    <span>Engine ออฟไลน์ — ช่อง ACE จะเปิดผ่านลิงก์ acestream://</span>
+                    <span>
+                      {isNativeAndroid()
+                        ? 'Engine ออฟไลน์ — เปิดแอป Ace Stream Engine บนแท็บเล็ต หรือเล่นช่อง HLS ได้ทันที'
+                        : 'Engine ออฟไลน์ — ช่อง ACE จะเปิดผ่านลิงก์ acestream://'}
+                    </span>
                   )}
                 </div>
 
@@ -601,7 +606,9 @@ export const DiscoverDialog: React.FC<DiscoverDialogProps> = ({
                                 ? 'เล่นสตรีม HLS'
                                 : engineOnline
                                   ? 'เล่นผ่าน Ace Stream Engine'
-                                  : 'เปิดลิงก์ acestream://'
+                                  : isNativeAndroid()
+                                    ? 'ต้องเปิด Ace Stream Engine บนแท็บเล็ตหรือ PC เพื่อเล่น'
+                                    : 'เปิดลิงก์ acestream://'
                             }
                           >
                             {isPlaying ? (

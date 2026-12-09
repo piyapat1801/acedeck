@@ -132,6 +132,68 @@ function isBlockedIPv6(host) {
   return false;
 }
 
+export function isIpLiteral(rawHost) {
+  if (typeof rawHost !== 'string') return false;
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!host) return false;
+  if (host.includes(':')) return parseIPv6Hextets(host) !== null;
+  return parseIPv4Octets(host) !== null;
+}
+
+export function isBlockedIpAddress(rawIp) {
+  if (typeof rawIp !== 'string') return true;
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!ip) return true;
+  if (BLOCKED_METADATA_HOSTS.has(ip)) return true;
+  if (ip.includes(':')) {
+    return isBlockedIPv6(ip);
+  }
+  const octets = parseIPv4Octets(ip);
+  if (octets) {
+    return isBlockedIPv4Octets(octets[0], octets[1], octets[2], octets[3]);
+  }
+  return false;
+}
+
+export function sanitizeSettings(raw, defaults) {
+  const base = isPlainObject(defaults) ? { ...defaults } : {};
+  if (!isPlainObject(raw)) return base;
+  const out = { ...base };
+  for (const [k, v] of Object.entries(raw)) {
+    if (!k || isReservedPrototypeKey(k)) continue;
+    if (k === 'engineHost') {
+      if (typeof v === 'string' && isAllowedEngineHost(v)) out[k] = v.trim();
+      continue;
+    }
+    if (k === 'enginePort') {
+      if (typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 65535) out[k] = v;
+      continue;
+    }
+    if (k === 'probeDurationSec') {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 1 && v <= 60) out[k] = v;
+      continue;
+    }
+    if (k === 'autoPromote') {
+      if (typeof v === 'boolean') out[k] = v;
+      continue;
+    }
+    if (k === 'preferredPlayer') {
+      if (v === 'auto' || v === 'aceplayer' || v === 'vlc') out[k] = v;
+      continue;
+    }
+    if (k === 'vlcNetworkCachingMs') {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 500 && v <= 30000) out[k] = v;
+      continue;
+    }
+    if (k === 'autoSyncIntervalHours') {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 72) out[k] = v;
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
 export function buildEngineUrl(engineHost, enginePort) {
   const raw = String(engineHost || '127.0.0.1').trim().replace(/^\[|\]$/g, '');
   const hostPart = raw.includes(':') ? `[${raw}]` : raw;

@@ -1,6 +1,8 @@
 // ── AceDeck Prober — Strict HD Ace Stream Telemetry + Real HLS Segment Prober ──
 
 import {
+  assertSafeResolvedHost,
+  defaultLookupHost,
   fetch as defaultFetch,
   fetchWithTimeout as defaultFetchWithTimeout,
   releaseResponse as defaultReleaseResponse,
@@ -51,6 +53,10 @@ export function createProber(deps = {}) {
   const fetchWithTimeout = deps.fetchWithTimeout || defaultFetchWithTimeout;
   const releaseResponse = deps.releaseResponse || defaultReleaseResponse;
   const readResponseJsonWithLimit = deps.readResponseJsonWithLimit || defaultReadResponseJsonWithLimit;
+  const lookupHost =
+    deps.lookupHost !== undefined
+      ? deps.lookupHost
+      : (deps.fetch ? null : defaultLookupHost);
 
 /**
  * Probe a single Ace Stream Content ID against the local engine.
@@ -90,8 +96,9 @@ async function probeStream(
         throw createAbortError();
       }
       try {
+        const probePid = `probe_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
         const startRes = await fetchWithTimeout(
-          `${engineUrl}/ace/getstream?${param}=${cid}&format=json`,
+          `${engineUrl}/ace/getstream?${param}=${cid}&format=json&pid=${probePid}`,
           { redirect: 'manual', ...(signal ? { signal } : {}) },
           8000
         );
@@ -334,6 +341,37 @@ async function readBoundedBytes(res, controller, maxBytes) {
     }
     return concatUint8Arrays(chunks, total);
   }
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    let capped = false;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const buf = toUint8Array(value);
+        const remaining = maxBytes - total;
+        if (buf.byteLength >= remaining) {
+          chunks.push(buf.subarray(0, remaining));
+          total += remaining;
+          capped = true;
+          break;
+        }
+        chunks.push(buf);
+        total += buf.byteLength;
+      }
+    } catch (readErr) {
+      if (!capped) throw readErr;
+    } finally {
+      if (capped) {
+        await reader.cancel().catch(() => {});
+        controller.abort();
+      }
+      reader.releaseLock?.();
+    }
+    return concatUint8Arrays(chunks, total);
+  }
   if (typeof res.arrayBuffer === 'function') {
     const ab = await res.arrayBuffer();
     const bytes = new Uint8Array(ab);
@@ -510,6 +548,14 @@ async function fetchWithSafeRedirects(initialUrl, controller, maxRedirects = 5, 
     if (isBlockedMetadataUrl(currentUrl)) {
       return { blocked: true, status: 400, finalUrl: currentUrl, res: null };
     }
+    try {
+      await assertSafeResolvedHost(currentUrl, lookupHost, controller.signal);
+    } catch (err) {
+      if (err?.code === 'ERR_BLOCKED_URL') {
+        return { blocked: true, status: 400, finalUrl: currentUrl, res: null };
+      }
+      throw err;
+    }
     const headers = extraHeaders ? { 'User-Agent': BROWSER_UA, ...extraHeaders } : { 'User-Agent': BROWSER_UA };
     const res = await fetch(currentUrl, {
       signal: controller.signal,
@@ -584,9 +630,17 @@ async function probeSegmentThroughput(segmentUrl, signal = null) {
   const timer = setTimeout(() => controller.abort(), 5000);
   if (timer.unref) timer.unref();
   try {
-    const { blocked, status, res } = await fetchWithSafeRedirects(segmentUrl, controller, 5, {
+    let { blocked, status, res } = await fetchWithSafeRedirects(segmentUrl, controller, 5, {
       Range: `bytes=0-${HLS_SEGMENT_MAX_BYTES - 1}`,
     });
+    // Some strict HLS/IPTV origins reject Range headers with 400/416/501 — retry once without Range
+    if (!blocked && res && !res.ok && (res.status === 400 || res.status === 416 || res.status === 501)) {
+      releaseResponse(res);
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+      ({ blocked, status, res } = await fetchWithSafeRedirects(segmentUrl, controller, 5, null));
+    }
     if (blocked || !res) {
       return { ok: false, blocked: Boolean(blocked), status: blocked ? 400 : status, bytes: 0, speedKbps: 0, timedOut: false, audioOnlyDetected: false };
     }
@@ -834,7 +888,8 @@ async function fallbackByteProbe(cid, engineUrl, durationSec, param = 'id', sign
   const MAX_BYTES = 512 * 1024;
 
   try {
-    const res = await fetch(`${engineUrl}/ace/getstream?${param}=${cid}`, {
+    const probePid = `probe_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const res = await fetch(`${engineUrl}/ace/getstream?${param}=${cid}&pid=${probePid}`, {
       signal: controller.signal,
       redirect: 'manual',
     });
@@ -843,20 +898,47 @@ async function fallbackByteProbe(cid, engineUrl, durationSec, param = 'id', sign
       return makeDeadResult('error');
     }
 
-    try {
-      for await (const chunk of res.body) {
-        if (startupMs === null) startupMs = Date.now() - t0;
-        bytesReceived += toUint8Array(chunk).byteLength;
+    if (typeof res.body[Symbol.asyncIterator] === 'function') {
+      try {
+        for await (const chunk of res.body) {
+          if (startupMs === null) startupMs = Date.now() - t0;
+          bytesReceived += toUint8Array(chunk).byteLength;
 
-        if (bytesReceived >= MAX_BYTES) {
-          reachedLimit = true;
-          break;
+          if (bytesReceived >= MAX_BYTES) {
+            reachedLimit = true;
+            break;
+          }
         }
+      } catch (readErr) {
+        if (!reachedLimit) throw readErr;
+      } finally {
+        if (reachedLimit) controller.abort();
       }
-    } catch (readErr) {
-      if (!reachedLimit) throw readErr;
-    } finally {
-      if (reachedLimit) controller.abort();
+    } else if (typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (startupMs === null) startupMs = Date.now() - t0;
+          bytesReceived += toUint8Array(value).byteLength;
+
+          if (bytesReceived >= MAX_BYTES) {
+            reachedLimit = true;
+            break;
+          }
+        }
+      } catch (readErr) {
+        if (!reachedLimit) throw readErr;
+      } finally {
+        if (reachedLimit) {
+          await reader.cancel().catch(() => {});
+          controller.abort();
+        }
+        reader.releaseLock?.();
+      }
+    } else {
+      return makeDeadResult('error');
     }
 
     const elapsed = (Date.now() - t0) / 1000;
@@ -1045,7 +1127,6 @@ function abortableDelay(ms, signal) {
       signal?.removeEventListener?.('abort', onAbort);
       resolve();
     }, ms);
-    if (timer.unref) timer.unref();
     if (signal) {
       signal.addEventListener?.('abort', onAbort, { once: true });
     }

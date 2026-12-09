@@ -18,6 +18,7 @@ import {
   isReservedPrototypeKey,
   sanitizeHiddenChannels,
   sanitizeChannelsMap,
+  sanitizeSettings as sanitizeStoreSettings,
 } from './validation.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -59,12 +60,18 @@ function cloneJson(v) {
   if (Array.isArray(v)) {
     const len = v.length;
     const out = new Array(len);
-    for (let i = 0; i < len; i++) out[i] = cloneJson(v[i]);
+    for (let i = 0; i < len; i++) {
+      const item = v[i];
+      out[i] = item === undefined ? null : cloneJson(item);
+    }
     return out;
   }
   const out = {};
   for (const k in v) {
-    if (hasOwn(v, k)) out[k] = cloneJson(v[k]);
+    if (hasOwn(v, k)) {
+      const val = v[k];
+      if (val !== undefined) out[k] = cloneJson(val);
+    }
   }
   return out;
 }
@@ -120,13 +127,7 @@ export function defaultStore() {
 }
 
 function sanitizeSettings(raw) {
-  const out = { ...defaultStore().settings };
-  if (!isPlainObject(raw)) return out;
-  for (const [k, v] of Object.entries(raw)) {
-    if (!k || isReservedPrototypeKey(k)) continue;
-    out[k] = v;
-  }
-  return out;
+  return sanitizeStoreSettings(raw, defaultStore().settings);
 }
 export function loadPresets() {
   if (cachedPresets !== null) {
@@ -460,7 +461,7 @@ export function saveStore(store, targetPath = STORE_PATH, options = {}) {
           ctimeMs: st.ctimeMs,
           size: st.size,
           ino: st.ino,
-          data: JSON.parse(serialized),
+          data: cloneJson(store),
         });
       } catch {
         storeCache.delete(targetPath);

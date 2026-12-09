@@ -2,7 +2,8 @@
 // Node 18+ has global fetch; Node 16 falls back to node-fetch@2.
 
 import { createRequire } from 'node:module';
-import { isValidExternalHttpUrl } from './validation.mjs';
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { isBlockedIpAddress, isIpLiteral, isValidExternalHttpUrl } from './validation.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -33,6 +34,63 @@ function makeBodyTooLargeError(maxBytes) {
   const err = new Error(`Response body exceeds limit of ${maxBytes} bytes`);
   err.code = 'ERR_BODY_TOO_LARGE';
   return err;
+}
+
+export async function defaultLookupHost(hostname) {
+  return dnsLookup(hostname, { all: true, verbatim: true });
+}
+
+/**
+ * Resolve domain hostnames via DNS and reject any target whose resolved IP(s)
+ * include metadata, link-local, unspecified, or IPv4-mapped blocked addresses.
+ * Skips DNS lookup for IP literals (already validated by isValidExternalHttpUrl)
+ * or when `lookupHost` is null/disabled (e.g. mocked fetch unit tests).
+ */
+export async function assertSafeResolvedHost(urlStr, lookupHost, signal = null, checkAddress = null) {
+  if (!lookupHost) return;
+  if (signal?.aborted) {
+    throw makeAbortError();
+  }
+  let host;
+  try {
+    const u = new URL(String(urlStr || '').trim());
+    host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  } catch {
+    throw makeBlockedUrlError(urlStr);
+  }
+  if (!host) {
+    throw makeBlockedUrlError(urlStr);
+  }
+  if (isIpLiteral(host)) {
+    if (isBlockedIpAddress(host) || (checkAddress && checkAddress(host) === false)) {
+      throw makeBlockedUrlError(urlStr);
+    }
+    return;
+  }
+
+  let records;
+  try {
+    records = await lookupHost(host);
+  } catch (err) {
+    if (err?.code === 'ERR_BLOCKED_URL') throw err;
+    return;
+  }
+
+  if (signal?.aborted) {
+    throw makeAbortError();
+  }
+
+  const list = Array.isArray(records) ? records : records ? [records] : [];
+  for (const rec of list) {
+    const addr = typeof rec === 'string' ? rec : rec?.address;
+    if (
+      typeof addr === 'string' &&
+      addr.trim() &&
+      (isBlockedIpAddress(addr) || (checkAddress && checkAddress(addr) === false))
+    ) {
+      throw makeBlockedUrlError(urlStr);
+    }
+  }
 }
 
 function stripSensitiveHeaders(headers) {
@@ -220,7 +278,11 @@ export async function readResponseJsonWithLimit(res, maxBytes) {
  * Factory creating timeout-bound and redirect-validating fetch helpers over a given fetch impl.
  * Exported for deterministic in-memory unit testing without network sockets.
  */
-export function createFetchHelpers(fetchImpl) {
+export function createFetchHelpers(fetchImpl, helperOptions = {}) {
+  const lookupHost =
+    helperOptions.lookupHost !== undefined
+      ? helperOptions.lookupHost
+      : (fetchImpl === _fetch ? defaultLookupHost : null);
   /**
    * Run a fetch with a bounded timeout and parent AbortSignal that BOTH remain active
    * through response body consumption (not cleared prematurely when headers arrive).
@@ -293,6 +355,7 @@ export function createFetchHelpers(fetchImpl) {
     }
 
     let currentUrl = String(url).trim();
+    await assertSafeResolvedHost(currentUrl, lookupHost, options.signal);
     let currentOptions = { ...options };
     const deadline = Date.now() + timeoutMs;
 
@@ -338,6 +401,7 @@ export function createFetchHelpers(fetchImpl) {
       if (!isValidExternalHttpUrl(nextUrl)) {
         throw makeBlockedUrlError(nextUrl);
       }
+      await assertSafeResolvedHost(nextUrl, lookupHost, options.signal);
 
       const prevOrigin = new URL(currentUrl).origin;
       const nextOrigin = new URL(nextUrl).origin;

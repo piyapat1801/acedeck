@@ -196,7 +196,7 @@ export async function postStore(
 
 export async function fetchEngineStatus(signal?: AbortSignal): Promise<EngineStatus> {
   if (isNativePlatform()) {
-    return (await getStandaloneBackend()).standaloneFetchEngineStatus();
+    return (await getStandaloneBackend()).standaloneFetchEngineStatus(signal);
   }
   const res = await fetch('/api/engine/status', { signal });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -232,10 +232,11 @@ export async function playInEngine(
   cid: string,
   streamKind: 'content_id' | 'infohash',
   preferredPlayer?: PreferredPlayer,
-  title?: string
+  title?: string,
+  signal?: AbortSignal
 ): Promise<EnginePlayResponse | null> {
   if (isNativePlatform()) {
-    return (await getStandaloneBackend()).standalonePlayInEngine(cid, streamKind, preferredPlayer, title);
+    return (await getStandaloneBackend()).standalonePlayInEngine(cid, streamKind, preferredPlayer, title, signal);
   }
   const res = await fetch('/api/engine/play', {
     method: 'POST',
@@ -245,6 +246,7 @@ export async function playInEngine(
       streamKind,
       ...(preferredPlayer && preferredPlayer !== 'auto' ? { preferredPlayer } : {}),
     }),
+    signal,
   });
   const data = await res.json().catch(() => null);
   if (data && typeof data === 'object') {

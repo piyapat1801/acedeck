@@ -25,6 +25,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 
 @CapacitorPlugin(name = "AceDeckPlayer")
 public class AceDeckPlayerPlugin extends Plugin {
@@ -139,7 +140,8 @@ public class AceDeckPlayerPlugin extends Plugin {
     @PluginMethod
     public void openExternalPlayer(PluginCall call) {
         String url = call.getString("url", "").trim();
-        if (!(url.startsWith("http://") || url.startsWith("https://"))) {
+        String lowerUrl = url.toLowerCase(Locale.ROOT);
+        if (!(lowerUrl.startsWith("http://") || lowerUrl.startsWith("https://"))) {
             JSObject ret = new JSObject();
             ret.put("ok", false);
             ret.put("error", "Invalid stream URL");
@@ -178,6 +180,15 @@ public class AceDeckPlayerPlugin extends Plugin {
         intent.setDataAndType(uri, mimeType);
         intent.putExtra("title", title);
 
+        PackageManager pm = getContext().getPackageManager();
+        if (intent.resolveActivity(pm) == null) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("error", "ไม่พบแอปเล่นวิดีโอบนแท็บเล็ต กรุณาติดตั้ง VLC for Android");
+            call.resolve(ret);
+            return;
+        }
+
         Intent chooser = Intent.createChooser(intent, "เปิดสตรีมด้วยแอปเล่นวิดีโอ");
         chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
 
@@ -200,6 +211,8 @@ public class AceDeckPlayerPlugin extends Plugin {
         }
     }
 
+    private static final int MAX_FILENAME_LENGTH = 120;
+
     private static String sanitizeFilename(String raw) {
         if (raw == null) return "acedeck-export.txt";
         String normalized = raw.replace('\\', '/').trim();
@@ -212,7 +225,18 @@ public class AceDeckPlayerPlugin extends Plugin {
         while (base.startsWith(".")) {
             base = base.substring(1).trim();
         }
-        return base.isEmpty() ? "acedeck-export.txt" : base;
+        if (base.isEmpty()) return "acedeck-export.txt";
+        if (base.length() > MAX_FILENAME_LENGTH) {
+            int dot = base.lastIndexOf('.');
+            if (dot > 0 && dot >= base.length() - 12) {
+                String ext = base.substring(dot);
+                int maxStem = Math.max(1, MAX_FILENAME_LENGTH - ext.length());
+                base = base.substring(0, Math.min(dot, maxStem)) + ext;
+            } else {
+                base = base.substring(0, MAX_FILENAME_LENGTH);
+            }
+        }
+        return base;
     }
 
     @PluginMethod

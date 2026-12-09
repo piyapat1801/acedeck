@@ -32,9 +32,14 @@ class SimpleHeaders {
   }
 }
 
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
 export function base64ToUint8Array(base64: string): Uint8Array {
   const clean = base64.replace(/[\r\n\s]+/g, '');
   if (!clean) return new Uint8Array(0);
+  if (clean.length % 4 !== 0 || !STRICT_BASE64_RE.test(clean)) {
+    throw new Error('Invalid Base64 payload');
+  }
   const binary = atob(clean);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
@@ -237,6 +242,21 @@ function makeBlockedUrlError(targetUrl: string): Error & { code: string } {
   const err = new Error(`Blocked external URL: ${targetUrl}`) as Error & { code: string };
   err.code = 'ERR_BLOCKED_URL';
   return err;
+}
+
+export const defaultLookupHost: ((hostname: string) => Promise<Array<{ address: string }>>) | null = null;
+
+export async function assertSafeResolvedHost(
+  urlStr: string,
+  _lookupHost?: unknown,
+  signal: AbortSignal | null = null
+): Promise<void> {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+  if (!isValidExternalHttpUrl(urlStr)) {
+    throw makeBlockedUrlError(urlStr);
+  }
 }
 
 function makeBodyTooLargeError(maxBytes: number): Error & { code: string } {

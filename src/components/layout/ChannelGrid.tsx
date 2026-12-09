@@ -25,6 +25,7 @@ export interface ChannelGridProps {
   settings: Settings;
   engineOnline: boolean;
   testingCid: string | null;
+  activeProbeKeys?: Set<string>;
   findingBackupsKey?: string | null;
   viewMode: ChannelViewMode;
   wideGrid?: boolean;
@@ -73,6 +74,7 @@ export const ChannelGrid: React.FC<ChannelGridProps> = ({
   settings,
   engineOnline,
   testingCid,
+  activeProbeKeys,
   findingBackupsKey,
   viewMode,
   wideGrid = false,
@@ -104,7 +106,15 @@ export const ChannelGrid: React.FC<ChannelGridProps> = ({
     : 'grid grid-cols-1 gap-3 md:grid-cols-2 2xl:grid-cols-3';
 
   const getChannelTestingCid = (ch: Channel | undefined): string | null => {
-    if (!testingCid || !ch || !Array.isArray(ch.ids)) return null;
+    if (!ch || !Array.isArray(ch.ids)) return null;
+    if (activeProbeKeys && activeProbeKeys.size > 0) {
+      for (const sid of ch.ids) {
+        const k = isHLSStream(sid) ? (sid.streamUrl ?? 'hls-unknown') : (sid.cid || 'ace-unknown');
+        if (activeProbeKeys.has(k)) return k;
+      }
+      return null;
+    }
+    if (!testingCid) return null;
     for (const sid of ch.ids) {
       const k = isHLSStream(sid) ? (sid.streamUrl ?? 'hls-unknown') : (sid.cid || 'ace-unknown');
       if (k === testingCid) return testingCid;
@@ -237,7 +247,7 @@ export const ChannelGrid: React.FC<ChannelGridProps> = ({
                     settings={settings}
                     engineOnline={engineOnline}
                     testingCid={getChannelTestingCid(ch)}
-                    findingBackupsKey={findingBackupsKey}
+                    isFindingBackups={findingBackupsKey === key}
                     liveEvent={liveEv}
                     isLastPlayed={lastPlayedKey === key}
                     onToggleFavorite={onToggleFavorite}
@@ -273,7 +283,7 @@ export const ChannelGrid: React.FC<ChannelGridProps> = ({
                     settings={settings}
                     engineOnline={engineOnline}
                     testingCid={getChannelTestingCid(ch)}
-                    findingBackupsKey={findingBackupsKey}
+                    isFindingBackups={findingBackupsKey === key}
                     liveEvent={liveEv}
                     isLastPlayed={lastPlayedKey === key}
                     onToggleFavorite={onToggleFavorite}

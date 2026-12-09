@@ -2,10 +2,13 @@
 
 import { Router } from 'express';
 import {
+  assertSafeResolvedHost,
+  defaultLookupHost,
   fetchWithTimeout as defaultFetchWithTimeout,
   releaseResponse as defaultReleaseResponse,
 } from '../fetch-polyfill.mjs';
 import { asyncHandler } from '../middleware/security.mjs';
+import { loadStore as defaultLoadStore } from '../store.mjs';
 import { isValidExternalHttpUrl } from '../validation.mjs';
 
 const BROWSER_UA =
@@ -19,6 +22,7 @@ const SAFE_RANGE_RE = /^bytes=(?:\d+-\d*|-\d+)(?:,\s*(?:\d+-\d*|-\d+))*$/i;
 const SAFE_CONTENT_RANGE_RE = /^bytes\s+(?:\d+-\d+\/(?:\d+|\*)|\*\/\d+)$/i;
 const SAFE_PROXY_MEDIA_TYPE_RE =
   /^(?:application\/(?:vnd\.apple\.mpegurl|x-mpegurl|mpegurl|octet-stream)|binary\/octet-stream|video\/[a-z0-9.+-]+|audio\/[a-z0-9.+-]+|text\/(?:plain|vtt))$/i;
+const ENGINE_CONTROL_PATH_RE = /^\/(?:server\/api|webui\/api|ace)(?:\/|$)/i;
 
 function makeCodedError(message, code) {
   const err = new Error(message);
@@ -178,13 +182,47 @@ export function isSelfProxyTarget(targetUrl, req) {
   }
 }
 
-function isAllowedProxyTarget(urlStr, req) {
+/**
+ * Block proxying to Ace Stream Engine control paths (/server/api, /webui/api, /ace/)
+ * or the configured Ace Stream Engine host:port.
+ */
+export function isBlockedEngineProxyTarget(targetUrl, engineTarget = null) {
+  try {
+    const u = new URL(targetUrl);
+    const collapsedRawPath = u.pathname.replace(/\/{2,}/g, '/');
+    let decodedPath = collapsedRawPath;
+    try {
+      decodedPath = decodeURIComponent(collapsedRawPath).replace(/\/{2,}/g, '/');
+    } catch {
+      // Malformed percent-encoding — still test collapsed raw path below
+    }
+    if (ENGINE_CONTROL_PATH_RE.test(collapsedRawPath) || ENGINE_CONTROL_PATH_RE.test(decodedPath)) {
+      return true;
+    }
+
+    if (engineTarget && engineTarget.engineHost && Number.isInteger(engineTarget.enginePort)) {
+      const targetPort = u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80);
+      if (targetPort === engineTarget.enginePort) {
+        const targetHost = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+        const cfgHost = String(engineTarget.engineHost).trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+        if (targetHost === cfgHost) return true;
+        if (isLoopbackHost(cfgHost) && isLoopbackHost(targetHost)) return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function isAllowedProxyTarget(urlStr, req, engineTarget = null) {
   if (typeof urlStr !== 'string') return false;
   const trimmed = urlStr.trim();
   if (!trimmed || trimmed.length > MAX_URL_LENGTH) return false;
   if (!isValidExternalHttpUrl(trimmed)) return false;
   if (hasEmbeddedCredentials(trimmed)) return false;
   if (isSelfProxyTarget(trimmed, req)) return false;
+  if (isBlockedEngineProxyTarget(trimmed, engineTarget)) return false;
   return true;
 }
 
@@ -245,6 +283,26 @@ export function createHlsProxyRouter(deps = {}) {
   const router = Router();
   const fetchWithTimeout = deps.fetchWithTimeout || defaultFetchWithTimeout;
   const releaseResponse = deps.releaseResponse || defaultReleaseResponse;
+  const loadStore = deps.loadStore || defaultLoadStore;
+  const lookupHost =
+    deps.lookupHost !== undefined
+      ? deps.lookupHost
+      : (deps.fetchWithTimeout ? null : defaultLookupHost);
+  const getEngineTarget = deps.getEngineTarget || (() => {
+    try {
+      const settings = loadStore()?.settings;
+      const engineHost = typeof settings?.engineHost === 'string' && settings.engineHost.trim()
+        ? settings.engineHost.trim()
+        : '127.0.0.1';
+      const enginePort = Number(settings?.enginePort);
+      return {
+        engineHost,
+        enginePort: Number.isInteger(enginePort) && enginePort >= 1 && enginePort <= 65535 ? enginePort : 6878,
+      };
+    } catch {
+      return { engineHost: '127.0.0.1', enginePort: 6878 };
+    }
+  });
   const timeoutMs = Number.isFinite(deps.timeoutMs) && deps.timeoutMs > 0
     ? deps.timeoutMs
     : DEFAULT_PROXY_TIMEOUT_MS;
@@ -255,8 +313,30 @@ export function createHlsProxyRouter(deps = {}) {
     ? deps.maxRedirects
     : DEFAULT_MAX_REDIRECTS;
 
-  async function fetchWithValidatedRedirects(initialUrl, req, headers, signal) {
+  function makeResolvedAddressGuard(targetUrl, req, engineTarget) {
+    return (addr) => {
+      try {
+        const u = new URL(targetUrl);
+        const cleanAddr = String(addr || '').trim().replace(/^\[|\]$/g, '');
+        u.hostname = cleanAddr.includes(':') ? `[${cleanAddr}]` : cleanAddr;
+        const resolvedUrl = u.toString();
+        if (isSelfProxyTarget(resolvedUrl, req)) return false;
+        if (isBlockedEngineProxyTarget(resolvedUrl, engineTarget)) return false;
+        return true;
+      } catch {
+        return false;
+      }
+    };
+  }
+
+  async function fetchWithValidatedRedirects(initialUrl, req, headers, signal, engineTarget) {
     let currentUrl = initialUrl;
+    await assertSafeResolvedHost(
+      currentUrl,
+      lookupHost,
+      signal,
+      makeResolvedAddressGuard(currentUrl, req, engineTarget)
+    );
     const deadline = Date.now() + timeoutMs;
 
     for (let hop = 0; hop <= maxRedirects; hop++) {
@@ -302,9 +382,15 @@ export function createHlsProxyRouter(deps = {}) {
         throw makeCodedError('Blocked redirect target', 'ERR_BLOCKED_URL');
       }
 
-      if (!isAllowedProxyTarget(nextUrl, req)) {
+      if (!isAllowedProxyTarget(nextUrl, req, engineTarget)) {
         throw makeCodedError('Blocked redirect target', 'ERR_BLOCKED_URL');
       }
+      await assertSafeResolvedHost(
+        nextUrl,
+        lookupHost,
+        signal,
+        makeResolvedAddressGuard(nextUrl, req, engineTarget)
+      );
 
       currentUrl = nextUrl;
     }
@@ -319,8 +405,9 @@ export function createHlsProxyRouter(deps = {}) {
       return res.status(403).json({ error: 'Cross-site request not allowed' });
     }
 
+    const engineTarget = getEngineTarget();
     const rawUrl = typeof req.query?.url === 'string' ? req.query.url.trim() : '';
-    if (!isAllowedProxyTarget(rawUrl, req)) {
+    if (!isAllowedProxyTarget(rawUrl, req, engineTarget)) {
       return res.status(400).json({ error: 'Invalid or blocked stream url' });
     }
     const normalizedUrl = new URL(rawUrl).toString();
@@ -342,7 +429,7 @@ export function createHlsProxyRouter(deps = {}) {
 
     let upstreamRes = null;
     try {
-      const fetched = await fetchWithValidatedRedirects(normalizedUrl, req, upstreamHeaders, clientAbort.signal);
+      const fetched = await fetchWithValidatedRedirects(normalizedUrl, req, upstreamHeaders, clientAbort.signal, engineTarget);
       upstreamRes = fetched.upstreamRes;
       const finalUrl = fetched.finalUrl;
 

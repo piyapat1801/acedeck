@@ -51,9 +51,10 @@ jobs:
           npm run typecheck
           npm run test:unit
 
-      - name: Build web bundle & sync Capacitor Android
+      - name: Build web bundle, run Backend E2E & sync Capacitor Android
         run: |
           npm run build
+          npm run test:e2e:api
           npx cap sync android
 
       - name: Build Debug APK

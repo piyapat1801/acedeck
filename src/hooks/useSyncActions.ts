@@ -13,12 +13,14 @@ import {
   syncSchedule,
   syncSingleSource,
 } from '@/api/acedeckApi';
+import { reconcileServerChannelsWithLocalEdits } from '@/utils/channelReconcile';
 import type { NotifyFn } from './useToast';
 
 interface UseSyncActionsParams {
   storeRef: MutableRefObject<AppStore>;
   dispatch: Dispatch<Action>;
   flushStoreNow: () => Promise<void>;
+  hasPendingSave: () => boolean;
   skipNextSave: () => void;
   notify: NotifyFn;
 }
@@ -27,6 +29,7 @@ export function useSyncActions({
   storeRef,
   dispatch,
   flushStoreNow,
+  hasPendingSave,
   skipNextSave,
   notify,
 }: UseSyncActionsParams) {
@@ -54,8 +57,16 @@ export function useSyncActions({
       await flushStoreNow();
       const baseBeforeSync = storeRef.current;
       const data = await syncAllSources();
-      if (storeRef.current === baseBeforeSync) skipNextSave();
-      dispatch({ type: 'SET_CHANNELS', channels: data.channels });
+      const { channels: reconciledChannels, hadLocalEdits } = reconcileServerChannelsWithLocalEdits(
+        data.channels,
+        baseBeforeSync.channels,
+        storeRef.current.channels,
+        baseBeforeSync.hiddenChannels,
+        storeRef.current.hiddenChannels
+      );
+      const syncHadLocalMutations = hadLocalEdits || storeRef.current !== baseBeforeSync || hasPendingSave();
+      if (!syncHadLocalMutations) skipNextSave();
+      dispatch({ type: 'SET_CHANNELS', channels: reconciledChannels });
       if (Array.isArray(data.schedule)) dispatch({ type: 'SET_SCHEDULE', schedule: data.schedule });
       if (Array.isArray(data.sources)) {
         dispatch({ type: 'SET_SOURCES', sources: data.sources });
@@ -63,7 +74,7 @@ export function useSyncActions({
         const baseBeforeFallback = storeRef.current;
         const storeRes = await fetchStore();
         if (Array.isArray(storeRes.sources)) {
-          if (storeRef.current === baseBeforeFallback && storeRef.current === baseBeforeSync) {
+          if (storeRef.current === baseBeforeFallback && !syncHadLocalMutations && !hasPendingSave()) {
             skipNextSave();
           }
           dispatch({ type: 'SET_SOURCES', sources: storeRes.sources });
@@ -100,7 +111,10 @@ export function useSyncActions({
           const baseBeforeSched = storeRef.current;
           const schedData = await syncSchedule();
           if (Array.isArray(schedData.events)) {
-            if (storeRef.current === baseBeforeSched) skipNextSave();
+            // Never cancel a pending auto-save triggered by concurrent local edits during syncAll
+            if (storeRef.current === baseBeforeSched && !syncHadLocalMutations && !hasPendingSave()) {
+              skipNextSave();
+            }
             dispatch({
               type: 'SET_SCHEDULE',
               schedule: schedData.events,
@@ -124,16 +138,23 @@ export function useSyncActions({
       setIsBusy(false);
       setSyncing(false);
     }
-  }, [dispatch, flushStoreNow, notify, skipNextSave, storeRef]);
+  }, [dispatch, flushStoreNow, hasPendingSave, notify, skipNextSave, storeRef]);
 
   /* ── Per-Channel On-Demand "Find More Backups" ── */
   const handleFindMoreBackups = useCallback(
     async (channelKey: string) => {
-      if (findingBackupsRef.current) {
-        notify('กำลังค้นหาลิงก์สำรองของช่องอื่นอยู่ กรุณารอสักครู่', 'info');
+      if (busyRef.current || findingBackupsRef.current) {
+        notify(
+          findingBackupsRef.current
+            ? 'กำลังค้นหาลิงก์สำรองของช่องอื่นอยู่ กรุณารอสักครู่'
+            : 'กำลังซิงค์ข้อมูลอยู่ กรุณารอสักครู่',
+          'info'
+        );
         return;
       }
+      busyRef.current = true;
       findingBackupsRef.current = channelKey;
+      setIsBusy(true);
       setFindingBackupsKey(channelKey);
       const channelName =
         Object.prototype.hasOwnProperty.call(storeRef.current.channels, channelKey)
@@ -145,8 +166,15 @@ export function useSyncActions({
         const baseBeforeBackups = storeRef.current;
         const data = await findChannelBackups(channelKey);
         if (data?.channels) {
-          if (storeRef.current === baseBeforeBackups) skipNextSave();
-          dispatch({ type: 'SET_CHANNELS', channels: data.channels });
+          const { channels: reconciledChannels, hadLocalEdits } = reconcileServerChannelsWithLocalEdits(
+            data.channels,
+            baseBeforeBackups.channels,
+            storeRef.current.channels,
+            baseBeforeBackups.hiddenChannels,
+            storeRef.current.hiddenChannels
+          );
+          if (storeRef.current === baseBeforeBackups && !hadLocalEdits && !hasPendingSave()) skipNextSave();
+          dispatch({ type: 'SET_CHANNELS', channels: reconciledChannels });
         }
         if (data.added > 0) {
           notify(
@@ -159,13 +187,15 @@ export function useSyncActions({
       } catch {
         notify(`ค้นหาลิงก์สำรองให้ ${channelName} ไม่สำเร็จ`, 'error');
       } finally {
+        busyRef.current = false;
+        setIsBusy(false);
         if (findingBackupsRef.current === channelKey) {
           findingBackupsRef.current = null;
         }
         setFindingBackupsKey(prev => (prev === channelKey ? null : prev));
       }
     },
-    [dispatch, flushStoreNow, notify, skipNextSave, storeRef]
+    [dispatch, flushStoreNow, hasPendingSave, notify, skipNextSave, storeRef]
   );
 
   /* ── Sync Live Sports Schedule ── */
@@ -188,7 +218,7 @@ export function useSyncActions({
           if (!silent) notify('รูปแบบข้อมูลตารางแข่งไม่ถูกต้อง', 'error');
           return;
         }
-        if (storeRef.current === baseBeforeSync) skipNextSave();
+        if (storeRef.current === baseBeforeSync && !hasPendingSave()) skipNextSave();
         dispatch({
           type: 'SET_SCHEDULE',
           schedule: data.events,
@@ -217,7 +247,7 @@ export function useSyncActions({
         setSyncingSchedule(false);
       }
     },
-    [dispatch, flushStoreNow, notify, skipNextSave, storeRef]
+    [dispatch, flushStoreNow, hasPendingSave, notify, skipNextSave, storeRef]
   );
 
   /* ── Purge Junk Channels from Store ── */
@@ -229,8 +259,17 @@ export function useSyncActions({
       await flushStoreNow();
       const baseBeforePurge = storeRef.current;
       const data = await curateStore(true);
-      if (storeRef.current === baseBeforePurge) skipNextSave();
-      if (data.channels) dispatch({ type: 'SET_CHANNELS', channels: data.channels });
+      if (data.channels) {
+        const { channels: reconciledChannels, hadLocalEdits } = reconcileServerChannelsWithLocalEdits(
+          data.channels,
+          baseBeforePurge.channels,
+          storeRef.current.channels,
+          baseBeforePurge.hiddenChannels,
+          storeRef.current.hiddenChannels
+        );
+        if (storeRef.current === baseBeforePurge && !hadLocalEdits && !hasPendingSave()) skipNextSave();
+        dispatch({ type: 'SET_CHANNELS', channels: reconciledChannels });
+      }
       if (Array.isArray(data.schedule)) dispatch({ type: 'SET_SCHEDULE', schedule: data.schedule });
       return {
         purged: data.stats?.purged ?? 0,
@@ -243,7 +282,7 @@ export function useSyncActions({
       busyRef.current = false;
       setIsBusy(false);
     }
-  }, [dispatch, flushStoreNow, notify, skipNextSave, storeRef]);
+  }, [dispatch, flushStoreNow, hasPendingSave, notify, skipNextSave, storeRef]);
 
   /* ── Sync One ── */
   const handleSyncOne = useCallback(
@@ -259,8 +298,19 @@ export function useSyncActions({
         await flushStoreNow();
         const baseBeforeSync = storeRef.current;
         const data = await syncSingleSource(sourceId);
-        if (storeRef.current === baseBeforeSync) skipNextSave();
-        if (data.channels) dispatch({ type: 'SET_CHANNELS', channels: data.channels });
+        if (data.channels) {
+          const { channels: reconciledChannels, hadLocalEdits } = reconcileServerChannelsWithLocalEdits(
+            data.channels,
+            baseBeforeSync.channels,
+            storeRef.current.channels,
+            baseBeforeSync.hiddenChannels,
+            storeRef.current.hiddenChannels
+          );
+          if (storeRef.current === baseBeforeSync && !hadLocalEdits && !hasPendingSave()) skipNextSave();
+          dispatch({ type: 'SET_CHANNELS', channels: reconciledChannels });
+        } else if (storeRef.current === baseBeforeSync && !hasPendingSave()) {
+          skipNextSave();
+        }
         if (Array.isArray(data.schedule)) dispatch({ type: 'SET_SCHEDULE', schedule: data.schedule });
         if (Array.isArray(data.sources)) {
           dispatch({ type: 'SET_SOURCES', sources: data.sources });
@@ -278,7 +328,7 @@ export function useSyncActions({
         setIsBusy(false);
       }
     },
-    [dispatch, flushStoreNow, notify, skipNextSave, storeRef]
+    [dispatch, flushStoreNow, hasPendingSave, notify, skipNextSave, storeRef]
   );
 
   /* ── Restore Verified Presets ── */

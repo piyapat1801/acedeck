@@ -3,16 +3,19 @@
 import React, { useState, useEffect } from 'react';
 import { Star, ChevronDown } from 'lucide-react';
 import type { CategoryKey, Channel, ScheduleEvent, StreamID, Settings } from '@/types';
-import { CATEGORIES } from '@/types';
 import { getChannelCuration } from '@/utils/curator';
 import { isHLSStream, isInfohashStream } from '@/utils/m3u';
 import { Card } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import { PrimaryStreamBlock } from './channel-card/PrimaryStreamBlock';
 import { BackupStreamRow } from './channel-card/BackupStreamRow';
+import {
+  CATEGORY_LABEL,
+  ChannelInlineEditors,
+  useChannelInlineEditors,
+} from './channel-card/ChannelInlineEditors';
 
 export interface ChannelCardProps {
   channelKey: string;
@@ -20,7 +23,7 @@ export interface ChannelCardProps {
   settings: Settings;
   engineOnline: boolean;
   testingCid: string | null;
-  findingBackupsKey?: string | null;
+  isFindingBackups?: boolean;
   liveEvent?: ScheduleEvent;
   isLastPlayed?: boolean;
   onToggleFavorite: (key: string) => void;
@@ -48,14 +51,6 @@ export interface ChannelCardProps {
   onPlayBackup?: (channelKey: string, cidIndex: number) => Promise<boolean | void> | void;
 }
 
-const ASSIGNABLE_CATEGORIES = CATEGORIES.filter(
-  c => c.key !== 'all' && c.key !== 'favorites'
-);
-
-const CATEGORY_LABEL: Record<string, string> = Object.fromEntries(
-  ASSIGNABLE_CATEGORIES.map(c => [c.key, c.label])
-);
-
 /** Unique stable key for a stream entry — HLS uses streamUrl, Ace uses cid */
 function sidKey(sid: StreamID): string {
   return isHLSStream(sid) ? (sid.streamUrl ?? 'hls-unknown') : (sid.cid || 'ace-unknown');
@@ -74,7 +69,7 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
   settings,
   engineOnline,
   testingCid,
-  findingBackupsKey,
+  isFindingBackups = false,
   liveEvent,
   isLastPlayed = false,
   onToggleFavorite,
@@ -94,12 +89,15 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
 }: ChannelCardProps) {
   const [expanded, setExpanded] = useState(false);
   const [imgError, setImgError] = useState(false);
-  const [editingBanner, setEditingBanner] = useState(false);
-  const [bannerDraft, setBannerDraft] = useState(channel.bannerUrl || channel.logoUrl || '');
-  const [bannerError, setBannerError] = useState('');
-  const [editingCategory, setEditingCategory] = useState(false);
-  const [categoryDraft, setCategoryDraft] = useState<string>(channel.manualCategory || '');
-  const [confirmingHide, setConfirmingHide] = useState(false);
+
+  const inlineEditors = useChannelInlineEditors({
+    channelKey,
+    channel,
+    onUpdateBanner,
+    onSetManualCategory,
+    onHideChannel,
+    onNotify,
+  });
 
   const rawLogoSrc = channel.bannerUrl || channel.logoUrl || '';
   const activeLogoSrc = /^https?:\/\//i.test(rawLogoSrc) ? rawLogoSrc : '';
@@ -118,53 +116,7 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
   const primaryIdx = channel.ids.indexOf(primary);
   const effectiveCategory = channel.manualCategory || channel.category;
   const isDead = primary.lastProbe?.rating === 'dead';
-
-  const openLogoEditor = () => {
-    setEditingCategory(false);
-    setConfirmingHide(false);
-    setBannerDraft(channel.bannerUrl || channel.logoUrl || '');
-    setBannerError('');
-    setEditingBanner(true);
-  };
-
-  const openCategoryEditor = () => {
-    setEditingBanner(false);
-    setConfirmingHide(false);
-    setCategoryDraft(channel.manualCategory || '');
-    setEditingCategory(true);
-  };
-
-  const requestHide = () => {
-    setEditingBanner(false);
-    setEditingCategory(false);
-    setConfirmingHide(true);
-  };
-
-  const saveBanner = () => {
-    const trimmed = bannerDraft.trim();
-    if (trimmed && !/^https?:\/\/\S+$/i.test(trimmed)) {
-      setBannerError('กรุณากรอก URL ที่ขึ้นต้นด้วย http:// หรือ https://');
-      return;
-    }
-    onUpdateBanner?.(channelKey, trimmed || undefined);
-    setBannerError('');
-    setEditingBanner(false);
-    onNotify?.(trimmed ? 'อัปเดตโลโก้ช่องแล้ว' : 'ลบโลโก้ช่องแล้ว', 'info');
-  };
-
-  const clearBanner = () => {
-    setBannerDraft('');
-    setBannerError('');
-    onUpdateBanner?.(channelKey, undefined);
-    setEditingBanner(false);
-    onNotify?.('ลบโลโก้ช่องแล้ว', 'info');
-  };
-
-  const saveCategory = () => {
-    const nextCat = categoryDraft ? (categoryDraft as CategoryKey) : null;
-    onSetManualCategory?.(channelKey, nextCat);
-    setEditingCategory(false);
-  };
+  const hasTestableStream = engineOnline || channel.ids.some(id => isHLSStream(id));
 
   return (
     <Card
@@ -267,112 +219,8 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
         </Button>
       </div>
 
-      {/* ── Optional Custom Logo Editor (triggered from ⋯ menu) ── */}
-      {editingBanner && (
-        <div
-          className="space-y-2 border-t border-border bg-background/60 px-4 py-3"
-          onKeyDown={e => {
-            if (e.key === 'Escape') setEditingBanner(false);
-          }}
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <Input
-              className="h-8 min-w-[160px] flex-1 text-xs"
-              aria-label="URL โลโก้ช่อง"
-              placeholder="วาง URL โลโก้ (https://...)"
-              value={bannerDraft}
-              onChange={e => {
-                setBannerDraft(e.target.value);
-                if (bannerError) setBannerError('');
-              }}
-              onKeyDown={e => {
-                if (e.key === 'Enter') saveBanner();
-                if (e.key === 'Escape') setEditingBanner(false);
-              }}
-              autoFocus
-            />
-            <Button size="sm" onClick={saveBanner}>
-              บันทึก
-            </Button>
-            {channel.bannerUrl && (
-              <Button size="sm" variant="destructive" onClick={clearBanner}>
-                ลบ
-              </Button>
-            )}
-            <Button size="sm" variant="ghost" onClick={() => setEditingBanner(false)}>
-              ยกเลิก
-            </Button>
-          </div>
-          {bannerError && <p className="text-xs text-red-400">{bannerError}</p>}
-        </div>
-      )}
-
-      {/* ── Optional Manual Category Editor (triggered from ⋯ menu) ── */}
-      {editingCategory && (
-        <div
-          className="space-y-2 border-t border-border bg-background/60 px-4 py-3"
-          onKeyDown={e => {
-            if (e.key === 'Escape') setEditingCategory(false);
-          }}
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              aria-label="เลือกหมวดหมู่ช่อง"
-              value={categoryDraft}
-              onChange={e => setCategoryDraft(e.target.value)}
-              className="h-8 min-w-[150px] flex-1 rounded-md border border-input bg-card px-2.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              autoFocus
-            >
-              <option value="">อัตโนมัติ ({CATEGORY_LABEL[channel.category] || channel.category})</option>
-              {ASSIGNABLE_CATEGORIES.map(cat => (
-                <option key={cat.key} value={cat.key}>
-                  {cat.label}
-                </option>
-              ))}
-            </select>
-            <Button size="sm" onClick={saveCategory}>
-              บันทึก
-            </Button>
-            <Button size="sm" variant="ghost" onClick={() => setEditingCategory(false)}>
-              ยกเลิก
-            </Button>
-          </div>
-        </div>
-      )}
-
-      {/* ── Optional Permanent Hide Confirmation (triggered from ⋯ menu) ── */}
-      {confirmingHide && (
-        <div
-          className="space-y-2 border-t border-red-500/25 bg-red-500/10 px-4 py-3"
-          onKeyDown={e => {
-            if (e.key === 'Escape') setConfirmingHide(false);
-          }}
-        >
-          <p className="text-xs leading-relaxed text-red-200">
-            ซ่อนช่อง &ldquo;{channel.canonicalName}&rdquo; ถาวร? ช่องนี้จะไม่กลับมาเมื่อซิงค์ใหม่ (กู้คืนได้ในหน้าตั้งค่า)
-          </p>
-          <div className="flex items-center gap-2">
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => setConfirmingHide(false)}
-              autoFocus
-            >
-              ยกเลิก
-            </Button>
-            <Button
-              size="sm"
-              variant="destructive"
-              onClick={() => {
-                setConfirmingHide(false);
-                onHideChannel?.(channelKey);
-              }}
-            >
-              ยืนยันซ่อนช่อง
-            </Button>
-          </div>
-        </div>
-      )}
+      {/* ── Shared Inline Editors (Logo / Category / Permanent Hide Confirmation) ── */}
+      <ChannelInlineEditors channel={channel} state={inlineEditors} />
 
       {/* ── Primary Stream Section ── */}
       <div className="border-t border-border px-4 py-3">
@@ -383,9 +231,9 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
           settings={settings}
           engineOnline={engineOnline}
           isTesting={testingCid === sidKey(primary)}
+          canTestChannelBest={hasTestableStream}
           hasBackups={backups.length > 0}
-          isFindingBackups={findingBackupsKey === channelKey}
-          isAnyFindingBackups={Boolean(findingBackupsKey)}
+          isFindingBackups={isFindingBackups}
           onTest={() =>
             onTestId(sidKey(primary), {
               streamUrl: primary.streamUrl ?? undefined,
@@ -402,9 +250,9 @@ export const ChannelCard: React.NamedExoticComponent<ChannelCardProps> = React.m
             onPinPrimary(channelKey, primaryIdx);
             onNotify?.(primary.isPinned ? 'ยกเลิกปักหมุดหลักแล้ว' : 'ปักหมุดเป็นลิงก์หลักแล้ว', 'info');
           }}
-          onEditLogo={onUpdateBanner ? openLogoEditor : undefined}
-          onEditCategory={onSetManualCategory ? openCategoryEditor : undefined}
-          onRequestHide={onHideChannel ? requestHide : undefined}
+          onEditLogo={onUpdateBanner ? inlineEditors.openLogoEditor : undefined}
+          onEditCategory={onSetManualCategory ? inlineEditors.openCategoryEditor : undefined}
+          onRequestHide={onHideChannel ? inlineEditors.requestHide : undefined}
           onNotify={onNotify}
           onPlayHls={onPlayHls}
           onPlayAceOverride={onPlayPrimary ? () => onPlayPrimary(channelKey) : undefined}

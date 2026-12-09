@@ -151,6 +151,7 @@ export interface AppStore {
 export interface EngineStatus {
   online: boolean;
   version: string | null;
+  platform?: string | null;
   host: string;
   port: number;
 }

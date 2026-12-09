@@ -96,30 +96,35 @@ export function useStorePersistence({
     };
   }, [fetchInitialStore]);
 
+  const enqueueSave = useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
+    const prev = inFlightSaveRef.current;
+    const run = (prev ? prev.catch(() => {}) : Promise.resolve()).then(task);
+    const tracked = run.then(() => undefined, () => undefined);
+    inFlightSaveRef.current = tracked;
+    tracked.finally(() => {
+      if (inFlightSaveRef.current === tracked) {
+        inFlightSaveRef.current = null;
+      }
+    });
+    return run;
+  }, []);
+
   const runTrackedSave = useCallback(
     (payload: AppStore, networkErrorMsg: string): Promise<void> => {
-      const prev = inFlightSaveRef.current;
-      const p = (prev ? prev.catch(() => {}) : Promise.resolve())
-        .then(() => postStore(payload))
-        .then(res => {
+      return enqueueSave(async () => {
+        try {
+          const res = await postStore(payload);
           if (!res.ok && mountedRef.current) {
             notify('บันทึกข้อมูลไม่สำเร็จ (ข้อมูลไม่ถูกต้อง)', 'error');
           }
-        })
-        .catch(() => {
+        } catch {
           if (mountedRef.current) {
             notify(networkErrorMsg, 'error');
           }
-        })
-        .finally(() => {
-          if (inFlightSaveRef.current === p) {
-            inFlightSaveRef.current = null;
-          }
-        });
-      inFlightSaveRef.current = p;
-      return p;
+        }
+      });
     },
-    [notify]
+    [enqueueSave, notify]
   );
 
   /* ── Flush pending debounced save & await any in-flight save (before server-side syncs) ── */
@@ -155,154 +160,132 @@ export function useStorePersistence({
     scheduleAutoSave();
   }, [store, scheduleAutoSave, clearPendingSaveTimer]);
 
-  /* ── Flush pending debounced save via keepalive on pagehide ── */
+  /* ── Eagerly flush pending save on tab hidden (full payload, no 64KB keepalive cap) and fallback on pagehide ── */
   useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'hidden') return;
+      if (!isHydrated.current || !saveTimer.current) return;
+      clearPendingSaveTimer();
+      void runTrackedSave(storeRef.current, 'บันทึกข้อมูลอัตโนมัติไม่สำเร็จ');
+    };
     const handlePageHide = () => {
       if (!isHydrated.current || !saveTimer.current) return;
       clearPendingSaveTimer();
       postStore(storeRef.current, { keepalive: true }).catch(() => {});
     };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('pagehide', handlePageHide);
     return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('pagehide', handlePageHide);
       clearPendingSaveTimer();
     };
-  }, [clearPendingSaveTimer, storeRef]);
+  }, [clearPendingSaveTimer, runTrackedSave, storeRef]);
 
   /* ── Settings Save -> Persist FIRST before committing (never poisons auto-save on 400/error) ── */
   const handleSaveSettings = useCallback(
     async (nextSettings: Settings): Promise<boolean> => {
       const hadPendingSave = Boolean(saveTimer.current);
-      if (saveTimer.current) {
-        clearTimeout(saveTimer.current);
-        saveTimer.current = undefined;
-      }
+      clearPendingSaveTimer();
 
-      if (inFlightSaveRef.current) {
-        await inFlightSaveRef.current;
-      }
+      return enqueueSave(async () => {
+        clearPendingSaveTimer();
+        const submittedBase = storeRef.current;
+        const nextStore: AppStore = {
+          ...submittedBase,
+          settings: { ...submittedBase.settings, ...nextSettings },
+        };
 
-      const nextStore: AppStore = {
-        ...storeRef.current,
-        settings: { ...storeRef.current.settings, ...nextSettings },
-      };
-      const submittedBase = storeRef.current;
-
-      let res: Response;
-      let releaseTracked!: () => void;
-      const tracked = new Promise<void>(resolve => {
-        releaseTracked = resolve;
-      });
-      inFlightSaveRef.current = tracked;
-      try {
-        res = await postStore(nextStore);
-      } catch {
-        releaseTracked();
-        if (inFlightSaveRef.current === tracked) inFlightSaveRef.current = null;
-        if (hadPendingSave && !saveTimer.current) scheduleAutoSave();
-        notify('บันทึกข้อมูลลงเซิร์ฟเวอร์ไม่สำเร็จ', 'error');
-        return false;
-      }
-      releaseTracked();
-      if (inFlightSaveRef.current === tracked) inFlightSaveRef.current = null;
-
-      if (!res.ok) {
-        if (hadPendingSave && !saveTimer.current) scheduleAutoSave();
-        notify('บันทึกข้อมูลไม่สำเร็จ (ข้อมูลไม่ถูกต้อง)', 'error');
-        return false;
-      }
-
-      // If no concurrent mutation landed while postStore was in flight, avoid redundant auto-save;
-      // otherwise let normal auto-save persist the merged state (latest channels/schedule + new settings).
-      if (storeRef.current === submittedBase) {
-        if (saveTimer.current) {
-          clearTimeout(saveTimer.current);
-          saveTimer.current = undefined;
+        let res: Response;
+        try {
+          res = await postStore(nextStore);
+        } catch {
+          if (hadPendingSave && !saveTimer.current) scheduleAutoSave();
+          if (mountedRef.current) notify('บันทึกข้อมูลลงเซิร์ฟเวอร์ไม่สำเร็จ', 'error');
+          return false;
         }
-        storeRef.current = nextStore;
-        skipNextSaveRef.current = true;
-      }
-      dispatch({ type: 'UPDATE_SETTINGS', settings: nextSettings });
-      notify('บันทึกการตั้งค่าแล้ว', 'info');
 
-      void pollEngineStatus(nextSettings.engineHost, nextSettings.enginePort);
-      return true;
+        if (!res.ok) {
+          if (hadPendingSave && !saveTimer.current) scheduleAutoSave();
+          if (mountedRef.current) notify('บันทึกข้อมูลไม่สำเร็จ (ข้อมูลไม่ถูกต้อง)', 'error');
+          return false;
+        }
+
+        // If no concurrent mutation landed while postStore was in flight, avoid redundant auto-save;
+        // otherwise let normal auto-save persist the merged state (latest channels/schedule + new settings).
+        if (storeRef.current === submittedBase) {
+          clearPendingSaveTimer();
+          storeRef.current = nextStore;
+          skipNextSaveRef.current = true;
+        }
+        dispatch({ type: 'UPDATE_SETTINGS', settings: nextSettings });
+        if (mountedRef.current) notify('บันทึกการตั้งค่าแล้ว', 'info');
+
+        void pollEngineStatus(nextSettings.engineHost, nextSettings.enginePort);
+        return true;
+      });
     },
-    [dispatch, notify, pollEngineStatus, scheduleAutoSave, storeRef]
+    [clearPendingSaveTimer, dispatch, enqueueSave, notify, pollEngineStatus, scheduleAutoSave, storeRef]
   );
 
   /* ── Backup JSON Import -> Persist FIRST before committing & reporting success ── */
   const handleImportStore = useCallback(
     async (rawImport: AppStore): Promise<boolean> => {
       const hadPendingSave = Boolean(saveTimer.current);
-      if (saveTimer.current) {
-        clearTimeout(saveTimer.current);
-        saveTimer.current = undefined;
-      }
+      clearPendingSaveTimer();
 
-      if (inFlightSaveRef.current) {
-        await inFlightSaveRef.current;
-      }
+      return enqueueSave(async () => {
+        clearPendingSaveTimer();
+        const rawSettings = isPlainObject(rawImport?.settings) ? rawImport.settings : {};
+        const safeLastScheduleSyncAt =
+          rawImport?.lastScheduleSyncAt === null ||
+          (typeof rawImport?.lastScheduleSyncAt === 'string' &&
+            rawImport.lastScheduleSyncAt.length <= 64)
+            ? rawImport.lastScheduleSyncAt
+            : undefined;
+        const nextStore: AppStore = {
+          ...defaultStore,
+          ...(typeof rawImport?.storeVersion === 'number'
+            ? { storeVersion: rawImport.storeVersion }
+            : {}),
+          ...(safeLastScheduleSyncAt !== undefined
+            ? { lastScheduleSyncAt: safeLastScheduleSyncAt }
+            : {}),
+          settings: { ...defaultStore.settings, ...rawSettings },
+          sources: Array.isArray(rawImport?.sources) ? rawImport.sources : [],
+          channels: sanitizeChannelsMap<Record<string, Channel>>(rawImport?.channels),
+          schedule: Array.isArray(rawImport?.schedule) ? rawImport.schedule : [],
+          hiddenChannels: sanitizeHiddenChannels(rawImport?.hiddenChannels),
+        };
 
-      const rawSettings = isPlainObject(rawImport?.settings) ? rawImport.settings : {};
-      const safeLastScheduleSyncAt =
-        rawImport?.lastScheduleSyncAt === null ||
-        (typeof rawImport?.lastScheduleSyncAt === 'string' &&
-          rawImport.lastScheduleSyncAt.length <= 64)
-          ? rawImport.lastScheduleSyncAt
-          : undefined;
-      const nextStore: AppStore = {
-        ...defaultStore,
-        ...(typeof rawImport?.storeVersion === 'number'
-          ? { storeVersion: rawImport.storeVersion }
-          : {}),
-        ...(safeLastScheduleSyncAt !== undefined
-          ? { lastScheduleSyncAt: safeLastScheduleSyncAt }
-          : {}),
-        settings: { ...defaultStore.settings, ...rawSettings },
-        sources: Array.isArray(rawImport?.sources) ? rawImport.sources : [],
-        channels: sanitizeChannelsMap<Record<string, Channel>>(rawImport?.channels),
-        schedule: Array.isArray(rawImport?.schedule) ? rawImport.schedule : [],
-        hiddenChannels: sanitizeHiddenChannels(rawImport?.hiddenChannels),
-      };
+        let res: Response;
+        try {
+          res = await postStore(nextStore);
+        } catch {
+          if (hadPendingSave && !saveTimer.current) scheduleAutoSave();
+          if (mountedRef.current) notify('ไม่สามารถบันทึกข้อมูลสำรองลงเซิร์ฟเวอร์ได้', 'error');
+          return false;
+        }
 
-      let res: Response;
-      let releaseTracked!: () => void;
-      const tracked = new Promise<void>(resolve => {
-        releaseTracked = resolve;
+        if (!res.ok) {
+          if (hadPendingSave && !saveTimer.current) scheduleAutoSave();
+          if (mountedRef.current) {
+            notify('นำเข้าข้อมูลไม่สำเร็จ (ข้อมูลไม่ผ่านการตรวจสอบจากเซิร์ฟเวอร์)', 'error');
+          }
+          return false;
+        }
+
+        clearPendingSaveTimer();
+        storeRef.current = nextStore;
+        skipNextSaveRef.current = true;
+        dispatch({ type: 'SET_STORE', store: nextStore });
+        if (mountedRef.current) notify('นำเข้าข้อมูลสำรองเรียบร้อยแล้ว', 'info');
+
+        void pollEngineStatus(nextStore.settings.engineHost, nextStore.settings.enginePort);
+        return true;
       });
-      inFlightSaveRef.current = tracked;
-      try {
-        res = await postStore(nextStore);
-      } catch {
-        releaseTracked();
-        if (inFlightSaveRef.current === tracked) inFlightSaveRef.current = null;
-        if (hadPendingSave && !saveTimer.current) scheduleAutoSave();
-        notify('ไม่สามารถบันทึกข้อมูลสำรองลงเซิร์ฟเวอร์ได้', 'error');
-        return false;
-      }
-      releaseTracked();
-      if (inFlightSaveRef.current === tracked) inFlightSaveRef.current = null;
-
-      if (!res.ok) {
-        if (hadPendingSave && !saveTimer.current) scheduleAutoSave();
-        notify('นำเข้าข้อมูลไม่สำเร็จ (ข้อมูลไม่ผ่านการตรวจสอบจากเซิร์ฟเวอร์)', 'error');
-        return false;
-      }
-
-      if (saveTimer.current) {
-        clearTimeout(saveTimer.current);
-        saveTimer.current = undefined;
-      }
-      storeRef.current = nextStore;
-      skipNextSaveRef.current = true;
-      dispatch({ type: 'SET_STORE', store: nextStore });
-      notify('นำเข้าข้อมูลสำรองเรียบร้อยแล้ว', 'info');
-
-      void pollEngineStatus(nextStore.settings.engineHost, nextStore.settings.enginePort);
-      return true;
     },
-    [dispatch, notify, pollEngineStatus, scheduleAutoSave, storeRef]
+    [clearPendingSaveTimer, dispatch, enqueueSave, notify, pollEngineStatus, scheduleAutoSave, storeRef]
   );
 
   return {

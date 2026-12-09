@@ -1,7 +1,7 @@
 /* ── AceDeck — Broadcast Control Room (shadcn/ui blocks: sidebar-07 + dashboard-01) ── */
 
 import React, { Suspense, useReducer, useEffect, useCallback, useRef, useState, useMemo } from 'react';
-import { AlertCircle, RotateCcw } from 'lucide-react';
+import { AlertCircle, Loader2, RotateCcw } from 'lucide-react';
 import type {
   AppStore,
   CategoryKey,
@@ -14,8 +14,6 @@ import { buildSmoothM3U, isHLSStream, isInfohashStream } from '@/utils/m3u';
 import { getTodayICTDateString, isEventLive } from '@/utils/parser';
 import { mergeDiscoverItem, mergePastedChannels } from '@/utils/channelImport';
 import { computeSourceChannelCounts } from '@/utils/channelQuery';
-import { fetchLocalSources, fetchStore } from '@/api/acedeckApi';
-import type { LocalSourceSummary } from '@/api/acedeckApi';
 import { storeReducer, defaultState } from '@/state/storeReducer';
 import { useToast } from '@/hooks/useToast';
 import { useEngineStatus } from '@/hooks/useEngineStatus';
@@ -26,6 +24,9 @@ import type { QueueItem } from '@/hooks/useProbeQueue';
 import { usePlayback } from '@/hooks/usePlayback';
 import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts';
 import { useChannelFilter } from '@/hooks/useChannelFilter';
+import { useLocalSourcesSync } from '@/hooks/useLocalSourcesSync';
+import { useAutoSyncSchedulers } from '@/hooks/useAutoSyncSchedulers';
+import { useAndroidBackNavigation } from '@/hooks/useAndroidBackNavigation';
 import { SidebarNav } from '@/components/layout/SidebarNav';
 import { TopHeader } from '@/components/layout/TopHeader';
 import { WorkspaceHeader } from '@/components/layout/WorkspaceHeader';
@@ -96,7 +97,6 @@ const App: React.FC = () => {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [showDiscover, setShowDiscover] = useState(false);
   const [discoverSeedQuery, setDiscoverSeedQuery] = useState('');
-  const [localSources, setLocalSources] = useState<LocalSourceSummary[]>([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Persist lightweight UI layout preferences
@@ -155,12 +155,13 @@ const App: React.FC = () => {
     handleSyncSchedule,
     handlePurgeJunk,
     handleRestorePresets,
-  } = useSyncActions({ storeRef, dispatch, flushStoreNow, skipNextSave, notify });
+  } = useSyncActions({ storeRef, dispatch, flushStoreNow, hasPendingSave, skipNextSave, notify });
 
   const {
     testQueue,
     testingIdx,
     testingCid,
+    activeProbeKeys,
     isTesting,
     testSingleId,
     testChannelBest,
@@ -182,85 +183,14 @@ const App: React.FC = () => {
     handleDownloadHlsM3U,
   } = usePlayback({ storeRef, engineRef, dispatch, notify });
 
-  // Load external local config source list (for dynamic Sidebar categories) on boot & after sync.
-  // Also reconciles channels if the server's background auto-sync updated store.json while this tab was open.
-  const syncingRef = useRef(syncing);
-  syncingRef.current = syncing;
-  const activeSourceFilterRef = useRef<string | null>(activeSourceFilter);
-  activeSourceFilterRef.current = activeSourceFilter;
-  const lastSeenLocalSyncAtRef = useRef<string | null>(null);
-  const localSourcesInitializedRef = useRef(false);
-  const localPullInFlightRef = useRef(false);
-  const localListSeqRef = useRef(0);
-  const localPullSeqRef = useRef(0);
-
-  const refreshLocalSources = useCallback((opts?: { pullIfServerUpdated?: boolean; markSeen?: boolean }) => {
-    const wantsPull = Boolean(opts?.pullIfServerUpdated);
-    const markSeen = Boolean(opts?.markSeen);
-    if (wantsPull && localPullInFlightRef.current) return;
-    if (wantsPull) localPullInFlightRef.current = true;
-    const listSeq = ++localListSeqRef.current;
-    const pullSeq = wantsPull || markSeen ? ++localPullSeqRef.current : localPullSeqRef.current;
-
-    void (async () => {
-      try {
-        const res = await fetchLocalSources();
-        if (res.ok === false || !Array.isArray(res?.sources)) return;
-        if (listSeq === localListSeqRef.current) {
-          setLocalSources(res.sources);
-
-          const curFilter = activeSourceFilterRef.current;
-          if (curFilter && !res.sources.some(s => s.enabled && s.id === curFilter)) {
-            dispatch({ type: 'SET_SOURCE_FILTER', sourceId: null });
-          }
-        }
-
-        const prevSyncAt = lastSeenLocalSyncAtRef.current;
-        const serverSyncAt = res.lastSyncAt || null;
-        const initialized = localSourcesInitializedRef.current;
-        localSourcesInitializedRef.current = true;
-
-        if (!initialized || markSeen) {
-          if (pullSeq === localPullSeqRef.current) {
-            lastSeenLocalSyncAtRef.current = serverSyncAt;
-          }
-          return;
-        }
-
-        if (!wantsPull || !serverSyncAt || serverSyncAt === prevSyncAt) {
-          return;
-        }
-
-        if (hasPendingSave() || syncingRef.current) {
-          // Keep prevSyncAt unchanged so the next idle tick retries pulling this server update
-          return;
-        }
-
-        const fresh = await fetchStore();
-        if (pullSeq !== localPullSeqRef.current) return;
-        if (fresh?.channels && !hasPendingSave() && !syncingRef.current) {
-          skipNextSave();
-          dispatch({ type: 'SET_CHANNELS', channels: fresh.channels });
-          if (Array.isArray(fresh.schedule)) {
-            dispatch({
-              type: 'SET_SCHEDULE',
-              schedule: fresh.schedule,
-              lastScheduleSyncAt: fresh.lastScheduleSyncAt ?? undefined,
-            });
-          }
-          lastSeenLocalSyncAtRef.current = serverSyncAt;
-        }
-      } catch {
-        // Non-fatal background refresh error — retry on next tick
-      } finally {
-        if (wantsPull) localPullInFlightRef.current = false;
-      }
-    })();
-  }, [hasPendingSave, skipNextSave]);
-
-  useEffect(() => {
-    refreshLocalSources();
-  }, [refreshLocalSources]);
+  // Dynamic local config sources & background server update reconciliation
+  const { localSources, refreshLocalSources } = useLocalSourcesSync({
+    syncing: syncing || isBusy,
+    activeSourceFilter,
+    dispatch,
+    hasPendingSave,
+    skipNextSave,
+  });
 
   const handleSyncAllWithLocal = useCallback(async () => {
     const synced = await handleSyncAll();
@@ -269,121 +199,16 @@ const App: React.FC = () => {
     }
   }, [handleSyncAll, refreshLocalSources]);
 
-  // Non-blocking Auto-Sync on startup + periodic background refresh while app stays open
-  const lastAutoSyncAttemptRef = useRef(0);
-
-  const maybeAutoSyncSources = useCallback(() => {
-    if (syncingRef.current) return;
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-
-    // Pick up any background local-config sync finished by the Node server
-    refreshLocalSources({ pullIfServerUpdated: true });
-
-    const intervalHours = storeRef.current.settings.autoSyncIntervalHours ?? 3;
-    if (intervalHours <= 0) return;
-
-    const enabledSources = storeRef.current.sources.filter(s => s.enabled);
-    if (enabledSources.length === 0) return;
-
-    const syncTimestamps = enabledSources
-      .map(s => (s.lastSyncAt ? Date.parse(s.lastSyncAt) : NaN))
-      .filter(ts => Number.isFinite(ts));
-
-    // Only auto-sync if the store has been synced at least once before and is now older than intervalHours
-    if (syncTimestamps.length === 0) return;
-    const now = Date.now();
-    const intervalMs = intervalHours * 3_600_000;
-    const newestSyncMs = Math.max(...syncTimestamps);
-    if (now - lastAutoSyncAttemptRef.current < Math.min(intervalMs, 5 * 60_000)) return;
-    if (now - newestSyncMs >= intervalMs) {
-      lastAutoSyncAttemptRef.current = now;
-      void handleSyncAllWithLocal();
-    }
-  }, [handleSyncAllWithLocal, refreshLocalSources]);
-
-  useEffect(() => {
-    if (isLoadingStore || loadError) return;
-    maybeAutoSyncSources();
-
-    const timerId = setInterval(maybeAutoSyncSources, 60_000);
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        maybeAutoSyncSources();
-      }
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => {
-      clearInterval(timerId);
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
-  }, [isLoadingStore, loadError, maybeAutoSyncSources]);
-
-  // Non-blocking Schedule Auto-Sync on startup & adaptive live refresh (2.5m when live/imminent, 15m idle)
-  const scheduleStartupSyncRef = useRef(false);
-  const lastScheduleAutoAttemptRef = useRef(0);
-
-  const shouldRefreshScheduleNow = useCallback((now: number, minIntervalMs: number) => {
-    const cur = storeRef.current;
-    const hasAutoHistory =
-      Boolean(cur.lastScheduleSyncAt) ||
-      cur.schedule.some(ev => ev.origin === 'auto' || String(ev.id || '').startsWith('auto-'));
-    if (!hasAutoHistory) return false;
-
-    const lastSyncedMs = cur.lastScheduleSyncAt ? Date.parse(cur.lastScheduleSyncAt) : NaN;
-    const lastAttemptMs = lastScheduleAutoAttemptRef.current;
-    const newestMs = Math.max(Number.isFinite(lastSyncedMs) ? lastSyncedMs : 0, lastAttemptMs);
-    return now - newestMs >= minIntervalMs;
-  }, []);
-
-  const hasActiveOrImminentMatch = useCallback((now: number) => {
-    const imminentWindowMs = 20 * 60 * 1000;
-    return storeRef.current.schedule.some(ev => {
-      if (isEventLive(ev, now)) return true;
-      if (ev.status === 'live') return true; // stale live snapshot needing fresh FT/score update
-      if (ev.status === 'finished') return false;
-      const startMs = Date.parse(ev.startTime);
-      return Number.isFinite(startMs) && startMs >= now - 10 * 60 * 1000 && startMs <= now + imminentWindowMs;
-    });
-  }, []);
-
-  useEffect(() => {
-    if (isLoadingStore || loadError || scheduleStartupSyncRef.current) return;
-    scheduleStartupSyncRef.current = true;
-
-    const now = Date.now();
-    const active = hasActiveOrImminentMatch(now);
-    const startupThresholdMs = active ? 2 * 60 * 1000 : 5 * 60 * 1000;
-    if (shouldRefreshScheduleNow(now, startupThresholdMs)) {
-      lastScheduleAutoAttemptRef.current = now;
-      void handleSyncSchedule({ silent: true });
-    }
-  }, [isLoadingStore, loadError, hasActiveOrImminentMatch, shouldRefreshScheduleNow, handleSyncSchedule]);
-
-  useEffect(() => {
-    if (isLoadingStore || loadError) return;
-
-    const maybeRefresh = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      const now = Date.now();
-      const intervalMs = hasActiveOrImminentMatch(now) ? 150_000 : 900_000;
-      if (shouldRefreshScheduleNow(now, intervalMs)) {
-        lastScheduleAutoAttemptRef.current = now;
-        void handleSyncSchedule({ silent: true });
-      }
-    };
-
-    const timerId = setInterval(maybeRefresh, 60_000);
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        maybeRefresh();
-      }
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => {
-      clearInterval(timerId);
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
-  }, [isLoadingStore, loadError, hasActiveOrImminentMatch, shouldRefreshScheduleNow, handleSyncSchedule]);
+  // Background source auto-sync & adaptive live schedule refresh
+  useAutoSyncSchedulers({
+    storeRef,
+    syncing: syncing || isBusy,
+    isLoadingStore,
+    loadError,
+    refreshLocalSources,
+    handleSyncAllWithLocal,
+    handleSyncSchedule,
+  });
 
   const localSourceCounts = useMemo(
     () =>
@@ -436,17 +261,7 @@ const App: React.FC = () => {
 
   useKeyboardShortcuts({ searchRef, anyOverlayOpen, onClearSearch: handleClearSearch });
 
-  // Android native tablet polish: dark status bar + hardware/gesture Back button closes overlays cleanly
-  const backStateRef = useRef({
-    hlsOpen: false,
-    showDiscover: false,
-    showSources: false,
-    showSettings: false,
-    showSchedule: false,
-    mobileNavOpen: false,
-    hasSearch: false,
-  });
-  backStateRef.current = {
+  useAndroidBackNavigation({
     hlsOpen: Boolean(hlsTarget),
     showDiscover,
     showSources: state.showSources,
@@ -454,69 +269,12 @@ const App: React.FC = () => {
     showSchedule: state.showSchedule,
     mobileNavOpen,
     hasSearch: Boolean(searchQuery),
-  };
-
-  useEffect(() => {
-    if (!isNativeAndroid()) return;
-    let disposed = false;
-    let removeBackListener: (() => Promise<void>) | null = null;
-
-    void (async () => {
-      try {
-        const [{ App: CapApp }, { StatusBar, Style }] = await Promise.all([
-          import('@capacitor/app'),
-          import('@capacitor/status-bar'),
-        ]);
-        if (disposed) return;
-
-        await StatusBar.setOverlaysWebView({ overlay: false }).catch(() => {});
-        await StatusBar.setStyle({ style: Style.Dark }).catch(() => {});
-        await StatusBar.setBackgroundColor({ color: '#09090b' }).catch(() => {});
-
-        const handle = await CapApp.addListener('backButton', () => {
-          const openMenu = document.querySelector('[data-radix-menu-content]');
-          if (openMenu) {
-            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-            return;
-          }
-          const cur = backStateRef.current;
-          if (cur.hlsOpen) {
-            closeHlsPlayer();
-          } else if (cur.showDiscover) {
-            setShowDiscover(false);
-          } else if (cur.showSources) {
-            dispatch({ type: 'SHOW_SOURCES', show: false });
-          } else if (cur.showSettings) {
-            dispatch({ type: 'SHOW_SETTINGS', show: false });
-          } else if (scheduleNestedBackRef.current?.()) {
-            return;
-          } else if (cur.showSchedule) {
-            dispatch({ type: 'SHOW_SCHEDULE', show: false });
-          } else if (cur.mobileNavOpen) {
-            setMobileNavOpen(false);
-          } else if (cur.hasSearch) {
-            dispatch({ type: 'SET_SEARCH', query: '' });
-          } else {
-            void CapApp.minimizeApp();
-          }
-        });
-        if (disposed) {
-          await handle.remove();
-        } else {
-          removeBackListener = () => handle.remove();
-        }
-      } catch {
-        // Ignore if Capacitor native plugins are unavailable
-      }
-    })();
-
-    return () => {
-      disposed = true;
-      if (removeBackListener) {
-        void removeBackListener();
-      }
-    };
-  }, [closeHlsPlayer]);
+    scheduleNestedBackRef,
+    closeHlsPlayer,
+    setShowDiscover,
+    setMobileNavOpen,
+    dispatch,
+  });
 
   /* ── Import Raw Paste (Immutable + Normalized + Curated + Un-hide) ── */
   const handleImportPaste = useCallback(
@@ -934,6 +692,7 @@ const App: React.FC = () => {
               settings={store.settings}
               engineOnline={engine.online}
               testingCid={testingCid}
+              activeProbeKeys={activeProbeKeys}
               findingBackupsKey={findingBackupsKey}
               viewMode={viewMode}
               wideGrid={!desktopScheduleOpen}
@@ -1059,8 +818,21 @@ const App: React.FC = () => {
       />
 
       {/* ── Lazy-Loaded Built-in HLS Player Dialog ── */}
-      <Suspense fallback={null}>
-        {hlsTarget && (
+      {hlsTarget && (
+        <Suspense
+          fallback={
+            <div
+              role="status"
+              aria-live="polite"
+              className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm"
+            >
+              <div className="flex items-center gap-2.5 rounded-lg border border-border bg-card px-4 py-3 text-xs font-medium text-foreground shadow-lg">
+                <Loader2 className="h-4 w-4 animate-spin text-primary" />
+                <span>กำลังโหลดตัวเล่น HLS...</span>
+              </div>
+            </div>
+          }
+        >
           <HlsPlayerDialog
             target={hlsTarget}
             onClose={closeHlsPlayer}
@@ -1070,8 +842,8 @@ const App: React.FC = () => {
             onFatalError={handleHlsFatalError}
             onPlaybackHealthy={onPlaybackHealthy}
           />
-        )}
-      </Suspense>
+        </Suspense>
+      )}
 
       <ToastBanner toast={toast} onDismiss={dismissToast} />
     </div>

@@ -28,6 +28,7 @@ import {
   DropdownMenuSeparator,
 } from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
+import { isNativeAndroid } from '@/native/platform';
 import { useStreamActions } from './useStreamActions';
 import { HealthBadge } from './HealthBadge';
 import { TelemetrySummary } from './TelemetrySummary';
@@ -40,9 +41,9 @@ export interface PrimaryStreamBlockProps {
   settings: Settings;
   engineOnline: boolean;
   isTesting: boolean;
+  canTestChannelBest?: boolean;
   hasBackups?: boolean;
   isFindingBackups?: boolean;
-  isAnyFindingBackups?: boolean;
   onTest: () => void;
   onTestChannelBest?: () => void;
   onFindMoreBackups?: () => void;
@@ -63,9 +64,9 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
   settings,
   engineOnline,
   isTesting,
+  canTestChannelBest,
   hasBackups = false,
   isFindingBackups = false,
-  isAnyFindingBackups = false,
   onTest,
   onTestChannelBest,
   onFindMoreBackups,
@@ -169,7 +170,11 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
           variant="outline"
           size="sm"
           onClick={downloadVlcPlaylist}
-          title="ดาวน์โหลดไฟล์ .m3u สำหรับ VLC / Ace Player"
+          title={
+            isNativeAndroid()
+              ? 'เปิดสตรีมในแอป VLC บนแท็บเล็ต'
+              : 'ดาวน์โหลดไฟล์ .m3u สำหรับ VLC / Ace Player'
+          }
           className="h-9 sm:h-8"
         >
           <Tv className="h-3.5 w-3.5" />
@@ -227,7 +232,10 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
             {onTestChannelBest && hasBackups && (
-              <DropdownMenuItem onClick={onTestChannelBest} disabled={!canTest || isTesting}>
+              <DropdownMenuItem
+                onClick={onTestChannelBest}
+                disabled={!(canTestChannelBest ?? canTest) || isTesting}
+              >
                 <Zap className="h-3.5 w-3.5 text-amber-400" />
                 <span>คัดลิงก์ที่ลื่นที่สุด</span>
               </DropdownMenuItem>
@@ -235,7 +243,7 @@ export const PrimaryStreamBlock: React.FC<PrimaryStreamBlockProps> = ({
             {onFindMoreBackups && (
               <DropdownMenuItem
                 onClick={onFindMoreBackups}
-                disabled={isFindingBackups || isAnyFindingBackups}
+                disabled={isFindingBackups}
               >
                 {isFindingBackups ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />

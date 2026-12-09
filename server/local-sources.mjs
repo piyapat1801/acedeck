@@ -5,7 +5,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { extractFromHTMLText, fetchSafeExternal, parseM3UText } from './aggregator.mjs';
+import { extractFromHTMLText, extractFromJSON, fetchSafeExternal, parseM3UText } from './aggregator.mjs';
 import { isPlainObject, isValidExternalHttpUrl } from './validation.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -15,6 +15,7 @@ const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const FETCH_TIMEOUT_MS = 15_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MB cap to prevent OOM on huge/infinite responses
+const MAX_LOCAL_CONCURRENCY = 4;
 const MAX_REGEX_LEN = 500;
 const HEX40_EXACT_RE = /^[a-fA-F0-9]{40}$/;
 
@@ -152,52 +153,6 @@ function findLastLabel(beforeHtml, { selectorRegex, labelRegex, labelGroup }) {
   return '';
 }
 
-function extractGenericJsonIds(data, parentName = '', out = []) {
-  if (Array.isArray(data)) {
-    for (const item of data) {
-      if (typeof item === 'string' && HEX40_EXACT_RE.test(item)) {
-        out.push({ cid: item.toLowerCase(), name: parentName || item, tags: [], protocol: 'acestream' });
-      } else if (item && typeof item === 'object') {
-        extractGenericJsonIds(item, parentName, out);
-      }
-    }
-    return out;
-  }
-  if (data && typeof data === 'object') {
-    let nameHint = '';
-    let cid = '';
-    let streamKind = 'content_id';
-    const nested = [];
-
-    for (const [k, v] of Object.entries(data)) {
-      if (typeof v === 'string') {
-        if (/name|title|channel|label/i.test(k) && !nameHint) nameHint = v.trim();
-        if (HEX40_EXACT_RE.test(v)) {
-          if (/^content_?id$/i.test(k)) {
-            cid = v.toLowerCase();
-            streamKind = 'content_id';
-          } else if (/^infohash$/i.test(k) && !cid) {
-            cid = v.toLowerCase();
-            streamKind = 'infohash';
-          } else if (!cid) {
-            cid = v.toLowerCase();
-          }
-        }
-      } else if (v && typeof v === 'object') {
-        nested.push([k, v]);
-      }
-    }
-
-    if (cid) {
-      out.push({ cid, name: nameHint || parentName || cid, tags: [], protocol: 'acestream', streamKind });
-    }
-    for (const [k, v] of nested) {
-      extractGenericJsonIds(v, nameHint || k, out);
-    }
-  }
-  return out;
-}
-
 /**
  * Resolve path to external local sources config.
  * Supports ACEDECK_LOCAL_SOURCES_PATH override for isolated testing.
@@ -319,8 +274,9 @@ export function extractByLocalConfig(bodyText, entry = {}) {
   if (type === 'json' && !entry.extract) {
     try {
       const data = JSON.parse(text);
-      const items = extractGenericJsonIds(data).map(item => ({
+      const items = extractFromJSON(data).map(item => ({
         ...item,
+        name: item.name || defaultName || item.cid,
         tags: [...new Set([...(item.tags || []), ...baseTags])],
       }));
       return { ok: true, items };
@@ -467,46 +423,63 @@ export async function fetchLocalConfiguredSources(options = {}) {
     };
   }
 
-  const settled = await Promise.allSettled(
-    enabled.map(async src => {
-      if (!src.validUrl) {
-        return { status: 'error', items: [], error: 'Invalid or blocked source URL' };
+  const maxConcurrent = Math.max(1, Number(options.maxConcurrent) || MAX_LOCAL_CONCURRENCY);
+  const settled = new Array(enabled.length);
+  let nextIdx = 0;
+
+  async function runOne(src) {
+    if (!src.validUrl) {
+      return { status: 'error', items: [], error: 'Invalid or blocked source URL' };
+    }
+    try {
+      const fetched = await fetchSafeExternal(src.url, {
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Accept:
+            src.type === 'json'
+              ? 'application/json'
+              : 'text/html,application/xhtml+xml,text/plain,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          ...src.headers,
+        },
+        timeoutMs: FETCH_TIMEOUT_MS,
+        maxBytes,
+      });
+
+      if (fetched.blocked) {
+        return { status: 'error', items: [], error: fetched.statusText || 'Invalid or blocked redirect URL' };
       }
-      try {
-        const fetched = await fetchSafeExternal(src.url, {
-          headers: {
-            'User-Agent': BROWSER_UA,
-            Accept:
-              src.type === 'json'
-                ? 'application/json'
-                : 'text/html,application/xhtml+xml,text/plain,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
-            ...src.headers,
-          },
-          timeoutMs: FETCH_TIMEOUT_MS,
-          maxBytes,
-        });
+      if (!fetched.ok) {
+        return { status: 'error', items: [], error: `HTTP ${fetched.status} ${fetched.statusText || ''}`.trim() };
+      }
+      if (src.type === 'json' && fetched.capped) {
+        return { status: 'error', items: [], error: 'JSON response exceeded size limit' };
+      }
 
-        if (fetched.blocked) {
-          return { status: 'error', items: [], error: fetched.statusText || 'Invalid or blocked redirect URL' };
-        }
-        if (!fetched.ok) {
-          return { status: 'error', items: [], error: `HTTP ${fetched.status} ${fetched.statusText || ''}`.trim() };
-        }
-        if (src.type === 'json' && fetched.capped) {
-          return { status: 'error', items: [], error: 'JSON response exceeded size limit' };
-        }
+      const parsed = extractByLocalConfig(fetched.body, src);
+      if (!parsed.ok) {
+        return { status: 'error', items: [], error: parsed.error || 'Extraction failed' };
+      }
+      return { status: 'ok', items: parsed.items };
+    } catch (err) {
+      if (err?.name === 'AbortError' || err?.name === 'TimeoutError') {
+        return { status: 'timeout', items: [], error: 'Request timed out' };
+      }
+      return { status: 'error', items: [], error: String(err?.message || err) };
+    }
+  }
 
-        const parsed = extractByLocalConfig(fetched.body, src);
-        if (!parsed.ok) {
-          return { status: 'error', items: [], error: parsed.error || 'Extraction failed' };
+  const workerCount = Math.min(maxConcurrent, enabled.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < enabled.length) {
+        const idx = nextIdx++;
+        try {
+          const value = await runOne(enabled[idx]);
+          settled[idx] = { status: 'fulfilled', value };
+        } catch (reason) {
+          settled[idx] = { status: 'rejected', reason };
         }
-        return { status: 'ok', items: parsed.items };
-      } catch (err) {
-        if (err?.name === 'AbortError' || err?.name === 'TimeoutError') {
-          return { status: 'timeout', items: [], error: 'Request timed out' };
-        }
-        return { status: 'error', items: [], error: String(err?.message || err) };
       }
     })
   );

@@ -1,10 +1,10 @@
 // ── Shared Channel Normalization, Categorization, Curation & Stream Ranking Rules ──
 // Single source of truth used by both server/ and src/ (Node 16+ & Vite/Browser).
 
-const QUALITY_TAG_RE = /\b(HD|FHD|UHD|4K|2160p|1080p|720p|576p|480p|50fps|60fps|HDR10\+?|HDR|DV|Dolby\s*Vision|HEVC|H\.?265)\b/gi;
+const QUALITY_TAG_RE = /\b(HD|FHD|UHD|4K|2160[pi]|1080[pi]|720p|576p|480p|50fps|60fps|HDR10\+?|HDR|DV|Dolby\s*Vision|HEVC|H\.?265)\b/gi;
 const NOISE_RE = /\b(HD|FHD|UHD|4K|2160[pi]?|1080[pi]?|720p|576p|480p|50fps|60fps|HDR10\+?|HDR|DV|Dolby\s*Vision|backup|donor|h\.?265|hevc|sd)\b/gi;
-const ULTRA_HD_TAG_RE = /^(4K|UHD|2160P|HDR|HDR10\+?|DV)$/i;
-const ULTRA_HD_TEXT_RE = /\b(4K|UHD|2160p|HDR10\+?|HDR|DV|Dolby\s*Vision)\b/i;
+const ULTRA_HD_TAG_RE = /^(4K|UHD|2160[PI]|HDR|HDR10\+?|DV)$/i;
+const ULTRA_HD_TEXT_RE = /\b(4K|UHD|2160[pi]|HDR10\+?|HDR|DV|Dolby\s*Vision)\b/i;
 const HIGH_FPS_TAG_RE = /^(50FPS|60FPS)$/i;
 const HIGH_FPS_TEXT_RE = /\b(50fps|60fps)\b/i;
 
@@ -551,10 +551,10 @@ function computeQualityBonus(sid) {
   const qTags = Array.isArray(sid?.qualityTags) ? sid.qualityTags.map(normalizeQualityTag) : [];
   const orig = typeof sid?.originalName === 'string' ? sid.originalName : '';
 
-  const has4k = qTags.some(t => /^(4K|UHD|2160P)$/i.test(t)) || /\b(4K|UHD|2160p)\b/i.test(orig);
+  const has4k = qTags.some(t => /^(4K|UHD|2160[PI])$/i.test(t)) || /\b(4K|UHD|2160[pi])\b/i.test(orig);
   const hasHdr = qTags.some(t => /^(HDR|HDR10\+?|DV)$/i.test(t)) || /\b(HDR10\+?|HDR|DV|Dolby\s*Vision)\b/i.test(orig);
   const hasHfr = qTags.some(isHighFrameRateTag) || HIGH_FPS_TEXT_RE.test(orig);
-  const hasFhd = qTags.some(t => /^(FHD|1080P)$/i.test(t)) || /\b(FHD|1080p)\b/i.test(orig);
+  const hasFhd = qTags.some(t => /^(FHD|1080[PI])$/i.test(t)) || /\b(FHD|1080[pi])\b/i.test(orig);
   const hasHd = qTags.some(t => /^(HD|720P)$/i.test(t)) || /\b(HD|720p)\b/i.test(orig);
   const hasSd = qTags.some(t => /^(576P|480P|SD)$/i.test(t)) || /\b(576p|480p|sd)\b/i.test(orig);
 
@@ -677,13 +677,16 @@ export function curateChannel(channel) {
   const ids = Array.isArray(channel?.ids)
     ? channel.ids.filter(i => i && typeof i === 'object' && !Array.isArray(i))
     : [];
-  const sampleNames = [
-    name,
-    ...ids.slice(0, 3).map(i => (typeof i.originalName === 'string' ? i.originalName : '')),
-  ].filter(Boolean);
+  const sampledOrigNames = ids
+    .slice(0, 3)
+    .map(i => (typeof i.originalName === 'string' ? i.originalName.trim() : ''))
+    .filter(Boolean);
+  const sampleNames = [name, ...sampledOrigNames].filter(Boolean);
   const combined = sampleNames.join(' ');
 
-  if (!name || name.length < 2 || HARD_JUNK_RE.test(name) || HARD_JUNK_RE.test(combined)) {
+  const allSampledIdsJunk =
+    sampledOrigNames.length > 0 && sampledOrigNames.every(orig => HARD_JUNK_RE.test(orig));
+  if (!name || name.length < 2 || HARD_JUNK_RE.test(name) || allSampledIdsJunk) {
     return { tier: 'junk', curationScore: 0 };
   }
 
@@ -723,9 +726,9 @@ export function curateChannel(channel) {
   const hasUltraHd = ids.some(isUltraHdStream);
   const hasHiRes = ids.some(id =>
     (Array.isArray(id.qualityTags) ? id.qualityTags : []).some(t =>
-      typeof t === 'string' && /^(FHD|1080P|4K|UHD|2160P|50FPS|60FPS|HDR|HDR10\+?|DV)$/i.test(t)
+      typeof t === 'string' && /^(FHD|1080[PI]|4K|UHD|2160[PI]|50FPS|60FPS|HDR|HDR10\+?|DV)$/i.test(t)
     ) ||
-    /\b(FHD|1080p|4K|UHD|2160p|50fps|60fps|HDR|HDR10\+?|Dolby\s*Vision)\b/i.test(
+    /\b(FHD|1080[pi]|4K|UHD|2160[pi]|50fps|60fps|HDR|HDR10\+?|Dolby\s*Vision)\b/i.test(
       typeof id.originalName === 'string' ? id.originalName : ''
     )
   );

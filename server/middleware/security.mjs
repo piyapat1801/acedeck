@@ -2,10 +2,22 @@
 
 import cors from 'cors';
 
-const ALLOWED_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:[1-9]\d{0,4})?$/i;
+const ALLOWED_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::([1-9]\d{0,4}))?$/i;
 const ALLOWED_HOST_RE = /^(localhost|127\.0\.0\.1|\[::1\])(?::([1-9]\d{0,4}))?$/i;
 const MUTATING_POST_RE =
   /^\/api\/(store(\/curate)?|probe|discover|engine\/(play|settings)|sources\/sync-(all|local)|sources\/sync\/[^/]+|schedule\/sync|channels\/[^/]+\/find-backups)\/?$/i;
+
+export function isAllowedOrigin(origin) {
+  if (typeof origin !== 'string') return false;
+  const trimmed = origin.trim();
+  const m = ALLOWED_ORIGIN_RE.exec(trimmed);
+  if (!m) return false;
+  if (m[2] !== undefined) {
+    const port = Number(m[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  }
+  return true;
+}
 
 /**
  * Validate HTTP Host header to prevent DNS rebinding attacks against the localhost API.
@@ -24,7 +36,7 @@ export function isAllowedHostHeader(hostHeader) {
 
 export const corsMiddleware = cors({
   origin(origin, callback) {
-    if (!origin || ALLOWED_ORIGIN_RE.test(origin)) return callback(null, true);
+    if (!origin || isAllowedOrigin(origin)) return callback(null, true);
     return callback(null, false);
   },
 });
@@ -36,9 +48,17 @@ export function originAndCsrfGuard(req, res, next) {
   }
 
   const origin = req.headers.origin;
-  if (origin && !ALLOWED_ORIGIN_RE.test(origin)) {
+  if (origin && !isAllowedOrigin(origin)) {
     return res.status(403).json({ error: 'Origin not allowed' });
   }
+
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (/^\/api(?:\/|$)/i.test(req.path || '') && secFetchSite === 'cross-site') {
+    if (!origin || !isAllowedOrigin(origin)) {
+      return res.status(403).json({ error: 'Cross-site request not allowed' });
+    }
+  }
+
   if (req.method === 'POST' && origin && MUTATING_POST_RE.test(req.path)) {
     const ct = String(req.headers['content-type'] || '').toLowerCase();
     const mediaType = ct.split(';')[0].trim();

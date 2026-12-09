@@ -74,6 +74,44 @@ async function readBoundedText(res, maxBytes) {
       }
       return { text: utf8Decoder.decode(merged), capped };
     }
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let total = 0;
+      let capped = false;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const buf = toUint8Array(value);
+          const remaining = maxBytes - total;
+          if (buf.byteLength > remaining) {
+            if (remaining > 0) {
+              chunks.push(buf.subarray(0, remaining));
+              total += remaining;
+            }
+            capped = true;
+            break;
+          }
+          chunks.push(buf);
+          total += buf.byteLength;
+        }
+      } catch (readErr) {
+        if (!capped) throw readErr;
+      } finally {
+        if (capped) {
+          await reader.cancel().catch(() => {});
+        }
+        reader.releaseLock?.();
+      }
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const c of chunks) {
+        merged.set(c, offset);
+        offset += c.byteLength;
+      }
+      return { text: utf8Decoder.decode(merged), capped };
+    }
     if (typeof res.arrayBuffer === 'function') {
       const ab = await res.arrayBuffer();
       const bytes = new Uint8Array(ab);
@@ -448,7 +486,7 @@ export function parseM3UText(text) {
       continue;
     }
 
-    const getStreamMatch = line.match(/\/ace\/getstream\?(?:[^#\s]*&)?(id|infohash)=([a-fA-F0-9]{40})/i);
+    const getStreamMatch = line.match(/\/ace\/(?:getstream|manifest\.m3u8)\?(?:[^#\s]*&)?(id|infohash)=([a-fA-F0-9]{40})/i);
     if (getStreamMatch) {
       const kind = getStreamMatch[1].toLowerCase() === 'infohash' ? 'infohash' : 'content_id';
       const cid = getStreamMatch[2].toLowerCase();
@@ -464,7 +502,7 @@ export function parseM3UText(text) {
       continue;
     }
 
-    if ((line.startsWith('http://') || line.startsWith('https://')) && !line.includes('acestream')) {
+    if ((line.startsWith('http://') || line.startsWith('https://')) && !/\/ace\/(?:getstream|manifest\.m3u8)(?:[?#]|$)/i.test(line)) {
       if (!NON_STREAM_HTTP_RE.test(line)) {
         items.push({ streamUrl: line, name: currentName || line, tags: currentTags, protocol: 'hls', logoUrl: currentLogo });
       }
@@ -630,7 +668,7 @@ function getEnv(key) {
   return typeof process !== 'undefined' && process && process.env ? process.env[key] : undefined;
 }
 
-export async function searchAceStreamPublic(query) {
+export async function searchAceStreamPublic(query, { signal = null } = {}) {
   const q = String(query || '').trim();
   if (!q) return { ok: false, items: [], error: 'Empty query' };
 
@@ -638,6 +676,7 @@ export async function searchAceStreamPublic(query) {
   try {
     const url = buildKeywordQueryUrl(baseUrl, q);
     const res = await fetchSafeExternal(url, {
+      ...(signal ? { signal } : {}),
       headers: {
         'User-Agent': BROWSER_UA,
         'Accept': 'application/json',
@@ -674,7 +713,7 @@ export async function searchAceStreamPublic(query) {
  * Live HTML search against search-ace.stream (different CID index from api.acestream.me).
  * Skipped automatically in isolated mock E2E unless ACEDECK_DISCOVER_HTML_URL is explicitly set.
  */
-export async function searchAceStreamHtml(query) {
+export async function searchAceStreamHtml(query, { signal = null } = {}) {
   const q = String(query || '').trim();
   if (!q) return { ok: false, items: [], error: 'Empty query', skipped: false };
 
@@ -687,6 +726,7 @@ export async function searchAceStreamHtml(query) {
   try {
     const url = buildKeywordQueryUrl(baseUrl, q);
     const res = await fetchSafeExternal(url, {
+      ...(signal ? { signal } : {}),
       headers: {
         'User-Agent': BROWSER_UA,
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -716,7 +756,7 @@ export async function searchAceStreamHtml(query) {
 }
 
 /** Acquire or return cached API access token for the local Ace Stream Engine */
-async function getLocalEngineToken(engineUrl) {
+async function getLocalEngineToken(engineUrl, signal = null) {
   const cached = engineTokenCache.get(engineUrl);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.token;
@@ -724,7 +764,7 @@ async function getLocalEngineToken(engineUrl) {
 
   const res = await fetchWithTimeout(
     `${engineUrl}/server/api?api_version=3&method=get_api_access_token`,
-    { redirect: 'manual' },
+    { redirect: 'manual', ...(signal ? { signal } : {}) },
     2500
   );
   if (!res.ok) {
@@ -743,7 +783,7 @@ async function getLocalEngineToken(engineUrl) {
  * Live P2P search via the user's running local Ace Stream Engine (/server/api?method=search).
  * Returns live active swarms with infohash, availability, and bitrate.
  */
-export async function searchLocalEngine(query, engineUrl, { category = '', pageSize = 40 } = {}) {
+export async function searchLocalEngine(query, engineUrl, { category = '', pageSize = 40, signal = null } = {}) {
   const q = String(query || '').trim();
   const cat = String(category || '').trim();
   if (!engineUrl || (!q && !cat)) {
@@ -751,7 +791,7 @@ export async function searchLocalEngine(query, engineUrl, { category = '', pageS
   }
 
   try {
-    const token = await getLocalEngineToken(engineUrl);
+    const token = await getLocalEngineToken(engineUrl, signal);
     if (!token) {
       return { ok: false, items: [], error: null, skipped: true };
     }
@@ -764,7 +804,11 @@ export async function searchLocalEngine(query, engineUrl, { category = '', pageS
     if (q) u.searchParams.set('query', q);
     if (cat) u.searchParams.set('category', cat);
 
-    const res = await fetchWithTimeout(u.toString(), { redirect: 'manual' }, 4500);
+    const res = await fetchWithTimeout(
+      u.toString(),
+      { redirect: 'manual', ...(signal ? { signal } : {}) },
+      4500
+    );
     if (!res.ok) {
       releaseResponse(res);
       return { ok: false, items: [], error: `HTTP ${res.status}`, skipped: false };
@@ -832,11 +876,13 @@ export async function searchLocalEngine(query, engineUrl, { category = '', pageS
  * Multi-layer live search across Ace Stream Public API, search-ace.stream, and Local Engine Search API.
  * Deduplicates by CID and reports per-backend status cleanly.
  */
-export async function searchMultiSource(query, { engineUrl = null } = {}) {
+export async function searchMultiSource(query, { engineUrl = null, signal = null } = {}) {
   const [apiRes, htmlRes, engineRes] = await Promise.all([
-    searchAceStreamPublic(query),
-    searchAceStreamHtml(query),
-    engineUrl ? searchLocalEngine(query, engineUrl) : Promise.resolve({ ok: false, items: [], error: null, skipped: true }),
+    searchAceStreamPublic(query, { signal }),
+    searchAceStreamHtml(query, { signal }),
+    engineUrl
+      ? searchLocalEngine(query, engineUrl, { signal })
+      : Promise.resolve({ ok: false, items: [], error: null, skipped: true }),
   ]);
 
   const sources = [

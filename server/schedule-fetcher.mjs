@@ -46,17 +46,9 @@ function compareStartTime(a, b) {
   return 0;
 }
 
-const SHORT_TERM_REGEX_CACHE = new Map();
-function getShortTermRegex(term) {
-  let re = SHORT_TERM_REGEX_CACHE.get(term);
-  if (!re) {
-    re = new RegExp(`\\b${escapeRegExp(term)}\\b`, 'i');
-    if (SHORT_TERM_REGEX_CACHE.size < 500) {
-      SHORT_TERM_REGEX_CACHE.set(term, re);
-    }
-  }
-  return re;
-}
+const NICHE_SUBBRAND_PATTERNS = [
+  'xtra', 'extra', 'deportes', 'max', 'golazo', 'plus', 'bar', '24', 'news', 'hq',
+].map(niche => [niche, new RegExp(`\\b${niche}\\b`, 'i')]);
 
 const ESPN_FEEDS = [
   { league: 'EPL',        label: 'Premier League',        path: 'soccer/eng.1' },
@@ -182,8 +174,10 @@ const TEAM_SYNONYMS = {
   'manchester city': ['manchester city', 'man city'],
   'c palace': ['crystal palace', 'c palace'],
   'crystal palace': ['crystal palace', 'c palace'],
-  'spurs': ['tottenham', 'tottenham hotspur', 'spurs', 'san antonio'],
+  'spurs': ['tottenham', 'tottenham hotspur', 'spurs'],
   'tottenham': ['tottenham', 'tottenham hotspur', 'spurs'],
+  'san antonio': ['san antonio', 'san antonio spurs', 'spurs'],
+  'san antonio spurs': ['san antonio', 'san antonio spurs', 'spurs'],
   'wolves': ['wolverhampton', 'wolves'],
   'nottm forest': ['nottingham forest', 'nottm forest', 'nottingham'],
   'nottingham forest': ['nottingham forest', 'nottm forest', 'nottingham'],
@@ -286,13 +280,15 @@ async function fetchESPNFeed(feed, range, io, maxBytes = MAX_SCHEDULE_BYTES) {
   let res = null;
   let lastErr = null;
 
-  for (const url of urlsToTry) {
+  for (let idx = 0; idx < urlsToTry.length; idx++) {
+    const url = urlsToTry[idx];
     lastErr = null;
+    const attemptTimeoutMs = idx === 0 ? FEED_TIMEOUT_MS : Math.min(FEED_TIMEOUT_MS, 5000);
     try {
       const r = await io.safeFetchExternal(
         url,
         { headers: { 'User-Agent': BROWSER_UA, 'Accept': 'application/json' } },
-        FEED_TIMEOUT_MS
+        attemptTimeoutMs
       );
       if (r.ok) {
         res = r;
@@ -300,6 +296,10 @@ async function fetchESPNFeed(feed, range, io, maxBytes = MAX_SCHEDULE_BYTES) {
       }
       io.releaseResponse(r);
       res = r;
+      // Only fall back to baseUrl without ?dates= when the dated query returned 400 or 404
+      if (idx === 0 && r.status !== 400 && r.status !== 404) {
+        break;
+      }
     } catch (err) {
       res = null;
       lastErr = err;
@@ -925,8 +925,10 @@ function normalizeBroadcastHints(rawHints, league) {
     if (/^dazn\s+[a-z]{2,4}$/i.test(clean) && !/^dazn\s+(?:f1|uk|es|de|it|bar|max)$/i.test(clean)) {
       continue;
     }
-    // Avoid US "TNT" matching UK "TNT Sports" for NBA/non-UK events
-    if (lower === 'tnt' && league === 'NBA') continue;
+    // Avoid US "TNT" matching UK "TNT Sports" for US sports events (UK TNT Sports arrives as "TNT Sports")
+    if (lower === 'tnt' && (league === 'NBA' || league === 'NFL' || league === 'Golf' || league === 'Tennis' || league === 'UFC')) {
+      continue;
+    }
 
     if (Object.prototype.hasOwnProperty.call(BROADCAST_HINT_ALIASES, lower)) {
       for (const alias of BROADCAST_HINT_ALIASES[lower]) pushTerm(alias);
@@ -1014,8 +1016,8 @@ function scoreNetworkCandidate(ch, termLower) {
   }
 
   // Prefer flagship feed over overflow/niche sub-brands unless explicitly requested
-  for (const niche of ['xtra', 'extra', 'deportes', 'max', 'golazo', 'plus', 'bar', '24', 'news', 'hq']) {
-    if (!termLower.includes(niche) && new RegExp(`\\b${niche}\\b`, 'i').test(name)) {
+  for (const [niche, nicheRe] of NICHE_SUBBRAND_PATTERNS) {
+    if (!termLower.includes(niche) && nicheRe.test(name)) {
       score -= 18;
     }
   }
@@ -1055,22 +1057,38 @@ function findBestNetworkMatch(networkChannels, rawTerm, league, seen) {
   return best;
 }
 
-function buildTeamVariants(rawSide) {
+function buildTeamVariants(rawSide, league = '') {
   const norm = stripDiacritics(rawSide);
   if (!norm || norm.length < 3) return [];
   const variants = new Set([norm]);
 
-  if (Object.prototype.hasOwnProperty.call(TEAM_SYNONYMS, norm)) {
-    for (const syn of TEAM_SYNONYMS[norm]) variants.add(syn);
-  }
+  const addSynonyms = (key) => {
+    if (key === 'spurs') {
+      if (league === 'NBA') {
+        variants.add('san antonio');
+        variants.add('san antonio spurs');
+        variants.add('spurs');
+      } else if (FOOTBALL_LEAGUES.has(league)) {
+        variants.add('tottenham');
+        variants.add('tottenham hotspur');
+        variants.add('spurs');
+      } else {
+        variants.add('spurs');
+      }
+      return;
+    }
+    if (Object.prototype.hasOwnProperty.call(TEAM_SYNONYMS, key)) {
+      for (const syn of TEAM_SYNONYMS[key]) variants.add(syn);
+    }
+  };
+
+  addSynonyms(norm);
 
   // Also strip common club affixes ("fc", "cf", "sc", "ac", "as", "fk", "sv", "afc")
   const stripped = norm.replace(/\b(?:fc|cf|sc|ac|as|fk|sv|afc|ud|cd|rc)\b/g, '').replace(/\s+/g, ' ').trim();
   if (stripped.length >= 3) {
     variants.add(stripped);
-    if (Object.prototype.hasOwnProperty.call(TEAM_SYNONYMS, stripped)) {
-      for (const syn of TEAM_SYNONYMS[stripped]) variants.add(syn);
-    }
+    addSynonyms(stripped);
   }
 
   return Array.from(variants).filter(v => v.length >= 3);
@@ -1083,8 +1101,8 @@ function matchEventTitledChannels(ev, eventChannels, seen, limit = 4) {
   const parts = String(matchupPart || '').split(/\s+vs\.?\s+/i);
   if (parts.length !== 2) return [];
 
-  const sideA = buildTeamVariants(parts[0]);
-  const sideB = buildTeamVariants(parts[1]);
+  const sideA = buildTeamVariants(parts[0], ev.league);
+  const sideB = buildTeamVariants(parts[1], ev.league);
   if (sideA.length === 0 || sideB.length === 0) return [];
 
   const regexA = sideA.map(v => buildPhraseRegex(v));
@@ -1093,6 +1111,7 @@ function matchEventTitledChannels(ev, eventChannels, seen, limit = 4) {
   const matched = [];
   for (const ch of eventChannels) {
     if (seen.has(ch.key)) continue;
+    if (!isChannelCompatibleWithLeague(ch, ev.league)) continue;
     const hitA = regexA.some(re => re.test(ch.normName));
     if (!hitA) continue;
     const hitB = regexB.some(re => re.test(ch.normName));
@@ -1130,9 +1149,17 @@ export function linkEventsToChannels(events, channels) {
 
     if (tier === 'junk') continue;
     const ids = Array.isArray(ch.ids) ? ch.ids.filter(i => i && typeof i === 'object') : [];
+    if (ids.length === 0) continue;
     const primary = ids.find(i => i.isPrimary) || ids[0];
-    const rating = primary?.lastProbe?.rating;
-    if (rating === 'dead') continue;
+    let rating = primary?.lastProbe?.rating;
+    if (rating === 'dead') {
+      const aliveBackup =
+        ids.find(i => i.lastProbe?.rating === 'smooth') ||
+        ids.find(i => !i.lastProbe?.rating || i.lastProbe?.rating === 'untested') ||
+        ids.find(i => i.lastProbe?.rating === 'unstable');
+      if (!aliveBackup) continue;
+      rating = aliveBackup.lastProbe?.rating || 'untested';
+    }
 
     const healthRank = rating === 'smooth' ? 3 : (!rating || rating === 'untested') ? 2 : 1;
     const tierRank = tier === 'S' ? 3 : tier === 'A' ? 2 : 1;
@@ -1276,7 +1303,5 @@ export function mergeSyncedSchedule(existingSchedule, freshAutoEvents, channels)
     };
   });
 
-  return [...manualEvents, ...mergedAuto].sort(
-    (a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime()
-  );
+  return [...manualEvents, ...mergedAuto].sort(compareStartTime);
 }

@@ -44,6 +44,7 @@ import {
   createHlsProxyRouter,
   sanitizeProxyContentType,
   isSelfProxyTarget,
+  isBlockedEngineProxyTarget,
 } from '../server/routes/hls-proxy.mjs';
 import {
   mergeExtracted,
@@ -63,10 +64,19 @@ import {
   CURRENT_STORE_VERSION,
   app,
 } from '../server/index.mjs';
-import { buildEngineUrl, isAllowedEngineUrl, resolveEngineCallbackUrl } from '../server/validation.mjs';
-import { createFetchHelpers } from '../server/fetch-polyfill.mjs';
+import {
+  buildEngineUrl,
+  isAllowedEngineUrl,
+  resolveEngineCallbackUrl,
+  isIpLiteral,
+  isBlockedIpAddress,
+  sanitizeSettings,
+  sanitizeChannelsMap,
+} from '../server/validation.mjs';
+import { createFetchHelpers, assertSafeResolvedHost } from '../server/fetch-polyfill.mjs';
 import {
   corsMiddleware,
+  isAllowedOrigin,
   isAllowedHostHeader,
   originAndCsrfGuard,
   errorHandler,
@@ -81,12 +91,13 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = join(__dirname, '..');
 
-async function loadTsModule(relPath) {
+async function loadTsModule(relPath, { platform = 'neutral' } = {}) {
   const result = esbuild.buildSync({
     entryPoints: [join(PROJECT_ROOT, relPath)],
     bundle: true,
     format: 'esm',
-    platform: 'neutral',
+    platform,
+    mainFields: ['module', 'main'],
     write: false,
   });
   const tmpFile = join(__dirname, `.tmp-${Date.now()}-${Math.random().toString(36).slice(2)}.mjs`);
@@ -4270,6 +4281,1001 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
     });
     assert.equal(calls.length, 2);
     assert.equal(calls[1].ctx, sameOriginCtx, 'same-origin URL must pass directly to inner loader');
+  });
+
+  await asyncTest('Wave 1 Security: DNS-resolved SSRF, engine-path proxy block, cross-site API guard, port bounds & sanitize helpers', async () => {
+    // 1. Port bounds on isAllowedOrigin & isAllowedHostHeader
+    assert.equal(isAllowedOrigin('http://localhost:65535'), true);
+    assert.equal(isAllowedOrigin('http://localhost:65536'), false);
+    assert.equal(isAllowedOrigin('http://127.0.0.1:99999'), false);
+    assert.equal(isAllowedHostHeader('localhost:65535'), true);
+    assert.equal(isAllowedHostHeader('localhost:65536'), false);
+    assert.equal(isAllowedHostHeader('127.0.0.1:70000'), false);
+
+    // 2. originAndCsrfGuard rejects sec-fetch-site: cross-site across /api/*
+    const runGuard = (path, headers) => {
+      let nextCalled = false;
+      let status = 200;
+      let body = null;
+      const req = { method: 'GET', path, headers };
+      const res = {
+        status(code) { status = code; return this; },
+        json(payload) { body = payload; return this; },
+      };
+      originAndCsrfGuard(req, res, () => { nextCalled = true; });
+      return { nextCalled, status, body };
+    };
+    const crossSiteStore = runGuard('/api/store', { host: '127.0.0.1:3069', 'sec-fetch-site': 'cross-site' });
+    assert.equal(crossSiteStore.nextCalled, false);
+    assert.equal(crossSiteStore.status, 403);
+    const sameOriginStore = runGuard('/api/store', { host: '127.0.0.1:3069', 'sec-fetch-site': 'same-origin' });
+    assert.equal(sameOriginStore.nextCalled, true);
+    const crossSiteLocalDev = runGuard('/api/store', {
+      host: '127.0.0.1:3069',
+      origin: 'http://localhost:5173',
+      'sec-fetch-site': 'cross-site',
+    });
+    assert.equal(crossSiteLocalDev.nextCalled, true);
+
+    // 3. DNS-resolved SSRF guard blocks domains resolving to metadata/link-local/mapped IPs
+    assert.equal(isIpLiteral('169.254.169.254'), true);
+    assert.equal(isIpLiteral('example.com'), false);
+    assert.equal(isBlockedIpAddress('169.254.169.254'), true);
+    assert.equal(isBlockedIpAddress('::ffff:169.254.169.254'), true);
+    assert.equal(isBlockedIpAddress('fe80::1'), true);
+    assert.equal(isBlockedIpAddress('93.184.216.34'), false);
+
+    await assert.rejects(
+      () => assertSafeResolvedHost('https://rebind.example/live.m3u8', async () => [{ address: '169.254.169.254' }]),
+      err => err && err.code === 'ERR_BLOCKED_URL'
+    );
+    await assert.rejects(
+      () => assertSafeResolvedHost('https://rebind6.example/live.m3u8', async () => [{ address: '::ffff:169.254.169.254' }]),
+      err => err && err.code === 'ERR_BLOCKED_URL'
+    );
+
+    let mockFetchCalls = 0;
+    const { safeFetchExternal: mockedSafeFetch } = createFetchHelpers(
+      async () => {
+        mockFetchCalls++;
+        return { status: 200, ok: true, headers: new Map(), text: async () => 'ok' };
+      },
+      { lookupHost: async (h) => (h === 'evil-rebind.test' ? [{ address: '169.254.169.254' }] : [{ address: '93.184.216.34' }]) }
+    );
+    await assert.rejects(
+      () => mockedSafeFetch('https://evil-rebind.test/feed.m3u'),
+      err => err && err.code === 'ERR_BLOCKED_URL'
+    );
+    assert.equal(mockFetchCalls, 0, 'blocked DNS target must never invoke fetchImpl');
+    const safeRes = await mockedSafeFetch('https://public-cdn.test/feed.m3u');
+    assert.equal(safeRes.status, 200);
+    assert.equal(mockFetchCalls, 1);
+
+    // 4. HLS proxy blocks Ace Stream Engine control paths, configured engineHost:enginePort, and DNS rebind to self/engine
+    assert.equal(isBlockedEngineProxyTarget('http://example.com/server/api?method=get_version'), true);
+    assert.equal(isBlockedEngineProxyTarget('http://example.com/webui/api/service?method=get_version'), true);
+    assert.equal(isBlockedEngineProxyTarget('http://example.com/ace/getstream?id=abc'), true);
+    assert.equal(
+      isBlockedEngineProxyTarget('http://192.168.1.50:6878/live.m3u8', { engineHost: '192.168.1.50', enginePort: 6878 }),
+      true
+    );
+    assert.equal(
+      isBlockedEngineProxyTarget('http://127.0.0.1:6878/live.m3u8', { engineHost: 'localhost', enginePort: 6878 }),
+      true
+    );
+    assert.equal(
+      isBlockedEngineProxyTarget('https://cdn.example/live/stream.m3u8', { engineHost: '127.0.0.1', enginePort: 6878 }),
+      false
+    );
+
+    let rebindUpstreamCalled = false;
+    const rebindApp = express();
+    rebindApp.use(
+      createHlsProxyRouter({
+        getEngineTarget: () => ({ engineHost: '127.0.0.1', enginePort: 6878 }),
+        lookupHost: async (host) => {
+          if (host === 'rebind-self.test') return [{ address: '127.0.0.1' }];
+          if (host === 'rebind-engine.test') return [{ address: '127.0.0.1' }];
+          if (host === 'rebind-imds.test') return [{ address: '169.254.169.254' }];
+          return [{ address: '93.184.216.34' }];
+        },
+        fetchWithTimeout: async () => {
+          rebindUpstreamCalled = true;
+          return { status: 200, headers: new Map([['content-type', 'application/vnd.apple.mpegurl']]), text: async () => '#EXTM3U' };
+        },
+      })
+    );
+    const invokeRebind = (url) => new Promise((resolve) => {
+      const req = Object.assign(new EventEmitter(), {
+        method: 'GET',
+        url,
+        headers: { host: '127.0.0.1:3069' },
+        socket: { localPort: 3069 },
+        connection: { localPort: 3069 },
+      });
+      const chunks = [];
+      const res = Object.assign(new EventEmitter(), {
+        statusCode: 200,
+        headersSent: false,
+        writableEnded: false,
+        destroyed: false,
+        _headers: {},
+        status(code) { this.statusCode = code; return this; },
+        setHeader(k, v) { this._headers[k.toLowerCase()] = v; },
+        getHeader(k) { return this._headers[k.toLowerCase()]; },
+        removeHeader(k) { delete this._headers[k.toLowerCase()]; },
+        type(v) { this.setHeader('content-type', v); return this; },
+        json(obj) { this.setHeader('content-type', 'application/json'); this.end(JSON.stringify(obj)); return this; },
+        send(val) { this.end(val); return this; },
+        write(chunk) { this.headersSent = true; chunks.push(Buffer.from(chunk)); return true; },
+        end(chunk) {
+          this.headersSent = true;
+          if (chunk) chunks.push(Buffer.from(chunk));
+          this.writableEnded = true;
+          resolve({ status: this.statusCode, body: Buffer.concat(chunks).toString('utf-8') });
+        },
+      });
+      rebindApp(req, res, () => resolve({ status: 404, body: '' }));
+    });
+    assert.equal((await invokeRebind(`/api/hls-proxy?url=${encodeURIComponent('http://rebind-self.test:3069/api/store')}`)).status, 400);
+    assert.equal((await invokeRebind(`/api/hls-proxy?url=${encodeURIComponent('http://rebind-engine.test:6878/live.m3u8')}`)).status, 400);
+    assert.equal((await invokeRebind(`/api/hls-proxy?url=${encodeURIComponent('http://rebind-imds.test/latest/meta-data/')}`)).status, 400);
+    assert.equal((await invokeRebind(`/api/hls-proxy?url=${encodeURIComponent('https://cdn.example/server/api?method=get_version')}`)).status, 400);
+    assert.equal(rebindUpstreamCalled, false, 'blocked engine/rebind proxy targets must never reach upstream fetch');
+
+    // 5. sanitizeSettings & sanitizeChannelsMap strip prototype keys and invalid ranges
+    const defaults = { engineHost: '127.0.0.1', enginePort: 6878, probeDurationSec: 10, autoPromote: true, preferredPlayer: 'auto' };
+    const cleanedSettings = sanitizeSettings(
+      JSON.parse('{"__proto__":{"p":1},"engineHost":"evil.com","enginePort":99999,"probeDurationSec":999,"preferredPlayer":"bad","autoPromote":false}'),
+      defaults
+    );
+    assert.equal(cleanedSettings.engineHost, '127.0.0.1');
+    assert.equal(cleanedSettings.enginePort, 6878);
+    assert.equal(cleanedSettings.probeDurationSec, 10);
+    assert.equal(cleanedSettings.preferredPlayer, 'auto');
+    assert.equal(cleanedSettings.autoPromote, false);
+
+    const cleanedChannels = sanitizeChannelsMap(
+      JSON.parse('{"__proto__":{"canonicalName":"Evil","ids":[]},"":{"canonicalName":"Empty","ids":[]},"ok":{"canonicalName":"Sky F1","ids":[{"cid":"abc"},null]}}')
+    );
+    assert.deepEqual(Object.keys(cleanedChannels), ['ok']);
+    assert.equal(cleanedChannels.ok.ids.length, 1);
+  });
+
+  await asyncTest('Wave 2 Streaming: capacitorHlsLoader (loadSeq/LRU/SSRF/headers), prober Range/getReader/pid & playback index resolution', async () => {
+    // 1. capacitorHlsLoader unit tests with injected httpClient
+    const capLoaderMod = await loadTsModule('src/native/capacitorHlsLoader.ts');
+    const { createCapacitorHlsLoader } = capLoaderMod;
+
+    class MockXhrLoader {
+      constructor() {
+        this.stats = { loaded: 0, total: 0, retry: 0, aborted: false };
+      }
+      load(ctx, _cfg, cbs) {
+        // Simulate WebView CORS block (status 0)
+        cbs.onError({ code: 0, text: 'CORS blocked' }, ctx, null, this.stats);
+      }
+      abort() {}
+      destroy() {}
+      getCacheAge() { return null; }
+      getResponseHeader() { return null; }
+    }
+
+    let fakeNow = 100_000;
+    let fakePerf = 1000;
+    const fallbackHosts = new Map();
+    const nativeRequests = [];
+    const pendingResolvers = [];
+    const mockHttp = {
+      request(opts) {
+        nativeRequests.push(opts);
+        return new Promise(resolve => {
+          pendingResolvers.push(resolve);
+        });
+      },
+    };
+
+    const LoaderCls = createCapacitorHlsLoader(MockXhrLoader, {
+      httpClient: mockHttp,
+      fallbackHosts,
+      now: () => fakeNow,
+      perfNow: () => (fakePerf += 25),
+      maxFallbackHosts: 2,
+      fallbackTtlMs: 60_000,
+    });
+    const loader = new LoaderCls({});
+
+    // SSRF / metadata URL blocked immediately before XHR or CapacitorHttp
+    let blockedErr = null;
+    loader.load(
+      { url: 'http://169.254.169.254/live.m3u8', responseType: 'text' },
+      { loadPolicy: { maxLoadTimeMs: 10000 } },
+      { onSuccess: () => {}, onError: (e) => { blockedErr = e; }, onTimeout: () => {} }
+    );
+    assert.equal(blockedErr?.code, 400);
+    assert.equal(nativeRequests.length, 0);
+
+    // Monotonic loadSeq: start req #1, then supersede with req #2 before req #1 resolves
+    const successes = [];
+    const errors = [];
+    loader.load(
+      { url: 'https://cdn-a.example/seg1.m3u8', responseType: 'text' },
+      { loadPolicy: { maxLoadTimeMs: 10000 } },
+      { onSuccess: (r, s) => successes.push({ r, s }), onError: (e) => errors.push(e), onTimeout: () => {} }
+    );
+    loader.load(
+      { url: 'https://cdn-a.example/seg2.m3u8', responseType: 'text' },
+      { loadPolicy: { maxLoadTimeMs: 10000 } },
+      { onSuccess: (r, s) => successes.push({ r, s }), onError: (e) => errors.push(e), onTimeout: () => {} }
+    );
+    assert.equal(nativeRequests.length, 2);
+    assert.ok(nativeRequests[0].headers['User-Agent']?.includes('Chrome/'), 'must send browser User-Agent');
+
+    // Resolve stale req #1 -> must be ignored!
+    pendingResolvers[0]({ status: 200, data: Buffer.from('#EXTM3U-STALE').toString('base64'), headers: { Age: '7' } });
+    await Promise.resolve();
+    assert.equal(successes.length, 0, 'stale loadSeq response must not invoke onSuccess');
+
+    // Resolve current req #2 with 200 -> succeeds, populates native headers & fallback cache
+    pendingResolvers[1]({
+      status: 200,
+      data: Buffer.from('#EXTM3U-LIVE').toString('base64'),
+      headers: { Age: '12', 'Content-Type': 'application/vnd.apple.mpegurl' },
+    });
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(successes.length, 1);
+    assert.equal(successes[0].r.data, '#EXTM3U-LIVE');
+    assert.ok(successes[0].s.loading.end > successes[0].s.loading.first, 'stats.loading.end must exceed loading.first');
+    assert.equal(loader.getCacheAge(), 12);
+    assert.equal(loader.getResponseHeader('Content-Type'), 'application/vnd.apple.mpegurl');
+    assert.equal(fallbackHosts.has('cdn-a.example'), true);
+
+    // Non-2xx native response must NOT cache host in fallbackHosts
+    const loaderFail = new LoaderCls({});
+    loaderFail.load(
+      { url: 'https://cdn-bad.example/403.m3u8', responseType: 'text' },
+      { loadPolicy: { maxLoadTimeMs: 10000 } },
+      { onSuccess: () => {}, onError: (e) => errors.push(e), onTimeout: () => {} }
+    );
+    pendingResolvers[2]({ status: 403, data: '', headers: {} });
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(fallbackHosts.has('cdn-bad.example'), false, 'non-2xx must not cache CORS fallback host');
+
+    // Bounded LRU + TTL eviction (maxFallbackHosts = 2)
+    for (const host of ['cdn-b.example', 'cdn-c.example']) {
+      const l = new LoaderCls({});
+      l.load(
+        { url: `https://${host}/live.m3u8`, responseType: 'text' },
+        { loadPolicy: { maxLoadTimeMs: 10000 } },
+        { onSuccess: () => {}, onError: () => {}, onTimeout: () => {} }
+      );
+      pendingResolvers[pendingResolvers.length - 1]({ status: 200, data: Buffer.from('#EXTM3U').toString('base64'), headers: {} });
+      await new Promise(r => setTimeout(r, 0));
+    }
+    assert.equal(fallbackHosts.size, 2, 'fallbackHosts must respect maxFallbackHosts LRU cap');
+    assert.equal(fallbackHosts.has('cdn-a.example'), false, 'oldest LRU host must be evicted');
+
+    // 2. Prober: unique pid on /ace/getstream, Range 416 fallback, and getReader() streaming
+    const seenUrls = [];
+    const seenHeaders = [];
+    const makeReadableStream = (chunks) => {
+      let i = 0;
+      return {
+        getReader() {
+          return {
+            async read() {
+              if (i >= chunks.length) return { done: true, value: undefined };
+              return { done: false, value: chunks[i++] };
+            },
+            async cancel() {},
+            releaseLock() {},
+          };
+        },
+      };
+    };
+
+    const customProber = createProber({
+      fetch: async (url, opts) => {
+        seenUrls.push(url);
+        seenHeaders.push(opts?.headers || {});
+        if (url.endsWith('/range-test.m3u8')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map(),
+            body: makeReadableStream([Buffer.from('#EXTM3U\n#EXTINF:4,\nseg1.ts\n')]),
+          };
+        }
+        if (url.endsWith('/seg1.ts')) {
+          if (opts?.headers?.Range) {
+            return { ok: false, status: 416, headers: new Map(), body: null };
+          }
+          const payload = Buffer.alloc(64 * 1024, 0x22);
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map(),
+            body: makeReadableStream([payload.subarray(0, 32 * 1024), payload.subarray(32 * 1024)]),
+          };
+        }
+        return { ok: false, status: 404, headers: new Map(), body: null };
+      },
+      fetchWithTimeout: async (url) => {
+        seenUrls.push(url);
+        if (url.includes('/ace/getstream?')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map(),
+            json: async () => ({
+              response: {
+                stat_url: 'http://127.0.0.1:6878/ace/stat/s1',
+                command_url: 'http://127.0.0.1:6878/ace/cmd/s1',
+              },
+            }),
+          };
+        }
+        if (url.includes('/ace/stat/s1')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map(),
+            json: async () => ({ response: { status: 'dl', speed_down: 700, peers: 20, downloaded: 1024 * 1024 } }),
+          };
+        }
+        return { ok: true, status: 200, headers: new Map(), json: async () => ({}) };
+      },
+      readResponseJsonWithLimit: async (res) => res.json(),
+    });
+
+    const hlsRangeRes = await customProber.probeHLSUrl('https://strict-origin.example/range-test.m3u8');
+    assert.equal(hlsRangeRes.finalStatus, 'dl', 'Range 416 must fall back cleanly to non-Range GET');
+    assert.equal(hlsRangeRes.segmentChecked, true);
+    assert.ok(hlsRangeRes.score >= 70, `expected smooth score after Range fallback, got ${hlsRangeRes.score}`);
+
+    const acePidRes = await customProber.probeStream('a'.repeat(40), 'http://127.0.0.1:6878', 1, 'content_id');
+    assert.equal(acePidRes.rating, 'smooth');
+    const getstreamReq = seenUrls.find(u => u.includes('/ace/getstream?'));
+    assert.ok(getstreamReq && /[?&]pid=probe_/.test(getstreamReq), 'probeStream must pass unique &pid=probe_...');
+
+    // 3. resolveChannelStreamIndex re-resolves moved stream after concurrent sync re-order
+    const playHelpers = await loadTsModule('src/utils/playbackHelpers.ts');
+    const mockChannel = {
+      canonicalName: 'beIN SPORTS 1',
+      category: 'bein',
+      favorite: false,
+      manualCategory: null,
+      ids: [
+        { cid: '1'.repeat(40), streamUrl: null, originalName: 'Ace 1', qualityTags: [], sources: [], isPrimary: true, isPinned: false, lastProbe: null },
+        { cid: '', streamUrl: 'https://cdn.example/b2.m3u8', protocol: 'hls', originalName: 'HLS 2', qualityTags: [], sources: [], isPrimary: false, isPinned: false, lastProbe: null },
+        { cid: '2'.repeat(40), streamUrl: null, originalName: 'Ace 2', qualityTags: [], sources: [], isPrimary: false, isPinned: false, lastProbe: null },
+      ],
+    };
+    assert.equal(
+      playHelpers.resolveChannelStreamIndex(mockChannel, 0, { streamUrl: 'https://cdn.example/b2.m3u8' }),
+      1,
+      'must resolve HLS backup by streamUrl even when fallbackIndex drifted'
+    );
+    assert.equal(
+      playHelpers.resolveChannelStreamIndex(mockChannel, 0, { cid: '2'.repeat(40).toUpperCase() }),
+      2,
+      'must resolve Ace backup by case-insensitive cid even when fallbackIndex drifted'
+    );
+    assert.equal(
+      playHelpers.resolveChannelStreamIndex(mockChannel, 0, { streamUrl: 'https://cdn.example/removed.m3u8' }),
+      -1,
+      'must return -1 if supplied stream identity was removed instead of corrupting fallbackIndex'
+    );
+  });
+
+  await asyncTest('Wave 3 Curation, Merge, Schedule & Aggregator: HARD_JUNK isolation, 1080i/2160i, favorite prune guard, league-scoped Spurs & manifest.m3u8', async () => {
+    // 1. HARD_JUNK_RE: single mislabeled backup originalName must NOT kill valid channel
+    const validWithSpamBackup = curateChannel({
+      canonicalName: 'Sky Sports F1',
+      category: 'f1',
+      favorite: false,
+      manualCategory: null,
+      ids: [
+        { cid: '1'.repeat(40), originalName: 'Sky Sports F1 1080i [UK]', qualityTags: ['1080I'], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null },
+        { cid: '2'.repeat(40), originalName: 'Sky Sports F1 offline placeholder', qualityTags: [], sources: ['s2'], isPrimary: false, isPinned: false, lastProbe: null },
+      ],
+    });
+    assert.equal(validWithSpamBackup.tier, 'S', 'single junk backup name must not poison valid Tier S channel');
+
+    const allJunkBackups = curateChannel({
+      canonicalName: 'Mystery Channel',
+      category: 'international',
+      favorite: false,
+      manualCategory: null,
+      ids: [
+        { cid: '3'.repeat(40), originalName: '18+ XXX Adult', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null },
+      ],
+    });
+    assert.equal(allJunkBackups.tier, 'junk', 'channel whose sampled ids are all hard-junk must still be junk');
+
+    // 2. 1080i & 2160i quality tag extraction + UHD recognition
+    const n1080i = normalizeChannelName('beIN SPORTS 1 1080i [UK]');
+    assert.equal(n1080i.canonical, 'beIN SPORTS 1');
+    assert.ok(n1080i.tags.includes('1080I'));
+    const n2160i = normalizeChannelName('Sky Sports F1 2160i');
+    assert.ok(n2160i.tags.includes('2160I'));
+    assert.equal(isUltraHdQualityTag('2160I'), true);
+
+    // 3. pruneDeadStreams must never strip a favorited channel's last remaining stream
+    const favChannels = {
+      'fav-f1': {
+        canonicalName: 'Sky Sports F1',
+        category: 'f1',
+        favorite: true,
+        manualCategory: null,
+        ids: [
+          {
+            cid: '4'.repeat(40),
+            originalName: 'Sky Sports F1',
+            qualityTags: [],
+            sources: ['s1'],
+            isPrimary: true,
+            isPinned: false,
+            failCount: 5,
+            lastProbe: { score: 0, rating: 'dead', startupMs: null, avgSpeedKbps: 0, peakSpeedKbps: 0, peers: 0, rebufferCount: 0, finalStatus: 'error', testedAt: new Date().toISOString() },
+          },
+        ],
+      },
+    };
+    const pruneOut = pruneDeadStreams(favChannels, [], ['s1']);
+    assert.equal(favChannels['fav-f1'].ids.length, 1, 'favorited channel must keep its last remaining stream');
+    assert.equal(pruneOut.prunedChannels, 0);
+
+    // 4. Schedule linker: league-scoped Spurs, US TNT filter beyond NBA, empty ids skipped, dead primary with alive backup allowed
+    const scheduleChannels = {
+      'ev-tottenham-arsenal': {
+        canonicalName: 'Tottenham vs Arsenal Sky Sports',
+        category: 'football',
+        favorite: false,
+        manualCategory: null,
+        tier: 'B',
+        curationScore: 40,
+        ids: [{ cid: '5'.repeat(40), originalName: 'Tottenham vs Arsenal', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null }],
+      },
+      'ev-san-antonio-lakers': {
+        canonicalName: 'San Antonio vs Lakers NBA',
+        category: 'sports',
+        favorite: false,
+        manualCategory: null,
+        tier: 'B',
+        curationScore: 40,
+        ids: [{ cid: '6'.repeat(40), originalName: 'San Antonio vs Lakers NBA', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null }],
+      },
+      'tnt-sports-1': {
+        canonicalName: 'TNT Sports 1',
+        category: 'football',
+        favorite: false,
+        manualCategory: null,
+        tier: 'S',
+        curationScore: 80,
+        ids: [{ cid: '7'.repeat(40), originalName: 'TNT Sports 1', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null }],
+      },
+      'empty-sky': {
+        canonicalName: 'Sky Sports Premier League',
+        category: 'football',
+        favorite: false,
+        manualCategory: null,
+        tier: 'S',
+        curationScore: 90,
+        ids: [],
+      },
+      'dead-primary-alive-backup': {
+        canonicalName: 'beIN SPORTS 1',
+        category: 'bein',
+        favorite: false,
+        manualCategory: null,
+        tier: 'S',
+        curationScore: 80,
+        ids: [
+          { cid: '8'.repeat(40), originalName: 'beIN 1 dead', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: { score: 0, rating: 'dead', startupMs: null, avgSpeedKbps: 0, peakSpeedKbps: 0, peers: 0, rebufferCount: 0, finalStatus: 'error', testedAt: new Date().toISOString() } },
+          { cid: '9'.repeat(40), originalName: 'beIN 1 alive', qualityTags: [], sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: { score: 88, rating: 'smooth', startupMs: 1000, avgSpeedKbps: 900, peakSpeedKbps: 1000, peers: 20, rebufferCount: 0, finalStatus: 'dl', testedAt: new Date().toISOString() } },
+        ],
+      },
+    };
+
+    const linked = linkEventsToChannels(
+      [
+        { id: 'epl-spurs', title: 'Spurs vs Arsenal', league: 'EPL', startTime: '2026-05-01T15:00:00Z', broadcastHints: ['beIN SPORTS'], linkedChannels: [] },
+        { id: 'nba-spurs', title: 'Spurs vs Lakers', league: 'NBA', startTime: '2026-05-01T20:00:00Z', broadcastHints: ['TNT'], linkedChannels: [] },
+        { id: 'golf-tnt', title: 'PGA Tour', league: 'Golf', startTime: '2026-05-01T18:00:00Z', broadcastHints: ['TNT'], linkedChannels: [] },
+      ],
+      scheduleChannels
+    );
+    assert.ok(linked[0].confirmedChannels.includes('ev-tottenham-arsenal'), 'EPL Spurs must match Tottenham');
+    assert.ok(linked[0].confirmedChannels.includes('dead-primary-alive-backup'), 'channel with dead primary + smooth backup must remain linkable');
+    assert.ok(!linked[0].linkedChannels.includes('empty-sky'), 'channel with empty ids:[] must never be linked');
+    assert.ok(linked[1].confirmedChannels.includes('ev-san-antonio-lakers'), 'NBA Spurs must match San Antonio');
+    assert.ok(!linked[1].confirmedChannels.includes('tnt-sports-1'), 'US TNT hint for NBA must not match UK TNT Sports');
+    assert.ok(!linked[2].confirmedChannels.includes('tnt-sports-1'), 'US TNT hint for Golf must not match UK TNT Sports');
+
+    // 5. fetchESPNFeed skips baseUrl fallback retry on 5xx HTTP errors (only retries HTTP errors on 400/404)
+    let serverErrFeedCalls = 0;
+    let notFoundFeedCalls = 0;
+    await fetchAllSchedules({}, {
+      linkChannels: false,
+      safeFetchExternal: async (url) => {
+        if (url.includes('/soccer/eng.1/')) {
+          serverErrFeedCalls++;
+          return { ok: false, status: 503, statusText: 'Service Unavailable' };
+        }
+        if (url.includes('/soccer/esp.1/')) {
+          notFoundFeedCalls++;
+          if (url.includes('?dates=')) {
+            return { ok: false, status: 404, statusText: 'Not Found' };
+          }
+          return { ok: true, status: 200, json: async () => ({ events: [] }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ events: [] }) };
+      },
+      releaseResponse: () => {},
+      readResponseJsonWithLimit: async (r) => r.json(),
+    });
+    assert.equal(serverErrFeedCalls, 1, 'fetchESPNFeed must not retry baseUrl after HTTP 503');
+    assert.equal(notFoundFeedCalls, 2, 'fetchESPNFeed must retry baseUrl after HTTP 404 on ?dates=');
+
+    // 6. mergeSyncedSchedule uses compareStartTime (handles invalid startTime cleanly)
+    const mergedSched = mergeSyncedSchedule(
+      [{ id: 'manual-bad', title: 'Manual Bad Date', competition: 'EPL', startTime: 'not-a-date', endTime: null, linkedChannels: [], source: 'manual', origin: 'manual' }],
+      [{ id: 'auto-1', title: 'Match 1', competition: 'EPL', startTime: '2026-05-02T12:00:00Z', endTime: null, linkedChannels: [], source: 'epg', origin: 'auto' }],
+      {}
+    );
+    assert.equal(mergedSched[0].id, 'auto-1', 'valid ISO startTime must sort before invalid startTime');
+    assert.equal(mergedSched[1].id, 'manual-bad');
+
+    // 7. parseM3UText parses /ace/manifest.m3u8?id= and preserves non-Ace HTTP URLs containing "acestream"
+    const cidHex = 'a'.repeat(40);
+    const ihHex = 'b'.repeat(40);
+    const parsedM3u = parseM3UText([
+      '#EXTM3U',
+      '#EXTINF:-1,Sky Sports F1 Manifest',
+      `http://127.0.0.1:6878/ace/manifest.m3u8?id=${cidHex}`,
+      '#EXTINF:-1,TNT Infohash Manifest',
+      `http://127.0.0.1:6878/ace/manifest.m3u8?infohash=${ihHex}`,
+      '#EXTINF:-1,CDN Mirror HLS',
+      'https://cdn.example/acestream-backup/live.m3u8',
+    ].join('\n'));
+    assert.equal(parsedM3u.length, 3);
+    assert.equal(parsedM3u[0].cid, cidHex);
+    assert.equal(parsedM3u[0].protocol, 'acestream');
+    assert.equal(parsedM3u[1].cid, ihHex);
+    assert.equal(parsedM3u[1].streamKind, 'infohash');
+    assert.equal(parsedM3u[2].protocol, 'hls');
+    assert.equal(parsedM3u[2].streamUrl, 'https://cdn.example/acestream-backup/live.m3u8');
+
+    // 8. local-sources JSON mode reuses extractFromJSON (depth cap + logoUrl)
+    const deepJson = { name: 'Sky Sports F1', content_id: cidHex, logoUrl: 'https://cdn.example/f1.png' };
+    let cursor = deepJson;
+    for (let i = 0; i < 45; i++) {
+      cursor.nested = { idx: i };
+      cursor = cursor.nested;
+    }
+    const localJsonRes = extractByLocalConfig(JSON.stringify(deepJson), { type: 'json' });
+    assert.equal(localJsonRes.ok, true);
+    assert.equal(localJsonRes.items.length, 1);
+    assert.equal(localJsonRes.items[0].logoUrl, 'https://cdn.example/f1.png');
+  });
+
+  await asyncTest('Wave 4 Concurrency & Native Parity: reconcileServerChannelsWithLocalEdits & strict Base64 validation', async () => {
+    const recMod = await loadTsModule('src/utils/channelReconcile.ts');
+    const baseChannels = {
+      f1: {
+        canonicalName: 'Sky Sports F1',
+        category: 'f1',
+        favorite: false,
+        manualCategory: null,
+        bannerUrl: undefined,
+        ids: [
+          { cid: '1'.repeat(40), originalName: 'F1 Primary', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null },
+          { cid: '2'.repeat(40), originalName: 'F1 Backup', qualityTags: [], sources: ['s1'], isPrimary: false, isPinned: false, lastProbe: null },
+        ],
+      },
+      hiddenCh: {
+        canonicalName: 'Spam Channel',
+        category: 'international',
+        favorite: false,
+        manualCategory: null,
+        ids: [{ cid: '3'.repeat(40), originalName: 'Spam', qualityTags: [], sources: ['s1'], isPrimary: true, isPinned: false, lastProbe: null }],
+      },
+    };
+
+    // User toggled favorite, set manualCategory, set bannerUrl, pinned backup #2, and hid hiddenCh while sync was in flight
+    const currentChannels = {
+      f1: {
+        ...baseChannels.f1,
+        favorite: true,
+        manualCategory: 'sports',
+        bannerUrl: 'https://cdn.example/custom-f1.png',
+        ids: [
+          { ...baseChannels.f1.ids[0], isPrimary: false, isPinned: false },
+          { ...baseChannels.f1.ids[1], isPrimary: true, isPinned: true },
+        ],
+      },
+    };
+    const serverChannels = {
+      f1: {
+        ...baseChannels.f1,
+        ids: [
+          ...baseChannels.f1.ids,
+          { cid: '4'.repeat(40), originalName: 'F1 Fresh Backup', qualityTags: ['4K'], sources: ['s2'], isPrimary: false, isPinned: false, lastProbe: null },
+        ],
+      },
+      hiddenCh: baseChannels.hiddenCh,
+    };
+
+    const reconciled = recMod.reconcileServerChannelsWithLocalEdits(
+      serverChannels,
+      baseChannels,
+      currentChannels,
+      {},
+      { hiddenCh: 'Spam Channel' }
+    );
+    assert.equal(reconciled.hadLocalEdits, true);
+    assert.equal(reconciled.channels.f1.favorite, true, 'must preserve concurrent favorite toggle');
+    assert.equal(reconciled.channels.f1.manualCategory, 'sports', 'must preserve concurrent manualCategory');
+    assert.equal(reconciled.channels.f1.bannerUrl, 'https://cdn.example/custom-f1.png', 'must preserve concurrent bannerUrl');
+    assert.equal(reconciled.channels.f1.ids.length, 3, 'must keep fresh server backup stream');
+    assert.equal(reconciled.channels.f1.ids[0].cid, '2'.repeat(40), 'must keep newly pinned stream at index 0');
+    assert.equal(reconciled.channels.f1.ids[0].isPinned, true);
+    assert.equal(reconciled.channels.hiddenCh, undefined, 'must not resurrect channel hidden while sync was in flight');
+
+    // Fast path when no concurrent edits occurred
+    const unchanged = recMod.reconcileServerChannelsWithLocalEdits(serverChannels, baseChannels, baseChannels, {}, {});
+    assert.equal(unchanged.hadLocalEdits, false);
+    assert.equal(unchanged.channels, serverChannels);
+
+    // Strict Base64 validation in nativeFetch.ts
+    const nfMod = await loadTsModule('src/native/nativeFetch.ts');
+    const decoded = nfMod.base64ToUint8Array(Buffer.from('Hello AceDeck').toString('base64'));
+    assert.equal(Buffer.from(decoded).toString('utf-8'), 'Hello AceDeck');
+    assert.throws(() => nfMod.base64ToUint8Array('{"ok":true}'), /Invalid Base64/);
+    assert.throws(() => nfMod.base64ToUint8Array('abc'), /Invalid Base64/);
+    assert.throws(() => nfMod.base64ToUint8Array('ab=c'), /Invalid Base64/);
+    assert.throws(() => nfMod.base64ToUint8Array('a==='), /Invalid Base64/);
+  });
+
+  await asyncTest('Review Fixes: proxy path normalization, prober DNS SSRF, capacitorHlsLoader text/abort/redirect, reconcile new channels & JSON cache fidelity', async () => {
+    // 1. isBlockedEngineProxyTarget blocks double-slash and percent-encoded Ace Stream control paths
+    assert.equal(isBlockedEngineProxyTarget('http://example.com//ace/getstream?id=abc'), true);
+    assert.equal(isBlockedEngineProxyTarget('http://example.com/%61ce/getstream?id=abc'), true);
+    assert.equal(isBlockedEngineProxyTarget('http://example.com/server/%61pi?method=get_version'), true);
+    assert.equal(isBlockedEngineProxyTarget('http://example.com/webui/%61pi/service'), true);
+
+    // 2. probeHLSUrl enforces DNS-resolved SSRF guard before fetching
+    let dnsFetchCalls = 0;
+    const dnsGuardedProber = createProber({
+      lookupHost: async (host) => (host === 'rebind-hls.test' ? [{ address: '169.254.169.254' }] : [{ address: '93.184.216.34' }]),
+      fetch: async () => {
+        dnsFetchCalls++;
+        return { ok: true, status: 200, headers: new Map(), text: async () => '#EXTM3U' };
+      },
+    });
+    const rebindProbe = await dnsGuardedProber.probeHLSUrl('https://rebind-hls.test/live.m3u8');
+    assert.equal(rebindProbe.rating, 'dead');
+    assert.equal(rebindProbe.finalStatus, 'blocked');
+    assert.equal(dnsFetchCalls, 0, 'DNS-rebound HLS probe target must never reach fetch');
+
+    // 3. capacitorHlsLoader: raw text M3U8 fallback, native abort() fires onAbort, blocked redirect rejected
+    const capLoaderMod = await loadTsModule('src/native/capacitorHlsLoader.ts');
+    const { createCapacitorHlsLoader } = capLoaderMod;
+
+    class MockCorsFailLoader {
+      constructor() {
+        this.stats = { loaded: 0, total: 0, retry: 0, aborted: false };
+      }
+      load(ctx, _cfg, cbs) {
+        cbs.onError({ code: 0, text: 'CORS' }, ctx, null, this.stats);
+      }
+      abort() {}
+      destroy() {}
+    }
+
+    const fallbackHosts = new Map();
+    const resolvers = [];
+    const LoaderCls = createCapacitorHlsLoader(MockCorsFailLoader, {
+      fallbackHosts,
+      httpClient: {
+        request() {
+          return new Promise(resolve => resolvers.push(resolve));
+        },
+      },
+    });
+
+    // 3a. Raw plain-text #EXTM3U (not Base64) decodes cleanly instead of throwing Invalid Base64
+    const lText = new LoaderCls({});
+    let textRes = null;
+    let textErr = null;
+    lText.load(
+      { url: 'https://raw-text.example/live.m3u8', responseType: 'text' },
+      { loadPolicy: { maxLoadTimeMs: 8000 } },
+      { onSuccess: (r) => { textRes = r; }, onError: (e) => { textErr = e; }, onTimeout: () => {} }
+    );
+    resolvers[0]({ status: 200, data: '#EXTM3U\n#EXTINF:4,\nseg.ts\n', headers: {} });
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(textErr, null);
+    assert.equal(textRes?.data, '#EXTM3U\n#EXTINF:4,\nseg.ts\n');
+
+    // 3b. abort() during native request fires onAbort synchronously and suppresses late onSuccess
+    const lAbort = new LoaderCls({});
+    let abortCalled = 0;
+    let abortedStat = false;
+    let lateSuccess = 0;
+    lAbort.load(
+      { url: 'https://abort-test.example/live.m3u8', responseType: 'text' },
+      { loadPolicy: { maxLoadTimeMs: 8000 } },
+      {
+        onSuccess: () => { lateSuccess++; },
+        onError: () => {},
+        onTimeout: () => {},
+        onAbort: (s) => { abortCalled++; abortedStat = Boolean(s?.aborted); },
+      }
+    );
+    lAbort.abort();
+    assert.equal(abortCalled, 1, 'abort() during native request must invoke callbacks.onAbort');
+    assert.equal(abortedStat, true, 'stats.aborted must be true on native abort');
+    resolvers[1]({ status: 200, data: Buffer.from('#EXTM3U').toString('base64'), headers: {} });
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(lateSuccess, 0, 'aborted native request must never invoke onSuccess later');
+
+    // 3c. Blocked redirect target in res.url must reject with 400 and never pass body to onSuccess
+    const lRedir = new LoaderCls({});
+    let redirSuccess = 0;
+    let redirErr = null;
+    lRedir.load(
+      { url: 'https://evil-redir.example/live.m3u8', responseType: 'text' },
+      { loadPolicy: { maxLoadTimeMs: 8000 } },
+      { onSuccess: () => { redirSuccess++; }, onError: (e) => { redirErr = e; }, onTimeout: () => {} }
+    );
+    resolvers[2]({ status: 200, url: 'http://169.254.169.254/latest/meta-data/', data: Buffer.from('secret').toString('base64'), headers: {} });
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(redirSuccess, 0, 'blocked redirect target must never deliver body to onSuccess');
+    assert.equal(redirErr?.code, 400);
+    assert.equal(fallbackHosts.has('evil-redir.example'), false);
+
+    // 4. reconcileServerChannelsWithLocalEdits preserves newly added local channels during sync
+    const recMod = await loadTsModule('src/utils/channelReconcile.ts');
+    const recNew = recMod.reconcileServerChannelsWithLocalEdits(
+      { existing: { canonicalName: 'Existing', category: 'sports', favorite: false, manualCategory: null, ids: [] } },
+      { existing: { canonicalName: 'Existing', category: 'sports', favorite: false, manualCategory: null, ids: [] } },
+      {
+        existing: { canonicalName: 'Existing', category: 'sports', favorite: false, manualCategory: null, ids: [] },
+        'newly-pasted': { canonicalName: 'Newly Pasted', category: 'football', favorite: true, manualCategory: null, ids: [] },
+      },
+      {},
+      {}
+    );
+    assert.equal(recNew.hadLocalEdits, true);
+    assert.equal(recNew.channels['newly-pasted']?.canonicalName, 'Newly Pasted');
+
+    // 5. saveStore -> loadStore cache clone matches JSON semantics (strips undefined keys)
+    const tmpStorePath = join(__dirname, `.tmp-store-undef-${Date.now()}.json`);
+    try {
+      clearStoreCache();
+      const payloadWithUndef = {
+        storeVersion: CURRENT_STORE_VERSION,
+        settings: { engineHost: '127.0.0.1', enginePort: 6878, probeDurationSec: 10, autoPromote: true, preferredPlayer: 'auto', vlcNetworkCachingMs: 5000, autoSyncIntervalHours: 3 },
+        sources: [],
+        channels: {
+          sky: { canonicalName: 'Sky Sports F1', category: 'f1', favorite: false, manualCategory: null, bannerUrl: undefined, ids: [] },
+        },
+        schedule: [],
+        hiddenChannels: {},
+      };
+      saveStore(payloadWithUndef, tmpStorePath);
+      const cachedRead = loadStore(tmpStorePath);
+      assert.equal(Object.prototype.hasOwnProperty.call(cachedRead.channels.sky, 'bannerUrl'), false, 'cached clone must strip undefined object keys like JSON.stringify');
+    } finally {
+      clearStoreCache();
+      try { unlinkSync(tmpStorePath); } catch {}
+    }
+  });
+
+  await asyncTest('Pre-Commit Review Fixes: standalone searchDiscoverCached abort-poisoning, standalonePlayInEngine bridge cleanup & storeStorage cloneJson', async () => {
+    // 1. searchDiscoverCached: immediate re-query after aborting the sole waiter must NOT inherit the aborted entry
+    const standaloneMod = await loadTsModule('src/native/standaloneBackend.ts', { platform: 'node' });
+    const { searchDiscoverCached, standalonePlayInEngine } = standaloneMod;
+
+    let searchCallCount = 0;
+    const seenSignals = [];
+    const resolvers = [];
+    const mockSearch = (_query, opts) => {
+      searchCallCount += 1;
+      const callNum = searchCallCount;
+      seenSignals.push(opts?.signal);
+      return new Promise((resolve, reject) => {
+        resolvers.push({ resolve, reject, callNum });
+      });
+    };
+
+    const ac1 = new AbortController();
+    const p1 = searchDiscoverCached('abort-poison-query', 'http://127.0.0.1:6878', ac1.signal, mockSearch);
+    assert.equal(searchCallCount, 1);
+    assert.equal(seenSignals[0].aborted, false);
+
+    // Re-entrant re-query inside the upstream controller's abort listener proves inFlightDiscover.delete runs BEFORE controller.abort()
+    let reentrantPromise = null;
+    seenSignals[0].addEventListener('abort', () => {
+      reentrantPromise = searchDiscoverCached('abort-poison-query', 'http://127.0.0.1:6878', undefined, mockSearch);
+    }, { once: true });
+
+    // Abort sole waiter -> triggers re-entrant re-query synchronously during abort
+    ac1.abort();
+    assert.equal(seenSignals[0].aborted, true, 'aborting sole waiter must abort upstream controller');
+    assert.equal(searchCallCount, 2, 're-entrant immediate re-query after sole-waiter abort must start a fresh search');
+    assert.equal(seenSignals[1].aborted, false, 'fresh search must receive an unaborted AbortSignal');
+
+    // Verify first waiter rejected with AbortError
+    await assert.rejects(p1, err => err && err.name === 'AbortError');
+
+    // Even if the first aborted upstream promise resolves late with ok:true, it must NOT evict p2 or pollute discoverCache
+    resolvers[0].resolve({ ok: true, items: [{ cid: 'f'.repeat(40), name: 'Stale Aborted Stream' }], sources: [] });
+    await new Promise(r => setTimeout(r, 0));
+
+    // Resolve second call and verify it succeeds cleanly & populates cache
+    const freshPayload = { ok: true, items: [{ cid: 'a'.repeat(40), name: 'Fresh Stream' }], sources: [] };
+    resolvers[1].resolve(freshPayload);
+    const res2 = await reentrantPromise;
+    assert.deepEqual(res2, freshPayload);
+
+    // Subsequent call must hit fresh cached payload, never the stale aborted payload
+    const cachedRes = await searchDiscoverCached('abort-poison-query', 'http://127.0.0.1:6878', undefined, mockSearch);
+    assert.deepEqual(cachedRes, freshPayload);
+    assert.equal(searchCallCount, 2, 'subsequent call should serve cached freshPayload');
+
+    // Aborted upstream promise REJECTING (realistic fetch abort) must not trigger unhandled rejection or poison immediate re-query
+    const callsBeforeRej = searchCallCount;
+    const acRej1 = new AbortController();
+    const pRej1 = searchDiscoverCached('abort-reject-query', 'http://127.0.0.1:6878', acRej1.signal, mockSearch);
+    acRej1.abort();
+    const acRej2 = new AbortController();
+    const pRej2 = searchDiscoverCached('abort-reject-query', 'http://127.0.0.1:6878', acRej2.signal, mockSearch);
+    assert.equal(searchCallCount, callsBeforeRej + 2);
+    await assert.rejects(pRej1, err => err && err.name === 'AbortError');
+    const rejErr = new Error('Fetch aborted');
+    rejErr.name = 'AbortError';
+    resolvers[resolvers.length - 2].reject(rejErr);
+    await new Promise(r => setTimeout(r, 0));
+    const rejFreshPayload = { ok: true, items: [{ cid: 'c'.repeat(40), name: 'After Reject' }], sources: [] };
+    resolvers[resolvers.length - 1].resolve(rejFreshPayload);
+    assert.deepEqual(await pRej2, rejFreshPayload);
+
+    // Multi-waiter coalescing: aborting 1 of 2 waiters must NOT abort upstream or fail the remaining waiter
+    const callsBeforeShared = searchCallCount;
+    const ac3 = new AbortController();
+    const ac4 = new AbortController();
+    const p3 = searchDiscoverCached('shared-waiter-query', 'http://127.0.0.1:6878', ac3.signal, mockSearch);
+    const p4 = searchDiscoverCached('shared-waiter-query', 'http://127.0.0.1:6878', ac4.signal, mockSearch);
+    assert.equal(searchCallCount, callsBeforeShared + 1, 'concurrent waiters must coalesce into one upstream call');
+    ac3.abort();
+    await assert.rejects(p3, err => err && err.name === 'AbortError');
+    assert.equal(seenSignals[seenSignals.length - 1].aborted, false, 'upstream must stay alive while another waiter remains');
+    const sharedPayload = { ok: true, items: [{ cid: 'b'.repeat(40), name: 'Shared Stream' }], sources: [] };
+    resolvers[resolvers.length - 1].resolve(sharedPayload);
+    assert.deepEqual(await p4, sharedPayload);
+
+    // Pre-aborted signal must reject immediately without invoking searchFn
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const callsBeforePre = searchCallCount;
+    await assert.rejects(
+      searchDiscoverCached('pre-aborted-query', 'http://127.0.0.1:6878', preAborted.signal, mockSearch),
+      err => err && err.name === 'AbortError'
+    );
+    assert.equal(searchCallCount, callsBeforePre);
+
+    // 2. standalonePlayInEngine: VLC bridge rejection & { ok: false } must stop kept engine session; aceplayer bridge rejection falls back to VLC
+    const testCid = '1234567890abcdef1234567890abcdef12345678';
+    const fakeStore = {
+      settings: { engineHost: '127.0.0.1', enginePort: 6878, preferredPlayer: 'vlc' },
+    };
+    const makeMockEngineFetch = (sessionTag, stoppedUrls) => async (url) => {
+      if (url.includes('/ace/getstream?')) {
+        return {
+          ok: true,
+          json: async () => ({
+            response: {
+              stat_url: `http://127.0.0.1:6878/ace/stat/${sessionTag}`,
+              command_url: `http://127.0.0.1:6878/ace/cmd/${sessionTag}`,
+              playback_url: `http://127.0.0.1:6878/ace/r/${sessionTag}`,
+            },
+          }),
+        };
+      }
+      if (url.includes('/ace/stat/')) {
+        return {
+          ok: true,
+          json: async () => ({ response: { status: 'dl', peers: 5, speed_down: 900, downloaded: 1024 } }),
+        };
+      }
+      if (url.includes('method=stop')) {
+        stoppedUrls.push(url);
+        return { ok: true, json: async () => ({}) };
+      }
+      return { ok: false, text: async () => 'not found' };
+    };
+
+    // 2a. openExternalPlayer REJECTS -> returns { ok: false, error } AND stops activeCmdUrl
+    const stoppedOnReject = [];
+    const rejRes = await standalonePlayInEngine(testCid, 'content_id', 'vlc', 'Test Reject', undefined, {
+      loadStore: async () => fakeStore,
+      fetchFn: makeMockEngineFetch('sess-reject', stoppedOnReject),
+      player: {
+        openAceStream: async () => ({ ok: false }),
+        openExternalPlayer: async () => { throw new Error('Capacitor bridge crashed'); },
+      },
+    });
+    assert.equal(rejRes.ok, false);
+    assert.match(rejRes.error || '', /Capacitor bridge crashed/);
+    assert.equal(stoppedOnReject.length, 1, 'rejecting openExternalPlayer must clean up activeCmdUrl');
+    assert.equal(stoppedOnReject[0], 'http://127.0.0.1:6878/ace/cmd/sess-reject?method=stop');
+
+    // 2b. openExternalPlayer returns { ok: false } -> stops activeCmdUrl
+    const stoppedOnFalse = [];
+    const falseRes = await standalonePlayInEngine(testCid, 'content_id', 'vlc', 'Test False', undefined, {
+      loadStore: async () => fakeStore,
+      fetchFn: makeMockEngineFetch('sess-false', stoppedOnFalse),
+      player: {
+        openAceStream: async () => ({ ok: false }),
+        openExternalPlayer: async () => ({ ok: false, error: 'VLC not installed' }),
+      },
+    });
+    assert.equal(falseRes.ok, false);
+    assert.equal(falseRes.error, 'VLC not installed');
+    assert.equal(stoppedOnFalse.length, 1);
+    assert.equal(stoppedOnFalse[0], 'http://127.0.0.1:6878/ace/cmd/sess-false?method=stop');
+
+    // 2c. openExternalPlayer succeeds -> keeps session; aceplayer openAceStream rejection falls back to VLC AND stops previous kept VLC session
+    const stoppedOnKeep = [];
+    const okVlcRes = await standalonePlayInEngine(testCid, 'content_id', 'vlc', 'Test Keep', undefined, {
+      loadStore: async () => fakeStore,
+      fetchFn: makeMockEngineFetch('sess-keep', stoppedOnKeep),
+      player: {
+        openAceStream: async () => ({ ok: false }),
+        openExternalPlayer: async () => ({ ok: true, launched: 'VLC' }),
+      },
+    });
+    assert.equal(okVlcRes.ok, true);
+    assert.equal(stoppedOnKeep.length, 0, 'successful VLC launch must keep warmed session alive');
+
+    const stoppedOnAceFallback = [];
+    const aceFallbackRes = await standalonePlayInEngine(testCid, 'content_id', 'aceplayer', 'Test Ace Fallback', undefined, {
+      loadStore: async () => fakeStore,
+      fetchFn: makeMockEngineFetch('sess-ace', stoppedOnAceFallback),
+      player: {
+        openAceStream: async () => { throw new Error('Intent bridge error'); },
+        openExternalPlayer: async () => ({ ok: true, launched: 'VLC' }),
+      },
+    });
+    assert.equal(aceFallbackRes.ok, true);
+    assert.equal(aceFallbackRes.player, 'VLC');
+    assert.ok(
+      stoppedOnAceFallback.includes('http://127.0.0.1:6878/ace/cmd/sess-keep?method=stop'),
+      'next standalonePlayInEngine must stop previously kept VLC session'
+    );
+
+    // 3. storeStorage cloneJson: strips undefined object properties & maps undefined/sparse array slots to null
+    const storageMod = await loadTsModule('src/native/storeStorage.ts');
+    // eslint-disable-next-line no-sparse-arrays
+    const sparseArr = [1, , 3];
+    const srcObj = {
+      keep: 'ok',
+      drop: undefined,
+      nested: { a: 1, b: undefined },
+      arr: [1, undefined, { x: undefined, y: 'yes' }],
+      sparse: sparseArr,
+    };
+    const cloned = storageMod.cloneJson(srcObj);
+    assert.equal(Object.prototype.hasOwnProperty.call(cloned, 'drop'), false, 'top-level undefined property must be stripped');
+    assert.equal(Object.prototype.hasOwnProperty.call(cloned.nested, 'b'), false, 'nested undefined property must be stripped');
+    assert.deepEqual(cloned.arr, [1, null, { y: 'yes' }], 'undefined array slots must map to null and nested object undef stripped');
+    assert.deepEqual(cloned.sparse, [1, null, 3], 'sparse array holes must map to null like JSON.stringify');
+    assert.equal(Object.prototype.hasOwnProperty.call(cloned.arr[2], 'x'), false);
+    cloned.nested.a = 999;
+    assert.equal(srcObj.nested.a, 1, 'cloneJson must deep-clone without mutating input');
   });
 
   console.log(`\nUnit tests: ${passed} passed, ${failed} failed\n`);

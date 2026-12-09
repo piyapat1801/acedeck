@@ -56,6 +56,10 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:mimeType="application/x-mpegURL" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="application/vnd.apple.mpegurl" />
+        </intent>
         <package android:name="org.acestream.node.web" />
         <package android:name="org.acestream.media" />
         <package android:name="org.acestream.node" />

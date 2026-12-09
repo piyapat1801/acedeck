@@ -16,7 +16,8 @@ export function useKeyboardShortcuts({
 }: UseKeyboardShortcutsParams) {
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      const tag = document.activeElement?.tagName;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const tag = activeEl?.tagName;
       if (
         e.key === '/' &&
         !e.ctrlKey &&
@@ -25,7 +26,8 @@ export function useKeyboardShortcuts({
         !anyOverlayOpen &&
         tag !== 'INPUT' &&
         tag !== 'TEXTAREA' &&
-        tag !== 'SELECT'
+        tag !== 'SELECT' &&
+        !activeEl?.isContentEditable
       ) {
         e.preventDefault();
         searchRef.current?.focus();

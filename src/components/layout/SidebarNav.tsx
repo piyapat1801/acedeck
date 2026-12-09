@@ -41,6 +41,11 @@ const CATEGORY_ICONS: Record<CategoryKey, React.FC<{ className?: string }>> = {
   international: Globe,
 };
 
+function isLoopbackEngineHost(host: string): boolean {
+  const h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
 export interface SidebarNavProps {
   collapsed: boolean;
   activeCategory: CategoryKey;
@@ -277,7 +282,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       <button
         type="button"
         onClick={() => {
-          if (!engine.online && isNativeAndroid()) {
+          if (!engine.online && isNativeAndroid() && isLoopbackEngineHost(settings.engineHost)) {
             void AceDeckPlayer.launchAceStreamApp()
               .then(res => {
                 if (!res.ok) {

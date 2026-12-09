@@ -20,12 +20,10 @@ import {
   Radar,
 } from 'lucide-react';
 import type { CategoryKey, Channel, ScheduleEvent, StreamID, Settings } from '@/types';
-import { CATEGORIES } from '@/types';
 import { getChannelCuration } from '@/utils/curator';
 import { isHLSStream, isInfohashStream } from '@/utils/m3u';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Input } from '@/components/ui/input';
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -34,9 +32,15 @@ import {
   DropdownMenuSeparator,
 } from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
+import { isNativeAndroid } from '@/native/platform';
 import { useStreamActions } from './useStreamActions';
 import { HealthBadge } from './HealthBadge';
 import { BackupStreamRow } from './BackupStreamRow';
+import {
+  CATEGORY_LABEL,
+  ChannelInlineEditors,
+  useChannelInlineEditors,
+} from './ChannelInlineEditors';
 
 export interface ChannelListRowProps {
   channelKey: string;
@@ -44,7 +48,7 @@ export interface ChannelListRowProps {
   settings: Settings;
   engineOnline: boolean;
   testingCid: string | null;
-  findingBackupsKey?: string | null;
+  isFindingBackups?: boolean;
   liveEvent?: ScheduleEvent;
   isLastPlayed?: boolean;
   onToggleFavorite: (key: string) => void;
@@ -72,14 +76,6 @@ export interface ChannelListRowProps {
   onPlayBackup?: (channelKey: string, cidIndex: number) => Promise<boolean | void> | void;
 }
 
-const ASSIGNABLE_CATEGORIES = CATEGORIES.filter(
-  c => c.key !== 'all' && c.key !== 'favorites'
-);
-
-const CATEGORY_LABEL: Record<string, string> = Object.fromEntries(
-  ASSIGNABLE_CATEGORIES.map(c => [c.key, c.label])
-);
-
 function sidKey(sid: StreamID): string {
   return isHLSStream(sid) ? (sid.streamUrl ?? 'hls-unknown') : (sid.cid || 'ace-unknown');
 }
@@ -98,7 +94,7 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
     settings,
     engineOnline,
     testingCid,
-    findingBackupsKey,
+    isFindingBackups = false,
     liveEvent,
     isLastPlayed = false,
     onToggleFavorite,
@@ -118,13 +114,16 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
   }: ChannelListRowProps) {
     const [expanded, setExpanded] = useState(false);
     const [imgError, setImgError] = useState(false);
-    const [editingBanner, setEditingBanner] = useState(false);
-    const [bannerDraft, setBannerDraft] = useState(channel.bannerUrl || channel.logoUrl || '');
-    const [bannerError, setBannerError] = useState('');
-    const [editingCategory, setEditingCategory] = useState(false);
-    const [categoryDraft, setCategoryDraft] = useState<string>(channel.manualCategory || '');
-    const [confirmingHide, setConfirmingHide] = useState(false);
     const [switchingBackup, setSwitchingBackup] = useState(false);
+
+    const inlineEditors = useChannelInlineEditors({
+      channelKey,
+      channel,
+      onUpdateBanner,
+      onSetManualCategory,
+      onHideChannel,
+      onNotify,
+    });
 
     const rawLogoSrc = channel.bannerUrl || channel.logoUrl || '';
     const activeLogoSrc = /^https?:\/\//i.test(rawLogoSrc) ? rawLogoSrc : '';
@@ -160,28 +159,9 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
     const probe = primary.lastProbe;
     const isDead = probe?.rating === 'dead';
     const canTest = isHLS || engineOnline;
+    const hasTestableStream = engineOnline || channel.ids.some(id => isHLSStream(id));
     const isTesting = testingCid === sidKey(primary);
     const effectiveCategory = channel.manualCategory || channel.category;
-
-    const saveBanner = () => {
-      const trimmed = bannerDraft.trim();
-      if (trimmed && !/^https?:\/\/\S+$/i.test(trimmed)) {
-        setBannerError('กรุณากรอก URL ที่ขึ้นต้นด้วย http:// หรือ https://');
-        return;
-      }
-      onUpdateBanner?.(channelKey, trimmed || undefined);
-      setBannerError('');
-      setEditingBanner(false);
-      onNotify?.(trimmed ? 'อัปเดตโลโก้ช่องแล้ว' : 'ลบโลโก้ช่องแล้ว', 'info');
-    };
-
-    const clearBanner = () => {
-      setBannerDraft('');
-      setBannerError('');
-      onUpdateBanner?.(channelKey, undefined);
-      setEditingBanner(false);
-      onNotify?.('ลบโลโก้ช่องแล้ว', 'info');
-    };
 
     const handleSwitchNextBackup = async () => {
       if (!onSwitchNextBackup || switchingBackup) return;
@@ -191,12 +171,6 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
       } finally {
         setSwitchingBackup(false);
       }
-    };
-
-    const saveCategory = () => {
-      const nextCat = categoryDraft ? (categoryDraft as CategoryKey) : null;
-      onSetManualCategory?.(channelKey, nextCat);
-      setEditingCategory(false);
     };
 
     return (
@@ -258,7 +232,7 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
                     <Pin className="h-2.5 w-2.5" /> ปักหมุด
                   </Badge>
                 )}
-                {findingBackupsKey === channelKey && (
+                {isFindingBackups && (
                   <Badge variant="secondary" className="text-[11px]">
                     <Loader2 className="h-3 w-3 animate-spin text-primary" />
                     <span>กำลังหาลิงก์สำรอง...</span>
@@ -317,7 +291,7 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
               size="sm"
               onClick={playStream}
               disabled={launching || switchingBackup}
-              className={cn('h-8 px-3', isDead && 'text-muted-foreground hover:text-foreground')}
+              className={cn('h-9 px-3 sm:h-8', isDead && 'text-muted-foreground hover:text-foreground')}
             >
               {launching ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -342,6 +316,7 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
               disabled={!canTest || isTesting}
               aria-label="ทดสอบความลื่นไหล"
               title="ทดสอบความลื่นไหล"
+              className="h-9 w-9 sm:h-8 sm:w-8"
             >
               <Activity className={cn('h-3.5 w-3.5', isTesting && 'animate-spin text-primary')} />
             </Button>
@@ -351,14 +326,14 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
               size="icon-sm"
               onClick={() => onToggleFavorite(channelKey)}
               aria-label={channel.favorite ? 'นำออกจากรายการโปรด' : 'เพิ่มในรายการโปรด'}
-              className={cn(channel.favorite && 'text-amber-400 hover:text-amber-300')}
+              className={cn('h-9 w-9 sm:h-8 sm:w-8', channel.favorite && 'text-amber-400 hover:text-amber-300')}
             >
               <Star className={cn('h-4 w-4', channel.favorite && 'fill-current')} />
             </Button>
 
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button variant="ghost" size="icon-sm" aria-label="ตัวเลือกเพิ่มเติม">
+                <Button variant="ghost" size="icon-sm" aria-label="ตัวเลือกเพิ่มเติม" className="h-9 w-9 sm:h-8 sm:w-8">
                   <MoreHorizontal className="h-4 w-4" />
                 </Button>
               </DropdownMenuTrigger>
@@ -377,7 +352,7 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
                   </DropdownMenuItem>
                 )}
                 {backups.length > 0 && onTestChannelBest && (
-                  <DropdownMenuItem onClick={() => onTestChannelBest(channelKey)} disabled={!canTest || isTesting}>
+                  <DropdownMenuItem onClick={() => onTestChannelBest(channelKey)} disabled={!hasTestableStream || isTesting}>
                     <Zap className="h-3.5 w-3.5 text-amber-400" />
                     <span>คัดลิงก์ที่ลื่นที่สุด</span>
                   </DropdownMenuItem>
@@ -385,20 +360,20 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
                 {onFindMoreBackups && (
                   <DropdownMenuItem
                     onClick={() => void onFindMoreBackups(channelKey)}
-                    disabled={Boolean(findingBackupsKey)}
+                    disabled={isFindingBackups}
                   >
-                    {findingBackupsKey === channelKey ? (
+                    {isFindingBackups ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
                     ) : (
                       <Radar className="h-3.5 w-3.5 text-blue-400" />
                     )}
-                    <span>{findingBackupsKey === channelKey ? 'กำลังหาลิงก์สำรอง...' : 'หาลิงก์สำรองเพิ่ม'}</span>
+                    <span>{isFindingBackups ? 'กำลังหาลิงก์สำรอง...' : 'หาลิงก์สำรองเพิ่ม'}</span>
                   </DropdownMenuItem>
                 )}
                 {(backups.length > 0 || onFindMoreBackups) && <DropdownMenuSeparator />}
                 <DropdownMenuItem onClick={downloadVlcPlaylist}>
                   <Tv className="h-3.5 w-3.5" />
-                  <span>ดาวน์โหลด .m3u (VLC)</span>
+                  <span>{isNativeAndroid() ? 'เปิดใน VLC' : 'ดาวน์โหลด .m3u (VLC)'}</span>
                 </DropdownMenuItem>
                 <DropdownMenuItem
                   onClick={() => {
@@ -418,28 +393,13 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
                 </DropdownMenuItem>
                 {(onUpdateBanner || onSetManualCategory) && <DropdownMenuSeparator />}
                 {onUpdateBanner && (
-                  <DropdownMenuItem
-                    onClick={() => {
-                      setEditingCategory(false);
-                      setConfirmingHide(false);
-                      setBannerDraft(channel.bannerUrl || channel.logoUrl || '');
-                      setBannerError('');
-                      setEditingBanner(true);
-                    }}
-                  >
+                  <DropdownMenuItem onClick={inlineEditors.openLogoEditor}>
                     <ImageIcon className="h-3.5 w-3.5" />
                     <span>แก้ไขโลโก้ช่อง</span>
                   </DropdownMenuItem>
                 )}
                 {onSetManualCategory && (
-                  <DropdownMenuItem
-                    onClick={() => {
-                      setEditingBanner(false);
-                      setConfirmingHide(false);
-                      setCategoryDraft(channel.manualCategory || '');
-                      setEditingCategory(true);
-                    }}
-                  >
+                  <DropdownMenuItem onClick={inlineEditors.openCategoryEditor}>
                     <FolderCog className="h-3.5 w-3.5" />
                     <span>เปลี่ยนหมวดหมู่</span>
                   </DropdownMenuItem>
@@ -448,11 +408,7 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
                   <>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem
-                      onClick={() => {
-                        setEditingBanner(false);
-                        setEditingCategory(false);
-                        setConfirmingHide(true);
-                      }}
+                      onClick={inlineEditors.requestHide}
                       className="text-red-400 focus:bg-red-500/10 focus:text-red-300"
                     >
                       <EyeOff className="h-3.5 w-3.5" />
@@ -465,105 +421,8 @@ export const ChannelListRow: React.NamedExoticComponent<ChannelListRowProps> = R
           </div>
         </div>
 
-        {/* Inline Editors & Hide Confirmation */}
-        {editingBanner && (
-          <div
-            className="space-y-2 border-t border-border bg-background/60 px-4 py-2.5"
-            onKeyDown={e => {
-              if (e.key === 'Escape') setEditingBanner(false);
-            }}
-          >
-            <div className="flex flex-wrap items-center gap-2">
-              <Input
-                className="h-8 min-w-[180px] flex-1 text-xs"
-                aria-label="URL โลโก้ช่อง"
-                placeholder="วาง URL โลโก้ (https://...)"
-                value={bannerDraft}
-                onChange={e => {
-                  setBannerDraft(e.target.value);
-                  if (bannerError) setBannerError('');
-                }}
-                onKeyDown={e => {
-                  if (e.key === 'Enter') saveBanner();
-                  if (e.key === 'Escape') setEditingBanner(false);
-                }}
-                autoFocus
-              />
-              <Button size="sm" onClick={saveBanner}>
-                บันทึก
-              </Button>
-              {channel.bannerUrl && (
-                <Button size="sm" variant="destructive" onClick={clearBanner}>
-                  ลบ
-                </Button>
-              )}
-              <Button size="sm" variant="ghost" onClick={() => setEditingBanner(false)}>
-                ยกเลิก
-              </Button>
-            </div>
-            {bannerError && <p className="text-xs text-red-400">{bannerError}</p>}
-          </div>
-        )}
-
-        {editingCategory && (
-          <div
-            className="border-t border-border bg-background/60 px-4 py-2.5"
-            onKeyDown={e => {
-              if (e.key === 'Escape') setEditingCategory(false);
-            }}
-          >
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                aria-label="เลือกหมวดหมู่ช่อง"
-                value={categoryDraft}
-                onChange={e => setCategoryDraft(e.target.value)}
-                className="h-8 min-w-[160px] flex-1 rounded-md border border-input bg-card px-2.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                autoFocus
-              >
-                <option value="">อัตโนมัติ ({CATEGORY_LABEL[channel.category] || channel.category})</option>
-                {ASSIGNABLE_CATEGORIES.map(cat => (
-                  <option key={cat.key} value={cat.key}>
-                    {cat.label}
-                  </option>
-                ))}
-              </select>
-              <Button size="sm" onClick={saveCategory}>
-                บันทึก
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => setEditingCategory(false)}>
-                ยกเลิก
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {confirmingHide && (
-          <div
-            className="flex flex-wrap items-center justify-between gap-2 border-t border-red-500/25 bg-red-500/10 px-4 py-2.5"
-            onKeyDown={e => {
-              if (e.key === 'Escape') setConfirmingHide(false);
-            }}
-          >
-            <p className="text-xs leading-relaxed text-red-200">
-              ซ่อนช่อง &ldquo;{channel.canonicalName}&rdquo; ถาวร? (กู้คืนได้ในตั้งค่า)
-            </p>
-            <div className="flex items-center gap-2">
-              <Button size="sm" variant="ghost" onClick={() => setConfirmingHide(false)} autoFocus>
-                ยกเลิก
-              </Button>
-              <Button
-                size="sm"
-                variant="destructive"
-                onClick={() => {
-                  setConfirmingHide(false);
-                  onHideChannel?.(channelKey);
-                }}
-              >
-                ยืนยันซ่อนช่อง
-              </Button>
-            </div>
-          </div>
-        )}
+        {/* Shared Inline Editors & Hide Confirmation */}
+        <ChannelInlineEditors channel={channel} compact state={inlineEditors} />
 
         {expanded && backups.length > 0 && (
           <div className="divide-y divide-border border-t border-border bg-background/40">

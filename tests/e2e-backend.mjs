@@ -1002,6 +1002,26 @@ async function testSecurityAndValidation() {
   });
   assert(metaProbe.status === 400, 'SSRF blocks cloud metadata URL in /api/probe with 400', `status=${metaProbe.status}`);
 
+  // 4d. Cross-site Sec-Fetch-Site without allowed Origin is blocked across /api/*
+  const crossSiteApi = await nodeFetch(`${BACKEND_URL}/api/store`, {
+    headers: { 'Sec-Fetch-Site': 'cross-site' },
+  });
+  assert(
+    crossSiteApi.status === 403,
+    'Security guard blocks Sec-Fetch-Site: cross-site on GET /api/store with 403',
+    `status=${crossSiteApi.status}`
+  );
+
+  // 4e. Out-of-range port in Origin header is rejected with 403
+  const badPortOrigin = await nodeFetch(`${BACKEND_URL}/api/presets`, {
+    headers: { Origin: 'http://localhost:70000' },
+  });
+  assert(
+    badPortOrigin.status === 403,
+    'Security guard rejects Origin with port > 65535 with 403',
+    `status=${badPortOrigin.status}`
+  );
+
   // 5. Localhost CORS origin allowed
   const okCors = await nodeFetch(`${BACKEND_URL}/api/presets`, {
     headers: { Origin: 'http://localhost:5173' },
@@ -2515,6 +2535,18 @@ async function testHlsProxyEndpoint() {
     selfProxyRes.status === 400 && mappedSelfRes.status === 400,
     'GET /api/hls-proxy blocks self-proxy to AceDeck own port (127.0.0.1 & IPv4-mapped IPv6) with HTTP 400',
     `self=${selfProxyRes.status}, mapped=${mappedSelfRes.status}`
+  );
+
+  const engineApiProxyRes = await nodeFetch(
+    `${BACKEND_URL}/api/hls-proxy?url=${encodeURIComponent(`${MOCK_SOURCE_URL}/server/api?method=get_version`)}`
+  );
+  const enginePortProxyRes = await nodeFetch(
+    `${BACKEND_URL}/api/hls-proxy?url=${encodeURIComponent(`http://127.0.0.1:${MOCK_ENGINE_PORT}/live.m3u8`)}`
+  );
+  assert(
+    engineApiProxyRes.status === 400 && enginePortProxyRes.status === 400,
+    'GET /api/hls-proxy blocks Ace Stream Engine control paths and configured engine host:port with HTTP 400',
+    `apiPath=${engineApiProxyRes.status}, enginePort=${enginePortProxyRes.status}`
   );
 }
 

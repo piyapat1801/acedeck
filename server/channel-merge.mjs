@@ -200,6 +200,15 @@ export function pruneDeadStreams(channels, extracted, succeededSourceIds) {
       }
     }
 
+    if (kept.length === 0 && ch.favorite) {
+      // Never leave a favorited channel with an empty ids array — retain its best remaining stream
+      const fallback = rankStreamIds(ch.ids)[0] || ch.ids[0];
+      if (fallback) {
+        kept.push(fallback);
+        prunedStreams = Math.max(0, prunedStreams - 1);
+      }
+    }
+
     if (kept.length === 0 && !ch.favorite) {
       delete channels[key];
       prunedChannels++;

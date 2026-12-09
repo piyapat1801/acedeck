@@ -29,8 +29,21 @@ const RECOMMENDED_ENGINE_TUNING = {
   port: 8621,
 };
 
-function delay(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+function abortableDelay(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) {
+      signal.addEventListener?.('abort', onAbort, { once: true });
+    }
+  });
 }
 
 function buildStopCommandUrl(cmdUrl) {
@@ -243,6 +256,12 @@ export function createEngineRouter(deps = {}) {
     const firstParam = streamKind === 'infohash' ? 'infohash' : 'id';
     const secondParam = firstParam === 'infohash' ? 'id' : 'infohash';
 
+    const clientAbort = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) clientAbort.abort();
+    };
+    res.on?.('close', onClose);
+
     try {
       // 1. Pre-flight: detect which parameter (`infohash` vs `id`) resolves AND verify active peers/download
       let workingParam = null;
@@ -252,12 +271,14 @@ export function createEngineRouter(deps = {}) {
       let resolvedContentId = null;
 
       for (const p of [firstParam, secondParam]) {
+        if (clientAbort.signal.aborted) break;
         let cmdUrl = null;
         try {
+          const preflightPid = `pf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
           // Real Ace Stream Engine 3.2.6 often takes 3.5-6s to resolve transport file from P2P network
           const checkRes = await fetchWithTimeout(
-            `${engineUrl}/ace/getstream?${p}=${cid}&format=json`,
-            { redirect: 'manual' },
+            `${engineUrl}/ace/getstream?${p}=${cid}&format=json&pid=${preflightPid}`,
+            { redirect: 'manual', signal: clientAbort.signal },
             8000
           );
           if (!checkRes.ok) {
@@ -280,8 +301,9 @@ export function createEngineRouter(deps = {}) {
             let firstPeerTick = null;
             let sawStatError = false;
             for (let tick = 0; tick < 8; tick++) {
+              if (clientAbort.signal.aborted) break;
               try {
-                const sRes = await fetchWithTimeout(statUrl, { redirect: 'manual' }, 2000);
+                const sRes = await fetchWithTimeout(statUrl, { redirect: 'manual', signal: clientAbort.signal }, 2000);
                 if (sRes.ok) {
                   const stat = await readResponseJsonWithLimit(sRes, MAX_ENGINE_JSON_BYTES).catch(() => null);
                   const statErr = typeof stat?.error === 'string'
@@ -318,9 +340,10 @@ export function createEngineRouter(deps = {}) {
                   releaseResponse(sRes);
                 }
               } catch {
+                if (clientAbort.signal.aborted) break;
                 // Ignore single poll error and retry briefly
               }
-              if (tick < 7) await delay(800);
+              if (tick < 7 && !clientAbort.signal.aborted) await abortableDelay(800, clientAbort.signal);
             }
 
             if (!preflightHealthy && !sawStatError && preflightPeers >= 2) {
@@ -329,11 +352,11 @@ export function createEngineRouter(deps = {}) {
           }
 
           // Resolve infohash -> content_id while torrent metadata is still hot in Engine memory
-          if (preflightHealthy && p === 'infohash') {
+          if (preflightHealthy && p === 'infohash' && !clientAbort.signal.aborted) {
             try {
               const gcRes = await fetchWithTimeout(
                 `${engineUrl}/server/api?api_version=3&method=get_content_id&infohash=${cid}`,
-                { redirect: 'manual' },
+                { redirect: 'manual', signal: clientAbort.signal },
                 3000
               );
               if (gcRes.ok) {
@@ -351,6 +374,7 @@ export function createEngineRouter(deps = {}) {
           }
           break;
         } catch {
+          if (clientAbort.signal.aborted) break;
           // Try next param
         } finally {
           if (cmdUrl) {
@@ -363,6 +387,8 @@ export function createEngineRouter(deps = {}) {
           }
         }
       }
+
+      if (clientAbort.signal.aborted || res.writableEnded) return;
 
       if (!workingParam) {
         return res.json({
@@ -396,7 +422,7 @@ export function createEngineRouter(deps = {}) {
           try {
             const gcRes = await fetchWithTimeout(
               `${engineUrl}/server/api?api_version=3&method=get_content_id&infohash=${cid}`,
-              { redirect: 'manual' },
+              { redirect: 'manual', signal: clientAbort.signal },
               3000
             );
             if (gcRes.ok) {
@@ -415,16 +441,20 @@ export function createEngineRouter(deps = {}) {
         }
       }
 
+      if (clientAbort.signal.aborted || res.writableEnded) return;
+
       const pRes = await fetchWithTimeout(
         `${engineUrl}/server/api?api_version=3&method=get_available_players&${openParam}=${openId}`,
-        { redirect: 'manual' },
+        { redirect: 'manual', signal: clientAbort.signal },
         4000
       );
       if (!pRes.ok) {
         releaseResponse(pRes);
+        if (clientAbort.signal.aborted || res.writableEnded) return;
         return res.json({ ok: false, error: `HTTP ${pRes.status}` });
       }
       const pData = await readResponseJsonWithLimit(pRes, MAX_ENGINE_JSON_BYTES);
+      if (clientAbort.signal.aborted || res.writableEnded) return;
       const players = Array.isArray(pData?.result?.players) ? pData.result.players : [];
       if (players.length === 0) return res.json({ ok: false, error: 'No players available' });
 
@@ -439,14 +469,16 @@ export function createEngineRouter(deps = {}) {
 
       const openRes = await fetchWithTimeout(
         `${engineUrl}/server/api?api_version=3&method=open_in_player&${openParam}=${openId}&player_id=${encodeURIComponent(player.id)}`,
-        { redirect: 'manual' },
+        { redirect: 'manual', signal: clientAbort.signal },
         10000
       );
       if (!openRes.ok) {
         releaseResponse(openRes);
+        if (clientAbort.signal.aborted || res.writableEnded) return;
         return res.json({ ok: false, error: `HTTP ${openRes.status}` });
       }
       const openData = await readResponseJsonWithLimit(openRes, MAX_ENGINE_JSON_BYTES).catch(() => ({}));
+      if (clientAbort.signal.aborted || res.writableEnded) return;
       if (openData?.error) return res.json({ ok: false, dead: true, error: openData.error });
 
       res.json({
@@ -459,7 +491,10 @@ export function createEngineRouter(deps = {}) {
         speedKbps: preflightSpeed,
       });
     } catch (err) {
+      if (clientAbort.signal.aborted || res.writableEnded || err?.name === 'AbortError') return;
       res.json({ ok: false, error: String(err?.message || err) });
+    } finally {
+      res.removeListener?.('close', onClose);
     }
   }));
 

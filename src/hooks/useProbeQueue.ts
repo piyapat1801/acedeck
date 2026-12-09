@@ -62,11 +62,13 @@ export function useProbeQueue({ storeRef, engineRef, dispatch, notify }: UseProb
   const [testQueue, setTestQueue] = useState<QueueItem[]>([]);
   const [testingIdx, setTestingIdx] = useState(-1);
   const [testingCid, setTestingCid] = useState<string | null>(null);
+  const [activeProbeKeys, setActiveProbeKeys] = useState<Set<string>>(() => new Set());
   const [batchNonce, setBatchNonce] = useState(0);
   const cancelRef = useRef(false);
   const batchAbortRef = useRef<AbortController | null>(null);
   const activeBatchKeyRef = useRef<string | null>(null);
   const activeSingleProbesRef = useRef<Map<string, number>>(new Map());
+  const activeSingleControllersRef = useRef<Set<AbortController>>(new Set());
   const mountedRef = useRef(true);
   const batchNonceRef = useRef(0);
   const testQueueRef = useRef<QueueItem[]>(testQueue);
@@ -81,20 +83,31 @@ export function useProbeQueue({ storeRef, engineRef, dispatch, notify }: UseProb
     promoted: 0,
   });
 
+  const syncActiveProbeKeys = useCallback(() => {
+    const next = new Set<string>(activeSingleProbesRef.current.keys());
+    if (activeBatchKeyRef.current) next.add(activeBatchKeyRef.current);
+    setActiveProbeKeys(next);
+  }, []);
+
   const restoreNextTestingCid = useCallback((finishedKey?: string) => {
+    syncActiveProbeKeys();
     setTestingCid(prev => {
       if (finishedKey !== undefined && prev !== finishedKey) return prev;
       const nextSingle = activeSingleProbesRef.current.keys().next().value;
       if (typeof nextSingle === 'string') return nextSingle;
       return activeBatchKeyRef.current;
     });
-  }, []);
+  }, [syncActiveProbeKeys]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       batchAbortRef.current?.abort();
+      for (const ctrl of activeSingleControllersRef.current) {
+        ctrl.abort();
+      }
+      activeSingleControllersRef.current.clear();
     };
   }, []);
 
@@ -171,15 +184,18 @@ export function useProbeQueue({ storeRef, engineRef, dispatch, notify }: UseProb
 
       const activeMap = activeSingleProbesRef.current;
       activeMap.set(probeKey, (activeMap.get(probeKey) || 0) + 1);
+      syncActiveProbeKeys();
       setTestingCid(probeKey);
+      const controller = new AbortController();
+      activeSingleControllersRef.current.add(controller);
       try {
         const payload =
           isHLS && effectiveStreamUrl
             ? ({ streamUrl: effectiveStreamUrl, protocol: 'hls' } as const)
             : ({ cid: cidOrKey, streamKind: opts?.streamKind || 'content_id' } as const);
 
-        const data = await probeStreamApi(payload);
-        if (!mountedRef.current) return;
+        const data = await probeStreamApi(payload, controller.signal);
+        if (!mountedRef.current || controller.signal.aborted) return;
         if (!data?.telemetry) {
           notify('ไม่ได้รับผลการทดสอบสตรีมจากเซิร์ฟเวอร์', 'error');
           return;
@@ -257,11 +273,21 @@ export function useProbeQueue({ storeRef, engineRef, dispatch, notify }: UseProb
           `ผลทดสอบ${chLabel}: ${ratingThai} (${data.telemetry.score} คะแนน)${promoted ? ' · เลื่อนเป็นลิงก์หลักแล้ว' : ''}`,
           'info'
         );
-      } catch {
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          (typeof err === 'object' &&
+            err !== null &&
+            'name' in err &&
+            (err as { name?: unknown }).name === 'AbortError')
+        ) {
+          return;
+        }
         if (mountedRef.current) {
           notify('ทดสอบสตรีมไม่สำเร็จ', 'error');
         }
       } finally {
+        activeSingleControllersRef.current.delete(controller);
         const remaining = (activeMap.get(probeKey) || 1) - 1;
         if (remaining <= 0) {
           activeMap.delete(probeKey);
@@ -273,7 +299,7 @@ export function useProbeQueue({ storeRef, engineRef, dispatch, notify }: UseProb
         }
       }
     },
-    [dispatch, maybeAutoPromote, notify, resolveStreamIndex, restoreNextTestingCid, storeRef]
+    [dispatch, maybeAutoPromote, notify, resolveStreamIndex, restoreNextTestingCid, storeRef, syncActiveProbeKeys]
   );
 
   /* ── Batch Test Queue ── */
@@ -411,6 +437,7 @@ export function useProbeQueue({ storeRef, engineRef, dispatch, notify }: UseProb
 
     const itemKey = isHLS ? (effectiveStreamUrl || item.cid) : item.cid;
     activeBatchKeyRef.current = itemKey;
+    syncActiveProbeKeys();
     setTestingCid(itemKey);
 
     const payload =
@@ -593,6 +620,7 @@ export function useProbeQueue({ storeRef, engineRef, dispatch, notify }: UseProb
     engineRef,
     notify,
     storeRef,
+    syncActiveProbeKeys,
   ]);
 
   const cancelBatch = useCallback(() => {
@@ -615,6 +643,7 @@ export function useProbeQueue({ storeRef, engineRef, dispatch, notify }: UseProb
     testQueue,
     testingIdx,
     testingCid,
+    activeProbeKeys,
     isTesting,
     testSingleId,
     testChannelBest,

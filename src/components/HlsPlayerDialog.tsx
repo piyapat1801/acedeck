@@ -1,4 +1,4 @@
-/* ── HlsPlayerDialog — Inline HLS Live Stream Player (Smoothed Buffer + Stall/Audio-Only Guard + Backup Switcher) ── */
+/* ── HlsPlayerDialog — Inline HLS Live Stream Player (Smoothed Buffer + Stall/Audio-Only Guard + Quality/Live-Edge + Backup Switcher) ── */
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import type HlsType from 'hls.js';
@@ -9,6 +9,8 @@ import {
   Download,
   ExternalLink,
   Loader2,
+  Play,
+  Radio,
   RotateCcw,
   SkipForward,
   Tv,
@@ -50,8 +52,13 @@ export interface HlsPlayerDialogProps {
   onDownloadM3U: (title: string, streamUrl: string) => void;
   onSwitchNextBackup?: (channelKey: string) => Promise<boolean | void> | void;
   onSelectBackup?: (channelKey: string, cidIndex: number) => Promise<boolean | void> | void;
-  onFatalError?: (channelKey: string, cidIndex: number) => Promise<boolean> | boolean;
-  onPlaybackHealthy?: (channelKey: string, cidIndex: number) => void;
+  onFatalError?: (channelKey: string, cidIndex: number, streamUrl?: string) => Promise<boolean> | boolean;
+  onPlaybackHealthy?: (channelKey: string, cidIndex: number, streamUrl?: string) => void;
+}
+
+interface QualityLevelOption {
+  index: number;
+  label: string;
 }
 
 type PlayerStatus = 'loading' | 'ready' | 'playing' | 'error';
@@ -63,9 +70,45 @@ const AUDIO_ONLY_ERROR = 'สตรีมนี้มีแต่เสียง
 const MAX_NETWORK_RECOVERIES = 2;
 const NETWORK_RECOVERY_WINDOW_MS = 25000;
 const HEALTHY_RESET_MS = 20000;
+const INITIAL_STARTUP_TIMEOUT_MS = 14000;
 const STALL_TIMEOUT_MS = 11000;
+const AUDIO_ONLY_GRACE_MS = 5000;
+const LIVE_BEHIND_THRESHOLD_SEC = 8;
 const MAX_MEDIA_RECOVERIES = 2;
 const FATAL_HTTP_CODES = new Set([401, 403, 410, 451]);
+
+function computeBufferAheadSec(video: HTMLVideoElement): number | null {
+  try {
+    const ranges = video.buffered;
+    if (!ranges || ranges.length === 0) return null;
+    const t = video.currentTime;
+    for (let i = 0; i < ranges.length; i++) {
+      const start = ranges.start(i);
+      const end = ranges.end(i);
+      if (t >= start - 0.5 && t <= end + 0.5) {
+        return Math.max(0, end - t);
+      }
+    }
+    const lastEnd = ranges.end(ranges.length - 1);
+    return lastEnd > t ? lastEnd - t : 0;
+  } catch {
+    return null;
+  }
+}
+
+function buildQualityOptions(hls: HlsType): QualityLevelOption[] {
+  const levels = hls.levels || [];
+  if (levels.length <= 1) return [];
+  return levels
+    .map((lvl, index) => {
+      const height = lvl.height && lvl.height > 0 ? `${lvl.height}p` : '';
+      const kbps = lvl.bitrate && lvl.bitrate > 0 ? `${Math.round(lvl.bitrate / 1000)}k` : '';
+      const label = height && kbps ? `${height} (${kbps})` : height || kbps || `L${index + 1}`;
+      return { index, label, height: lvl.height || 0, bitrate: lvl.bitrate || 0 };
+    })
+    .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate)
+    .map(({ index, label }) => ({ index, label }));
+}
 
 export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
   target,
@@ -84,6 +127,13 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
   const [switchingBackup, setSwitchingBackup] = useState(false);
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [qualityLevels, setQualityLevels] = useState<QualityLevelOption[]>([]);
+  const [selectedLevel, setSelectedLevel] = useState<number>(-1);
+  const [bufferAheadSec, setBufferAheadSec] = useState<number | null>(null);
+  const [liveBehindSec, setLiveBehindSec] = useState<number>(0);
+
+  const hlsInstanceRef = useRef<HlsType | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout>>();
   const networkRecoveryTimesRef = useRef<number[]>([]);
   const sawVideoTrackRef = useRef(false);
@@ -117,6 +167,11 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
     setStatus('loading');
     setResolution(null);
     setErrorMsg('');
+    setAutoplayBlocked(false);
+    setQualityLevels([]);
+    setSelectedLevel(-1);
+    setBufferAheadSec(null);
+    setLiveBehindSec(0);
   }, [streamUrl]);
 
   useEffect(() => {
@@ -124,6 +179,7 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
 
     const video = videoEl;
     let hls: HlsType | null = null;
+    let usingNativeHls = false;
     let mediaRecoveryCount = 0;
     let active = true;
     let failoverTriggered = false;
@@ -134,23 +190,39 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
     let lastErrorAt = 0;
     let consecutiveStallEvents = 0;
     let audioCheckTimer: ReturnType<typeof setTimeout> | undefined;
+    let startupWatchdogTimer: ReturnType<typeof setTimeout> | undefined;
     let stallWatchdogTimer: ReturnType<typeof setInterval> | undefined;
+    let telemetryTimer: ReturnType<typeof setInterval> | undefined;
 
     networkRecoveryTimesRef.current = [];
     sawVideoTrackRef.current = false;
     healthyReportedRef.current = false;
+    hlsInstanceRef.current = null;
     setStatus('loading');
     setResolution(null);
     setErrorMsg('');
+    setAutoplayBlocked(false);
+    setQualityLevels([]);
+    setSelectedLevel(-1);
+    setBufferAheadSec(null);
+    setLiveBehindSec(0);
 
     const clearWatchdogs = () => {
       if (audioCheckTimer) {
         clearTimeout(audioCheckTimer);
         audioCheckTimer = undefined;
       }
+      if (startupWatchdogTimer) {
+        clearTimeout(startupWatchdogTimer);
+        startupWatchdogTimer = undefined;
+      }
       if (stallWatchdogTimer) {
         clearInterval(stallWatchdogTimer);
         stallWatchdogTimer = undefined;
+      }
+      if (telemetryTimer) {
+        clearInterval(telemetryTimer);
+        telemetryTimer = undefined;
       }
     };
 
@@ -161,7 +233,11 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
       const curTarget = targetRef.current;
       if (curTarget?.channelKey && typeof curTarget.activeCidIndex === 'number') {
         healthyReportedRef.current = true;
-        onPlaybackHealthyRef.current?.(curTarget.channelKey, curTarget.activeCidIndex);
+        onPlaybackHealthyRef.current?.(
+          curTarget.channelKey,
+          curTarget.activeCidIndex,
+          curTarget.streamUrl
+        );
       }
     };
 
@@ -173,6 +249,23 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
       reportPlaybackHealthyIfVideo();
     };
 
+    const tryAutoPlay = () => {
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise
+          .then(() => {
+            if (active) setAutoplayBlocked(false);
+          })
+          .catch(() => {
+            if (!active) return;
+            if (video.paused) {
+              setAutoplayBlocked(true);
+              setStatus(prev => (prev === 'loading' ? 'ready' : prev));
+            }
+          });
+      }
+    };
+
     const triggerFatalFailover = async (customErrorMsg?: string) => {
       if (failoverTriggered || !active) return;
       failoverTriggered = true;
@@ -181,6 +274,7 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
       if (hls) {
         hls.destroy();
         hls = null;
+        hlsInstanceRef.current = null;
       }
 
       const curTarget = targetRef.current;
@@ -192,18 +286,20 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
         setStatus('loading');
         const switched = await onFatalErrorRef.current(
           curTarget.channelKey,
-          curTarget.activeCidIndex
+          curTarget.activeCidIndex,
+          curTarget.streamUrl
         );
         if (switched) return;
       }
 
       if (!active) return;
+      setAutoplayBlocked(false);
       setStatus('error');
       setErrorMsg(customErrorMsg || DEFAULT_PLAYBACK_ERROR);
     };
 
     const attemptNetworkRecovery = (): boolean => {
-      if (!hls || !active) return false;
+      if ((!hls && !usingNativeHls) || !active) return false;
       const now = Date.now();
       networkRecoveryTimesRef.current = networkRecoveryTimesRef.current.filter(
         ts => now - ts < NETWORK_RECOVERY_WINDOW_MS
@@ -213,8 +309,18 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
       }
       networkRecoveryTimesRef.current.push(now);
       lastErrorAt = now;
-      // Jump to live edge (-1) instead of retrying the same expired 404 segment repeatedly
-      hls.startLoad(-1);
+      if (hls) {
+        // Jump to live edge (-1) instead of retrying the same expired 404 segment repeatedly
+        hls.startLoad(-1);
+      } else if (usingNativeHls) {
+        try {
+          video.src = streamUrl;
+          video.load();
+          tryAutoPlay();
+        } catch {
+          return false;
+        }
+      }
       return true;
     };
 
@@ -225,7 +331,7 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
       lastProgressAt = Date.now();
 
       stallWatchdogTimer = setInterval(() => {
-        if (!active || !hls) return;
+        if (!active || (!hls && !usingNativeHls)) return;
         const now = Date.now();
         if (video.paused || video.ended) {
           lastObservedTime = video.currentTime;
@@ -253,6 +359,11 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
     const handlePlaying = () => {
       if (!active) return;
       hasPlayed = true;
+      if (startupWatchdogTimer) {
+        clearTimeout(startupWatchdogTimer);
+        startupWatchdogTimer = undefined;
+      }
+      setAutoplayBlocked(false);
       setStatus('playing');
       updateResolutionFromVideo();
       armWatchdogIfStarted();
@@ -270,7 +381,7 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
           ) {
             void triggerFatalFailover(AUDIO_ONLY_ERROR);
           }
-        }, 3000);
+        }, AUDIO_ONLY_GRACE_MS);
       }
     };
 
@@ -288,6 +399,7 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
       if (!active) return;
       updateResolutionFromVideo();
       if (!video.paused) {
+        setAutoplayBlocked(false);
         setStatus(prev => (prev === 'loading' || prev === 'ready' ? 'playing' : prev));
       } else {
         setStatus(prev => (prev === 'loading' ? 'ready' : prev));
@@ -305,14 +417,57 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
     video.addEventListener('loadedmetadata', updateResolutionFromVideo);
     video.addEventListener('resize', updateResolutionFromVideo);
 
+    // Initial startup watchdog: catches silent hangs where manifest/first segment never completes
+    startupWatchdogTimer = setTimeout(() => {
+      startupWatchdogTimer = undefined;
+      if (!active || hasPlayed || failoverTriggered) return;
+      if (video.paused && video.readyState >= 2) {
+        // Ready to play, only blocked by autoplay policy — do not mark as failed
+        setAutoplayBlocked(true);
+        setStatus('ready');
+        return;
+      }
+      if (!attemptNetworkRecovery()) {
+        void triggerFatalFailover();
+      } else {
+        // Give one final grace window after recovery before escalating to failover
+        startupWatchdogTimer = setTimeout(() => {
+          startupWatchdogTimer = undefined;
+          if (!active || hasPlayed || failoverTriggered) return;
+          if (video.paused && video.readyState >= 2) return;
+          void triggerFatalFailover();
+        }, STALL_TIMEOUT_MS);
+      }
+    }, INITIAL_STARTUP_TIMEOUT_MS);
+
+    // 1s buffer & live-edge telemetry sampler
+    telemetryTimer = setInterval(() => {
+      if (!active) return;
+      const ahead = computeBufferAheadSec(video);
+      setBufferAheadSec(ahead);
+      if (hls) {
+        const livePos = hls.liveSyncPosition;
+        if (typeof livePos === 'number' && Number.isFinite(livePos) && livePos > 0) {
+          setLiveBehindSec(Math.max(0, livePos - video.currentTime));
+        } else if (typeof hls.latency === 'number' && Number.isFinite(hls.latency)) {
+          setLiveBehindSec(Math.max(0, hls.latency));
+        } else {
+          setLiveBehindSec(0);
+        }
+      } else if (usingNativeHls && !Number.isFinite(video.duration) && video.seekable && video.seekable.length > 0) {
+        const liveEnd = video.seekable.end(video.seekable.length - 1);
+        setLiveBehindSec(Number.isFinite(liveEnd) ? Math.max(0, liveEnd - video.currentTime) : 0);
+      } else {
+        setLiveBehindSec(0);
+      }
+    }, 1000);
+
     const setupPlayer = async () => {
       try {
         const { default: Hls } = await import('hls.js');
         if (!active) return;
 
         if (Hls.isSupported()) {
-          // On native Android, wrap default XHR loader with CapacitorHttp fallback for CORS-blocked IPTV streams.
-          // On desktop web, route cross-origin HLS requests through AceDeck's local /api/hls-proxy to bypass CORS.
           let loader = Hls.DefaultConfig.loader;
           if (isNativeAndroid()) {
             const { createCapacitorHlsLoader } = await import('@/native/capacitorHlsLoader');
@@ -323,8 +478,6 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
             if (!active) return;
             loader = createWebProxyHlsLoader(Hls.DefaultConfig.loader);
           }
-          // Stability-tuned live buffering: liveSyncDurationCount=2 stays inside short CDN windows
-          // while lowLatencyMode=false + 30s maxBuffer prevents micro-stutters on public IPTV
           hls = new Hls({
             loader,
             enableWorker: true,
@@ -339,9 +492,10 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
             manifestLoadingMaxRetry: 2,
             levelLoadingMaxRetry: 2,
           });
+          hlsInstanceRef.current = hls;
 
           hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
-            if (!active) return;
+            if (!active || !hls) return;
 
             if (
               data.levels &&
@@ -358,13 +512,14 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
               return;
             }
 
-            const firstLevel = data.levels?.[hls?.currentLevel ?? 0] ?? data.levels?.[0];
+            setQualityLevels(buildQualityOptions(hls));
+            setSelectedLevel(hls.autoLevelEnabled ? -1 : hls.currentLevel);
+
+            const firstLevel = data.levels?.[hls.currentLevel >= 0 ? hls.currentLevel : 0] ?? data.levels?.[0];
             if (firstLevel?.height && firstLevel.height > 0) {
               setResolution(`${firstLevel.height}p`);
             }
-            video.play().catch(() => {
-              // Autoplay may be blocked by browser policy; user can start via native controls.
-            });
+            tryAutoPlay();
           });
 
           hls.on(Hls.Events.FRAG_PARSING_INIT_SEGMENT, (_event, data) => {
@@ -438,6 +593,9 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
               hls
             ) {
               mediaRecoveryCount += 1;
+              if (mediaRecoveryCount === 2) {
+                hls.swapAudioCodec();
+              }
               hls.recoverMediaError();
               return;
             }
@@ -448,12 +606,12 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
           hls.loadSource(streamUrl);
           hls.attachMedia(video);
         } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+          usingNativeHls = true;
           video.addEventListener('error', handleNativeError);
           video.src = streamUrl;
-          video.play().catch(() => {
-            // Autoplay may be blocked by browser policy.
-          });
+          tryAutoPlay();
         } else {
+          clearWatchdogs();
           setStatus('error');
           setErrorMsg(
             'เบราว์เซอร์นี้ไม่รองรับการเล่นสตรีม HLS โดยตรง กรุณาดาวน์โหลด .m3u เปิดใน VLC'
@@ -461,6 +619,7 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
         }
       } catch {
         if (!active) return;
+        clearWatchdogs();
         setStatus('error');
         setErrorMsg(DEFAULT_PLAYBACK_ERROR);
       }
@@ -482,6 +641,7 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
         hls.destroy();
         hls = null;
       }
+      hlsInstanceRef.current = null;
 
       try {
         video.pause();
@@ -539,7 +699,7 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
     }
   };
 
-  const handleSwitchNextBackup = async () => {
+  const handleSwitchNextBackup = useCallback(async () => {
     if (!onSwitchNextBackup || !target?.channelKey || switchingBackup) return;
     setSwitchingBackup(true);
     try {
@@ -547,9 +707,9 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
     } finally {
       setSwitchingBackup(false);
     }
-  };
+  }, [onSwitchNextBackup, switchingBackup, target?.channelKey]);
 
-  const handleSelectBackup = async (cidIndex: number) => {
+  const handleSelectBackup = useCallback(async (cidIndex: number) => {
     if (!onSelectBackup || !target?.channelKey || switchingBackup) return;
     setSwitchingBackup(true);
     try {
@@ -557,14 +717,102 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
     } finally {
       setSwitchingBackup(false);
     }
-  };
+  }, [onSelectBackup, switchingBackup, target?.channelKey]);
 
-  const handleRetry = () => {
+  const handleRetry = useCallback(() => {
     setStatus('loading');
     setResolution(null);
     setErrorMsg('');
+    setAutoplayBlocked(false);
     setRetryNonce(n => n + 1);
-  };
+  }, []);
+
+  const handleManualPlay = useCallback(() => {
+    if (!videoEl) return;
+    videoEl
+      .play()
+      .then(() => setAutoplayBlocked(false))
+      .catch(() => {});
+  }, [videoEl]);
+
+  const handleQualityChange = useCallback((nextLevel: number) => {
+    setSelectedLevel(nextLevel);
+    const hls = hlsInstanceRef.current;
+    if (hls) {
+      hls.currentLevel = nextLevel;
+    }
+  }, []);
+
+  const handleCatchUpLive = useCallback(() => {
+    if (!videoEl) return;
+    const hls = hlsInstanceRef.current;
+    if (
+      hls &&
+      typeof hls.liveSyncPosition === 'number' &&
+      Number.isFinite(hls.liveSyncPosition) &&
+      hls.liveSyncPosition > 0
+    ) {
+      videoEl.currentTime = hls.liveSyncPosition;
+      setLiveBehindSec(0);
+      return;
+    }
+    if (videoEl.buffered && videoEl.buffered.length > 0) {
+      const end = videoEl.buffered.end(videoEl.buffered.length - 1);
+      if (Number.isFinite(end) && end > 1) {
+        videoEl.currentTime = Math.max(0, end - 1);
+        setLiveBehindSec(0);
+      }
+    }
+  }, [videoEl]);
+
+  /* ── Player Keyboard Shortcuts (Space/k, m, f, n, r) ── */
+  useEffect(() => {
+    if (!target) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const el = e.target as HTMLElement | null;
+      const tag = el?.tagName?.toUpperCase() || '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      if ((key === ' ' || key === 'k') && videoEl && status !== 'error') {
+        if (key === ' ' && (tag === 'BUTTON' || tag === 'A')) return;
+        e.preventDefault();
+        if (videoEl.paused) {
+          videoEl.play().then(() => setAutoplayBlocked(false)).catch(() => {});
+        } else {
+          videoEl.pause();
+        }
+        return;
+      }
+      if (key === 'm' && videoEl && status !== 'error') {
+        e.preventDefault();
+        videoEl.muted = !videoEl.muted;
+        return;
+      }
+      if (key === 'f' && videoEl && status !== 'error') {
+        e.preventDefault();
+        if (document.fullscreenElement) {
+          document.exitFullscreen?.().catch(() => {});
+        } else {
+          videoEl.requestFullscreen?.().catch(() => {});
+        }
+        return;
+      }
+      if (key === 'n' && hasAlternateBackups && onSwitchNextBackup && target.channelKey) {
+        e.preventDefault();
+        void handleSwitchNextBackup();
+        return;
+      }
+      if (key === 'r') {
+        e.preventDefault();
+        handleRetry();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleRetry, handleSwitchNextBackup, hasAlternateBackups, onSwitchNextBackup, status, target, videoEl]);
 
   // Ensure activeCidIndex is always visible in the switcher strip even if index >= 8
   const indexedBackups = backups.map((opt, idx) => ({ opt, displayNum: idx + 1 }));
@@ -588,7 +836,7 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
               {target?.title || 'สตรีมสด HLS'}
             </DialogTitle>
 
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
               <Badge variant="outline" className="font-mono text-[11px]">
                 HLS
               </Badge>
@@ -615,6 +863,44 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
                 </Badge>
               )}
 
+              {status === 'playing' && bufferAheadSec !== null && (
+                <Badge
+                  variant="outline"
+                  className="hidden font-mono text-[11px] text-muted-foreground sm:inline-flex"
+                  title="บัฟเฟอร์วิดีโอที่โหลดล่วงหน้า"
+                >
+                  Buf {bufferAheadSec.toFixed(1)}s
+                </Badge>
+              )}
+
+              {status === 'playing' && liveBehindSec >= LIVE_BEHIND_THRESHOLD_SEC && (
+                <button
+                  type="button"
+                  onClick={handleCatchUpLive}
+                  className="inline-flex min-h-[26px] items-center gap-1 rounded border border-red-500/40 bg-red-500/15 px-2 py-0.5 text-[11px] font-medium text-red-200 transition-colors hover:bg-red-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  title={`ช้ากว่าเวลาสดประมาณ ${Math.round(liveBehindSec)} วินาที — คลิกเพื่อข้ามกลับไปสด`}
+                >
+                  <Radio className="h-3 w-3" />
+                  <span>กลับไปสด</span>
+                </button>
+              )}
+
+              {status !== 'error' && qualityLevels.length > 1 && (
+                <select
+                  aria-label="ความละเอียดวิดีโอ"
+                  value={selectedLevel}
+                  onChange={e => handleQualityChange(Number(e.target.value))}
+                  className="h-6 rounded border border-border bg-card px-1.5 font-mono text-[11px] text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <option value={-1}>Auto</option>
+                  {qualityLevels.map(lvl => (
+                    <option key={lvl.index} value={lvl.index}>
+                      {lvl.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+
               {status === 'error' && (
                 <Badge variant="dead" className="text-xs">
                   <span>เล่นไม่สำเร็จ</span>
@@ -627,67 +913,89 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
           </DialogDescription>
         </DialogHeader>
 
-        {/* Video Viewport */}
-        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-4">
-          {status === 'error' && target ? (
-            <div className="flex min-h-[220px] flex-col items-center justify-center gap-3 rounded-md border border-border bg-black/90 p-5 text-center">
-              <div className="flex h-10 w-10 items-center justify-center rounded-md border border-red-500/30 bg-red-500/10 text-red-400">
-                <AlertCircle className="h-5 w-5" />
+        {/* Persistent Video Viewport with Overlays (Loading / Autoplay-Blocked / Error Recovery) */}
+        <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-5 py-3.5">
+          <div className="relative min-h-[230px] overflow-hidden rounded-md border border-border bg-black">
+            <video
+              ref={attachVideoRef}
+              controls={status !== 'error'}
+              playsInline
+              autoPlay
+              className={cn(
+                status === 'error'
+                  ? 'pointer-events-none absolute inset-0 h-0 w-0 opacity-0'
+                  : 'aspect-video max-h-[50vh] w-full bg-black'
+              )}
+            />
+
+            {status === 'loading' && (
+              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/55 px-4 text-center">
+                <Loader2 className="h-6 w-6 animate-spin text-zinc-200" />
+                <span className="text-xs font-medium leading-normal text-zinc-200">
+                  กำลังเชื่อมต่อสตรีม...
+                </span>
               </div>
-              <p className="max-w-md text-sm font-medium leading-relaxed text-foreground">
-                {errorMsg || DEFAULT_PLAYBACK_ERROR}
-              </p>
-              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                {hasAlternateBackups && onSwitchNextBackup && target.channelKey && (
-                  <Button
-                    type="button"
-                    variant="contrast"
-                    size="sm"
-                    onClick={() => void handleSwitchNextBackup()}
-                    disabled={switchingBackup}
-                  >
-                    {switchingBackup ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <SkipForward className="h-3.5 w-3.5" />
-                    )}
-                    <span>{switchingBackup ? 'กำลังสลับ...' : 'สลับสำรองถัดไป'}</span>
-                  </Button>
-                )}
-                <Button type="button" variant="outline" size="sm" onClick={handleRetry}>
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  <span>ลองใหม่</span>
-                </Button>
+            )}
+
+            {autoplayBlocked && status !== 'error' && status !== 'loading' && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-black/60 px-4 text-center">
                 <Button
                   type="button"
+                  variant="contrast"
                   size="sm"
-                  onClick={() => onDownloadM3U(target.title, target.streamUrl)}
+                  onClick={handleManualPlay}
+                  className="min-h-[40px] gap-2 px-4"
                 >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>{isNativeAndroid() ? 'เปิดใน VLC' : 'ดาวน์โหลด .m3u เปิดใน VLC'}</span>
+                  <Play className="h-4 w-4 fill-current" />
+                  <span>แตะเพื่อเริ่มเล่น</span>
                 </Button>
+                <span className="text-xs text-zinc-300">
+                  เบราว์เซอร์บล็อกการเล่นอัตโนมัติ — กดปุ่มเพื่อเริ่มเล่นพร้อมเสียง
+                </span>
               </div>
-            </div>
-          ) : (
-            <div className="relative overflow-hidden rounded-md border border-border bg-black">
-              <video
-                ref={attachVideoRef}
-                controls
-                playsInline
-                autoPlay
-                className="aspect-video max-h-[55vh] w-full bg-black"
-              />
+            )}
 
-              {status === 'loading' && (
-                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/55 px-4 text-center">
-                  <Loader2 className="h-6 w-6 animate-spin text-zinc-200" />
-                  <span className="text-xs font-medium leading-normal text-zinc-200">
-                    กำลังเชื่อมต่อสตรีม...
-                  </span>
+            {status === 'error' && target && (
+              <div className="relative z-10 flex min-h-[230px] flex-col items-center justify-center gap-2.5 bg-black/95 p-4 text-center">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-red-500/30 bg-red-500/10 text-red-400">
+                  <AlertCircle className="h-5 w-5" />
                 </div>
-              )}
-            </div>
-          )}
+                <p className="max-w-md text-xs font-medium leading-relaxed text-foreground sm:text-sm">
+                  {errorMsg || DEFAULT_PLAYBACK_ERROR}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
+                  {hasAlternateBackups && onSwitchNextBackup && target.channelKey && (
+                    <Button
+                      type="button"
+                      variant="contrast"
+                      size="sm"
+                      onClick={() => void handleSwitchNextBackup()}
+                      disabled={switchingBackup}
+                    >
+                      {switchingBackup ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <SkipForward className="h-3.5 w-3.5" />
+                      )}
+                      <span>{switchingBackup ? 'กำลังสลับ...' : 'สลับสำรองถัดไป'}</span>
+                    </Button>
+                  )}
+                  <Button type="button" variant="outline" size="sm" onClick={handleRetry}>
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>ลองใหม่</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => onDownloadM3U(target.title, target.streamUrl)}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>{isNativeAndroid() ? 'เปิดใน VLC' : 'ดาวน์โหลด .m3u เปิดใน VLC'}</span>
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
 
           {/* Quick Backup Stream Switcher Strip (shown when channel has 2+ streams) */}
           {hasAlternateBackups && target?.channelKey && onSelectBackup && (
@@ -704,7 +1012,7 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
                     disabled={switchingBackup}
                     onClick={() => void handleSelectBackup(opt.cidIndex)}
                     className={cn(
-                      'inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50',
+                      'inline-flex min-h-[36px] items-center gap-1 rounded border px-2.5 py-1 font-mono text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-[28px] sm:px-2 sm:py-0.5',
                       isActive
                         ? 'border-primary/60 bg-primary/15 text-foreground'
                         : opt.rating === 'dead'
@@ -726,7 +1034,7 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
 
         {/* Footer: Stream URL + Utility Actions */}
         {target && (
-          <div className="flex shrink-0 flex-col gap-3 border-t border-border px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex shrink-0 flex-col gap-3 border-t border-border px-5 py-3 sm:flex-row sm:items-center sm:justify-between">
             <div
               className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground"
               title={target.streamUrl}
