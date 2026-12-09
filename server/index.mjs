@@ -10,6 +10,7 @@ import { engineRouter } from './routes/engine.mjs';
 import { sourcesRouter, startBackgroundAutoSync } from './routes/sources.mjs';
 import { scheduleRouter } from './routes/schedule.mjs';
 import { discoverRouter } from './routes/discover.mjs';
+import { hlsProxyRouter } from './routes/hls-proxy.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = parseInt(process.env.ACEDECK_PORT, 10) || 3069;
@@ -28,6 +29,7 @@ app.use(engineRouter);
 app.use(sourcesRouter);
 app.use(scheduleRouter);
 app.use(discoverRouter);
+app.use(hlsProxyRouter);
 
 // JSON 404 for unknown API endpoints
 app.use('/api', (_req, res) => {

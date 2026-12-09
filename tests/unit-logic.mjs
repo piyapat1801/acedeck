@@ -41,6 +41,11 @@ import { createSourcesRouter, evaluateBackgroundSyncDue } from '../server/routes
 import { createScheduleRouter } from '../server/routes/schedule.mjs';
 import { createEngineRouter } from '../server/routes/engine.mjs';
 import {
+  createHlsProxyRouter,
+  sanitizeProxyContentType,
+  isSelfProxyTarget,
+} from '../server/routes/hls-proxy.mjs';
+import {
   mergeExtracted,
   crossPollinateLogos,
   pruneDeadStreams,
@@ -61,6 +66,7 @@ import {
 import { buildEngineUrl, isAllowedEngineUrl, resolveEngineCallbackUrl } from '../server/validation.mjs';
 import { createFetchHelpers } from '../server/fetch-polyfill.mjs';
 import {
+  corsMiddleware,
   isAllowedHostHeader,
   originAndCsrfGuard,
   errorHandler,
@@ -3705,6 +3711,565 @@ http://127.0.0.1:6878/ace/getstream?infohash=${cid}
         }
       }
     );
+  });
+
+  // ── HLS CORS Proxy Route & Web Proxy HLS Loader Tests (In-Memory, No Sockets) ──
+  await asyncTest('HLS CORS Proxy Route: manifest/segment streaming, redirects, Range, XSS/SSRF/self-loop blocking & abort', async () => {
+    // 1. Pure helper checks
+    assert.equal(sanitizeProxyContentType('application/vnd.apple.mpegurl; charset=utf-8'), 'application/vnd.apple.mpegurl; charset=utf-8');
+    assert.equal(sanitizeProxyContentType('video/MP2T'), 'video/mp2t');
+    assert.equal(sanitizeProxyContentType('text/plain; charset=UTF-8'), 'text/plain; charset=UTF-8');
+    assert.equal(sanitizeProxyContentType('text/html; charset=utf-8'), 'application/octet-stream');
+    assert.equal(sanitizeProxyContentType('image/svg+xml'), 'application/octet-stream');
+    assert.equal(sanitizeProxyContentType('application/javascript'), 'application/octet-stream');
+    assert.equal(sanitizeProxyContentType(null), 'application/octet-stream');
+
+    const selfReq = { headers: { host: '127.0.0.1:3069' }, socket: { localPort: 3069 } };
+    assert.equal(isSelfProxyTarget('http://127.0.0.1:3069/api/store', selfReq), true);
+    assert.equal(isSelfProxyTarget('http://127.0.0.2:3069/api/store', selfReq), true);
+    assert.equal(isSelfProxyTarget('http://[::ffff:127.0.0.1]:3069/api/store', selfReq), true);
+    assert.equal(isSelfProxyTarget('http://[::ffff:7f00:1]:3069/api/hls-proxy?url=http://a.com', selfReq), true);
+    assert.equal(isSelfProxyTarget('http://foo.localhost:3069/api/store', selfReq), true);
+    assert.equal(isSelfProxyTarget('http://localhost:3069/api/presets', selfReq), true);
+    assert.equal(isSelfProxyTarget('http://[::1]:3069/api/store', selfReq), true);
+    assert.equal(isSelfProxyTarget('http://127.0.0.1:9999/api/hls-proxy?url=http://a.com', selfReq), true);
+    assert.equal(isSelfProxyTarget('http://127.0.0.2:9999/api/hls-proxy?url=http://a.com', selfReq), true);
+    assert.equal(isSelfProxyTarget('http://127.0.0.1:6878/ace/manifest.m3u8?id=abc', selfReq), false);
+    assert.equal(isSelfProxyTarget('http://127.0.0.1:13090/live.m3u8', selfReq), false);
+    assert.equal(isSelfProxyTarget('https://cdn.example.com/live/master.m3u8', selfReq), false);
+
+    const ipv6HostReq = { headers: { host: '[::1]:5173' }, socket: { localPort: 3069 } };
+    assert.equal(isSelfProxyTarget('http://127.0.0.1:5173/index.html', ipv6HostReq), true);
+    assert.equal(isSelfProxyTarget('http://127.0.0.1:3069/api/store', ipv6HostReq), true);
+    assert.equal(isSelfProxyTarget('http://127.0.0.1:6878/ace/manifest.m3u8', ipv6HostReq), false);
+
+    function invokeProxyApp(targetApp, path, extraHeaders = {}, onCreatedRes = null, method = 'GET') {
+      return new Promise((resolve) => {
+        const req = Readable.from([]);
+        req.method = method;
+        req.url = path;
+        req.headers = {
+          host: '127.0.0.1:3069',
+          ...extraHeaders,
+        };
+        req.connection = { remoteAddress: '127.0.0.1', localPort: 3069 };
+        req.socket = req.connection;
+
+        const emitter = new EventEmitter();
+        let statusCode = 200;
+        let settled = false;
+        const resHeaders = {};
+        const chunks = [];
+        const finish = (destroyed = false) => {
+          if (settled) return;
+          settled = true;
+          resolve({
+            status: statusCode,
+            headers: resHeaders,
+            body: Buffer.concat(chunks),
+            destroyed,
+          });
+        };
+
+        const res = {
+          headersSent: false,
+          writableEnded: false,
+          destroyed: false,
+          get statusCode() { return statusCode; },
+          set statusCode(v) { statusCode = v; },
+          setHeader(k, v) { resHeaders[k.toLowerCase()] = v; },
+          getHeader(k) { return resHeaders[k.toLowerCase()]; },
+          removeHeader(k) { delete resHeaders[k.toLowerCase()]; },
+          writeHead(code, hdrs) { statusCode = code; if (hdrs) Object.assign(resHeaders, hdrs); this.headersSent = true; },
+          write(chunk) {
+            this.headersSent = true;
+            chunks.push(Buffer.from(chunk));
+            return true;
+          },
+          end(chunk) {
+            if (chunk) chunks.push(Buffer.from(chunk));
+            this.headersSent = true;
+            this.writableEnded = true;
+            emitter.emit('close');
+            finish(false);
+          },
+          destroy() {
+            this.destroyed = true;
+            emitter.emit('close');
+            finish(true);
+          },
+          on(ev, fn) { emitter.on(ev, fn); },
+          once(ev, fn) { emitter.once(ev, fn); },
+          removeListener(ev, fn) { emitter.removeListener(ev, fn); },
+          emit(ev, ...args) { return emitter.emit(ev, ...args); },
+        };
+        if (onCreatedRes) onCreatedRes(res, resolve);
+        targetApp(req, res, (err) => {
+          statusCode = 500;
+          chunks.push(Buffer.from(String(err)));
+          finish(false);
+        });
+      });
+    }
+
+    const recordedRequests = [];
+    let releasedCount = 0;
+    let hangingAborted = false;
+    let webStreamAborted = false;
+
+    const makeHeaders = (entries) => {
+      const map = new Map(Object.entries(entries).map(([k, v]) => [k.toLowerCase(), String(v)]));
+      return { get: (k) => map.get(String(k).toLowerCase()) ?? null };
+    };
+
+    const mockFetchWithTimeout = async (url, options = {}) => {
+      recordedRequests.push({ url, headers: options.headers || {} });
+
+      if (url === 'https://origin.example/start.m3u8') {
+        return {
+          status: 302,
+          headers: makeHeaders({ location: 'https://edge.cdn.example/live/playlist.m3u8' }),
+          body: null,
+        };
+      }
+      if (url === 'https://edge.cdn.example/live/playlist.m3u8') {
+        const text = '#EXTM3U\n#EXT-X-TARGETDURATION:4\nseg0.ts\n';
+        return {
+          status: 200,
+          headers: makeHeaders({
+            'content-type': 'application/vnd.apple.mpegurl; charset=utf-8',
+            'content-encoding': 'gzip',
+            'content-length': '12', // must NOT be forwarded because content-encoding is set
+            age: '3',
+          }),
+          body: Readable.from([Buffer.from(text)]),
+        };
+      }
+      if (url === 'https://edge.cdn.example/live/seg0.ts') {
+        const range = options.headers?.Range || '';
+        if (range === 'bytes=0-3') {
+          return {
+            status: 206,
+            headers: makeHeaders({
+              'content-type': 'video/mp2t',
+              'content-range': 'bytes 0-3/10',
+              'accept-ranges': 'bytes',
+              'content-length': '4',
+            }),
+            body: Readable.from([Buffer.from([0x47, 0x40, 0x00, 0x10])]),
+          };
+        }
+        return {
+          status: 200,
+          headers: makeHeaders({ 'content-type': 'video/mp2t', 'content-length': '4' }),
+          body: Readable.from([Buffer.from([0x47, 0x40, 0x00, 0x10])]),
+        };
+      }
+      if (url === 'https://evil.example/xss.html') {
+        return {
+          status: 200,
+          headers: makeHeaders({ 'content-type': 'text/html; charset=utf-8' }),
+          body: Readable.from([Buffer.from('<script>alert(1)</script>')]),
+        };
+      }
+      if (url === 'https://evil.example/redir-ssrf') {
+        return {
+          status: 302,
+          headers: makeHeaders({ location: 'http://169.254.169.254/latest/meta-data/' }),
+          body: null,
+        };
+      }
+      if (url === 'https://evil.example/redir-self') {
+        return {
+          status: 302,
+          headers: makeHeaders({ location: 'http://127.0.0.1:3069/api/store' }),
+          body: null,
+        };
+      }
+      if (url === 'https://loop.example/a') {
+        return {
+          status: 302,
+          headers: makeHeaders({ location: 'https://loop.example/a' }),
+          body: null,
+        };
+      }
+      if (url === 'https://dead.example/403.m3u8') {
+        return {
+          status: 403,
+          headers: makeHeaders({ 'content-type': 'text/html' }),
+          body: Readable.from([Buffer.from('Forbidden HTML')]),
+        };
+      }
+      if (url === 'https://huge.example/header-too-big.ts') {
+        return {
+          status: 200,
+          headers: makeHeaders({ 'content-type': 'video/mp2t', 'content-length': '999999' }),
+          body: Readable.from([Buffer.alloc(32)]),
+        };
+      }
+      if (url === 'https://huge.example/stream-too-big.ts') {
+        return {
+          status: 200,
+          headers: makeHeaders({ 'content-type': 'video/mp2t' }),
+          body: Readable.from([Buffer.alloc(40), Buffer.alloc(40)]),
+        };
+      }
+      if (url === 'https://huge.example/web-stream-too-big.ts') {
+        let abortedOnOverflow = false;
+        options.signal?.addEventListener?.('abort', () => {
+          abortedOnOverflow = true;
+          webStreamAborted = true;
+        }, { once: true });
+        return {
+          status: 200,
+          headers: makeHeaders({ 'content-type': 'video/mp2t' }),
+          body: new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array(40));
+              if (!abortedOnOverflow) controller.enqueue(new Uint8Array(40));
+              controller.close();
+            },
+          }),
+        };
+      }
+      if (url === 'https://edge.cdn.example/live/bad-content-range.ts') {
+        return {
+          status: 206,
+          headers: makeHeaders({
+            'content-type': 'video/mp2t',
+            'content-range': 'bytes 0-3/ไทย',
+          }),
+          body: Readable.from([Buffer.from([0x47, 0x40, 0x00, 0x10])]),
+        };
+      }
+      if (url === 'https://edge.cdn.example/live/whitespace-redir') {
+        return {
+          status: 302,
+          headers: makeHeaders({ location: '   ' }),
+          body: null,
+        };
+      }
+      if (url === 'https://slow.example/hang.ts') {
+        return await new Promise((_resolve, reject) => {
+          options.signal?.addEventListener('abort', () => {
+            hangingAborted = true;
+            const e = new Error('Aborted');
+            e.name = 'AbortError';
+            reject(e);
+          }, { once: true });
+        });
+      }
+      if (url === 'https://edge.cdn.example/live/%E0%B8%8A%E0%B9%88%E0%B8%AD%E0%B8%873.m3u8') {
+        return {
+          status: 200,
+          headers: makeHeaders({ 'content-type': 'application/vnd.apple.mpegurl' }),
+          body: Readable.from([Buffer.from('#EXTM3U\nchunk.ts\n')]),
+        };
+      }
+      if (url === 'https://timeout.example/live.m3u8') {
+        const e = new Error('Timed out');
+        e.name = 'AbortError';
+        throw e;
+      }
+      throw new Error('ECONNREFUSED secret-internal-host:1234');
+    };
+
+    const proxyApp = express();
+    proxyApp.use(corsMiddleware);
+    proxyApp.use(originAndCsrfGuard);
+    proxyApp.use(
+      createHlsProxyRouter({
+        fetchWithTimeout: mockFetchWithTimeout,
+        releaseResponse: () => { releasedCount++; },
+        maxBytes: 64,
+        maxRedirects: 2,
+      })
+    );
+    proxyApp.use(errorHandler);
+
+    // 2. Reject missing/invalid/SSRF/self-loop/credentialed URLs with 400
+    for (const badUrl of [
+      '',
+      'ftp://example.com/live.m3u8',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://[::ffff:169.254.169.254]/a.m3u8',
+      'http://user:pass@cdn.example/live.m3u8',
+      'http://127.0.0.1:3069/api/store',
+      'http://127.0.0.2:3069/api/store',
+      'http://[::ffff:127.0.0.1]:3069/api/store',
+      'http://foo.localhost:3069/api/store',
+      'http://127.0.0.1:9999/api/hls-proxy?url=https://a.example/x.m3u8',
+      'http://127.0.0.2:9999/api/hls-proxy?url=https://a.example/x.m3u8',
+    ]) {
+      const r = await invokeProxyApp(proxyApp, `/api/hls-proxy?url=${encodeURIComponent(badUrl)}`);
+      assert.equal(r.status, 400, `must reject bad url "${badUrl}" with 400`);
+    }
+
+    // 2b. Full middleware pipeline: CORS preflight with Range allowed for localhost; evil Origin & Host rejected with 403
+    const preflightRes = await invokeProxyApp(
+      proxyApp,
+      `/api/hls-proxy?url=${encodeURIComponent('https://edge.cdn.example/live/seg0.ts')}`,
+      {
+        origin: 'http://localhost:5173',
+        'access-control-request-method': 'GET',
+        'access-control-request-headers': 'range',
+      },
+      null,
+      'OPTIONS'
+    );
+    assert.equal(preflightRes.status, 204, 'OPTIONS preflight from localhost must succeed with 204');
+    assert.equal(preflightRes.headers['access-control-allow-origin'], 'http://localhost:5173');
+
+    const evilOriginRes = await invokeProxyApp(
+      proxyApp,
+      `/api/hls-proxy?url=${encodeURIComponent('https://origin.example/start.m3u8')}`,
+      { origin: 'https://evil.example' }
+    );
+    assert.equal(evilOriginRes.status, 403, 'evil Origin must be blocked by originAndCsrfGuard');
+
+    const evilHostRes = await invokeProxyApp(
+      proxyApp,
+      `/api/hls-proxy?url=${encodeURIComponent('https://origin.example/start.m3u8')}`,
+      { host: 'evil.example' }
+    );
+    assert.equal(evilHostRes.status, 403, 'non-localhost Host must be blocked by originAndCsrfGuard');
+
+    // 3. Reject cross-site non-Origin subresource requests (Sec-Fetch-Site: cross-site without Origin)
+    const crossSiteRes = await invokeProxyApp(
+      proxyApp,
+      `/api/hls-proxy?url=${encodeURIComponent('https://origin.example/start.m3u8')}`,
+      { 'sec-fetch-site': 'cross-site' }
+    );
+    assert.equal(crossSiteRes.status, 403, 'cross-site non-Origin request must be blocked with 403');
+
+    // 4. Follow valid redirect, return X-AceDeck-Final-Url, omit compressed Content-Length, strip Origin/Referer
+    recordedRequests.length = 0;
+    const manifestRes = await invokeProxyApp(
+      proxyApp,
+      `/api/hls-proxy?url=${encodeURIComponent('https://origin.example/start.m3u8')}`,
+      { origin: 'http://localhost:5173', referer: 'http://localhost:5173/', cookie: 'secret=1' }
+    );
+    assert.equal(manifestRes.status, 200);
+    assert.equal(manifestRes.headers['x-acedeck-final-url'], 'https://edge.cdn.example/live/playlist.m3u8');
+    assert.equal(manifestRes.headers['x-content-type-options'], 'nosniff');
+    assert.equal(manifestRes.headers['content-security-policy'], "default-src 'none'; sandbox");
+    assert.equal(manifestRes.headers['cache-control'], 'no-store');
+    assert.equal(manifestRes.headers['content-length'], undefined, 'must omit Content-Length when upstream had Content-Encoding');
+    assert.equal(manifestRes.headers['age'], '3');
+    assert.ok(manifestRes.body.toString('utf-8').includes('seg0.ts'));
+    assert.equal(recordedRequests[0].headers.Origin, undefined);
+    assert.equal(recordedRequests[0].headers.Referer, undefined);
+    assert.equal(recordedRequests[0].headers.Cookie, undefined);
+
+    // 5. Forward valid Range header -> 206 Partial Content; strip invalid Range header
+    const rangeRes = await invokeProxyApp(
+      proxyApp,
+      `/api/hls-proxy?url=${encodeURIComponent('https://edge.cdn.example/live/seg0.ts')}`,
+      { range: 'bytes=0-3' }
+    );
+    assert.equal(rangeRes.status, 206);
+    assert.equal(rangeRes.headers['content-range'], 'bytes 0-3/10');
+    assert.equal(rangeRes.headers['accept-ranges'], 'bytes');
+    assert.deepEqual(Array.from(rangeRes.body), [0x47, 0x40, 0x00, 0x10]);
+
+    const badRangeRes = await invokeProxyApp(
+      proxyApp,
+      `/api/hls-proxy?url=${encodeURIComponent('https://edge.cdn.example/live/seg0.ts')}`,
+      { range: 'items=0-3\r\nX-Injected: 1' }
+    );
+    assert.equal(badRangeRes.status, 200, 'invalid Range header must be stripped');
+
+    recordedRequests.length = 0;
+    const emptyRangeRes = await invokeProxyApp(
+      proxyApp,
+      `/api/hls-proxy?url=${encodeURIComponent('https://edge.cdn.example/live/seg0.ts')}`,
+      { range: 'bytes=-' }
+    );
+    assert.equal(emptyRangeRes.status, 200);
+    assert.equal(recordedRequests[0].headers.Range, undefined, 'malformed bytes=- Range must be stripped');
+
+    // 5b. Invalid/non-ASCII upstream Content-Range is omitted cleanly (prevents ERR_INVALID_CHAR)
+    const badCrRes = await invokeProxyApp(
+      proxyApp,
+      `/api/hls-proxy?url=${encodeURIComponent('https://edge.cdn.example/live/bad-content-range.ts')}`
+    );
+    assert.equal(badCrRes.status, 206);
+    assert.equal(badCrRes.headers['content-range'], undefined, 'non-ASCII Content-Range must be omitted');
+
+    // 5c. Whitespace-only Location on 302 does not self-redirect loop
+    recordedRequests.length = 0;
+    const wsRedirRes = await invokeProxyApp(
+      proxyApp,
+      `/api/hls-proxy?url=${encodeURIComponent('https://edge.cdn.example/live/whitespace-redir')}`
+    );
+    assert.equal(wsRedirRes.status, 302);
+    assert.equal(recordedRequests.length, 1, 'whitespace-only Location must not loop redirects');
+
+    // 6. Downgrade text/html to application/octet-stream (prevents localhost reflected XSS)
+    const xssRes = await invokeProxyApp(proxyApp, `/api/hls-proxy?url=${encodeURIComponent('https://evil.example/xss.html')}`);
+    assert.equal(xssRes.status, 200);
+    assert.equal(xssRes.headers['content-type'], 'application/octet-stream');
+    assert.equal(xssRes.headers['x-content-type-options'], 'nosniff');
+
+    // 7. Block redirect hops to cloud metadata & self-port, and cap redirect loops
+    const ssrfRedir = await invokeProxyApp(proxyApp, `/api/hls-proxy?url=${encodeURIComponent('https://evil.example/redir-ssrf')}`);
+    assert.equal(ssrfRedir.status, 400);
+    const selfRedir = await invokeProxyApp(proxyApp, `/api/hls-proxy?url=${encodeURIComponent('https://evil.example/redir-self')}`);
+    assert.equal(selfRedir.status, 400);
+    const loopRedir = await invokeProxyApp(proxyApp, `/api/hls-proxy?url=${encodeURIComponent('https://loop.example/a')}`);
+    assert.equal(loopRedir.status, 502);
+
+    // 8. Pass through exact upstream 4xx/5xx status without leaking raw HTML
+    const forbiddenRes = await invokeProxyApp(proxyApp, `/api/hls-proxy?url=${encodeURIComponent('https://dead.example/403.m3u8')}`);
+    assert.equal(forbiddenRes.status, 403);
+    assert.equal(forbiddenRes.body.toString('utf-8'), 'Upstream HTTP 403');
+
+    // 9. Enforce maxBytes on Content-Length header (413) AND mid-stream overflow (destroy)
+    const bigHeaderRes = await invokeProxyApp(proxyApp, `/api/hls-proxy?url=${encodeURIComponent('https://huge.example/header-too-big.ts')}`);
+    assert.equal(bigHeaderRes.status, 413);
+    const bigStreamRes = await invokeProxyApp(proxyApp, `/api/hls-proxy?url=${encodeURIComponent('https://huge.example/stream-too-big.ts')}`);
+    assert.equal(bigStreamRes.destroyed, true, 'oversized streaming body must destroy response');
+
+    webStreamAborted = false;
+    const bigWebStreamRes = await invokeProxyApp(proxyApp, `/api/hls-proxy?url=${encodeURIComponent('https://huge.example/web-stream-too-big.ts')}`);
+    assert.equal(bigWebStreamRes.destroyed, true, 'oversized Web ReadableStream must destroy response');
+    assert.equal(webStreamAborted, true, 'oversized Web ReadableStream must abort upstream signal immediately');
+
+    // 10. Client disconnect aborts upstream fetch immediately
+    hangingAborted = false;
+    await invokeProxyApp(
+      proxyApp,
+      `/api/hls-proxy?url=${encodeURIComponent('https://slow.example/hang.ts')}`,
+      {},
+      (res, resolve) => {
+        setTimeout(() => {
+          res.emit('close');
+          setTimeout(() => resolve({ status: 0, headers: {}, body: Buffer.alloc(0), destroyed: false }), 15);
+        }, 10);
+      }
+    );
+    assert.equal(hangingAborted, true, 'closing client response must abort upstream fetch');
+
+    // 11. Unicode/Thai URL is percent-encoded before setting X-AceDeck-Final-Url header (prevents ERR_INVALID_CHAR)
+    const unicodeRes = await invokeProxyApp(
+      proxyApp,
+      `/api/hls-proxy?url=${encodeURIComponent('https://edge.cdn.example/live/ช่อง3.m3u8')}`
+    );
+    assert.equal(unicodeRes.status, 200);
+    assert.equal(
+      unicodeRes.headers['x-acedeck-final-url'],
+      'https://edge.cdn.example/live/%E0%B8%8A%E0%B9%88%E0%B8%AD%E0%B8%873.m3u8'
+    );
+
+    // 12. Timeout -> 504; generic network error -> 502 without leaking internal error details
+    const timeoutRes = await invokeProxyApp(proxyApp, `/api/hls-proxy?url=${encodeURIComponent('https://timeout.example/live.m3u8')}`);
+    assert.equal(timeoutRes.status, 504);
+    const netErrRes = await invokeProxyApp(proxyApp, `/api/hls-proxy?url=${encodeURIComponent('https://unreachable.example/live.m3u8')}`);
+    assert.equal(netErrRes.status, 502);
+    assert.ok(!netErrRes.body.toString('utf-8').includes('secret-internal-host'), 'must not leak raw error message');
+    assert.ok(releasedCount > 0, 'upstream responses must be released');
+  });
+
+  await asyncTest('WebProxyHlsLoader: rewrites cross-origin HLS URLs to /api/hls-proxy and restores redirected final URL', async () => {
+    const loaderMod = await loadTsModule('src/utils/webProxyHlsLoader.ts');
+    const { shouldProxyHlsUrl, buildHlsProxyUrl, createWebProxyHlsLoader, HLS_FINAL_URL_HEADER } = loaderMod;
+
+    // 1. shouldProxyHlsUrl classification
+    assert.equal(shouldProxyHlsUrl('https://iptv.example.com/live/ch1.m3u8', 'http://127.0.0.1:3069'), true);
+    assert.equal(shouldProxyHlsUrl('http://127.0.0.1:13090/live.m3u8', 'http://127.0.0.1:3069'), true);
+    assert.equal(shouldProxyHlsUrl('http://127.0.0.1:3069/api/hls-proxy?url=https%3A%2F%2Fa.com', 'http://127.0.0.1:3069'), false);
+    assert.equal(shouldProxyHlsUrl('http://127.0.0.1:3069/local.m3u8', 'http://127.0.0.1:3069'), false);
+    assert.equal(shouldProxyHlsUrl('blob:http://127.0.0.1:3069/abc', 'http://127.0.0.1:3069'), false);
+    assert.equal(shouldProxyHlsUrl('data:text/plain,hi', 'http://127.0.0.1:3069'), false);
+
+    // 2. Mock inner DefaultLoader to verify URL rewriting, callback context preservation, and X-AceDeck-Final-Url restoration
+    const calls = [];
+    class MockInnerLoader {
+      constructor() {
+        this.stats = { loaded: 0, total: 0, retry: 0, aborted: false };
+        this.context = null;
+        this.aborted = false;
+        this.destroyed = false;
+      }
+      load(ctx, cfg, cbs) {
+        this.context = ctx;
+        calls.push({ ctx, cfg, cbs });
+      }
+      abort() { this.aborted = true; }
+      destroy() { this.destroyed = true; }
+      getCacheAge() { return 4; }
+      getResponseHeader(n) { return n === 'age' ? '4' : null; }
+    }
+
+    const ProxyLoader = createWebProxyHlsLoader(MockInnerLoader, { pageOrigin: 'http://127.0.0.1:3069' });
+    const instance = new ProxyLoader({});
+    const origCtx = { url: 'https://origin.example/live/master.m3u8', responseType: 'text', rangeStart: 0, rangeEnd: 100 };
+
+    let successRes = null;
+    let successCtx = null;
+    let errorCtx = null;
+    let timeoutCtx = null;
+    instance.load(origCtx, { loadPolicy: {} }, {
+      onSuccess: (res, _stats, ctx) => { successRes = res; successCtx = ctx; },
+      onError: (_err, ctx) => { errorCtx = ctx; },
+      onTimeout: (_stats, ctx) => { timeoutCtx = ctx; },
+    });
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].ctx.url, buildHlsProxyUrl(origCtx.url));
+    assert.equal(calls[0].ctx.rangeStart, 0);
+    assert.equal(calls[0].ctx.rangeEnd, 100);
+    assert.equal(origCtx.url, 'https://origin.example/live/master.m3u8', 'must not mutate caller context');
+    assert.equal(instance.context, origCtx);
+    assert.equal(calls[0].cbs.onProgress, undefined, 'must not define onProgress when caller did not provide it');
+    assert.equal(calls[0].cbs.onAbort, undefined, 'must not define onAbort when caller did not provide it');
+
+    // Simulate XHR onSuccess with redirected X-AceDeck-Final-Url
+    calls[0].cbs.onSuccess(
+      { url: 'http://127.0.0.1:3069/api/hls-proxy?url=...', data: '#EXTM3U', code: 200 },
+      instance.stats,
+      calls[0].ctx,
+      { getResponseHeader: (h) => (h === HLS_FINAL_URL_HEADER ? 'https://cdn-edge.example/v2/playlist.m3u8' : null) }
+    );
+    assert.equal(successRes.url, 'https://cdn-edge.example/v2/playlist.m3u8');
+    assert.equal(successCtx, origCtx);
+
+    // Simulate Fetch Response networkDetails & non-http header rejection (falls back to originalUrl)
+    calls[0].cbs.onSuccess(
+      { url: 'http://127.0.0.1:3069/api/hls-proxy?url=...', data: '#EXTM3U', code: 200 },
+      instance.stats,
+      calls[0].ctx,
+      { headers: new Map([[HLS_FINAL_URL_HEADER, 'javascript:alert(1)']]) }
+    );
+    assert.equal(successRes.url, origCtx.url, 'non-http X-AceDeck-Final-Url must fall back to originalUrl');
+
+    // Simulate Fetch Response networkDetails with valid https X-AceDeck-Final-Url
+    calls[0].cbs.onSuccess(
+      { url: 'http://127.0.0.1:3069/api/hls-proxy?url=...', data: '#EXTM3U', code: 200 },
+      instance.stats,
+      calls[0].ctx,
+      { headers: new Map([[HLS_FINAL_URL_HEADER, 'https://fetch-cdn.example/index.m3u8']]) }
+    );
+    assert.equal(successRes.url, 'https://fetch-cdn.example/index.m3u8');
+
+    // onError & onTimeout must pass original context back to hls.js
+    calls[0].cbs.onError({ code: 403, text: 'Forbidden' }, calls[0].ctx, null, instance.stats);
+    assert.equal(errorCtx, origCtx);
+    calls[0].cbs.onTimeout(instance.stats, calls[0].ctx, null);
+    assert.equal(timeoutCtx, origCtx);
+    assert.equal(instance.getCacheAge(), 4);
+    assert.equal(instance.getResponseHeader('age'), '4');
+
+    // Same-origin URL bypasses proxy completely
+    const sameOriginCtx = { url: 'http://127.0.0.1:3069/already-local.m3u8', responseType: 'text' };
+    const instance2 = new ProxyLoader({});
+    instance2.load(sameOriginCtx, { loadPolicy: {} }, {
+      onSuccess: () => {},
+      onError: () => {},
+      onTimeout: () => {},
+    });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].ctx, sameOriginCtx, 'same-origin URL must pass directly to inner loader');
   });
 
   console.log(`\nUnit tests: ${passed} passed, ${failed} failed\n`);

@@ -2437,6 +2437,87 @@ async function testAuditHardeningAndLocalRoutes() {
   }
 }
 
+async function testHlsProxyEndpoint() {
+  console.log('\n── HLS CORS Proxy Endpoint (/api/hls-proxy) ──');
+
+  // 1. Proxies non-CORS HLS playlist with CORS allow-origin for localhost & defensive headers
+  const playlistRes = await nodeFetch(
+    `${BACKEND_URL}/api/hls-proxy?url=${encodeURIComponent(`${MOCK_SOURCE_URL}/hls-playlist.m3u8`)}`,
+    { headers: { Origin: 'http://localhost:5173' } }
+  );
+  const playlistText = await playlistRes.text();
+  assert(
+    playlistRes.status === 200 &&
+      playlistText.includes('#EXTM3U') &&
+      playlistRes.headers.get('access-control-allow-origin') === 'http://localhost:5173' &&
+      playlistRes.headers.get('x-acedeck-final-url') === `${MOCK_SOURCE_URL}/hls-playlist.m3u8` &&
+      playlistRes.headers.get('x-content-type-options') === 'nosniff',
+    'GET /api/hls-proxy serves upstream HLS playlist with localhost CORS & X-AceDeck-Final-Url',
+    `status=${playlistRes.status}, final=${playlistRes.headers.get('x-acedeck-final-url')}`
+  );
+
+  // 2. Follows safe relative redirect and returns final redirected URL in X-AceDeck-Final-Url
+  const redirRes = await nodeFetch(
+    `${BACKEND_URL}/api/hls-proxy?url=${encodeURIComponent(`${MOCK_SOURCE_URL}/hls-redirect-rel.m3u8`)}`
+  );
+  const redirText = await redirRes.text();
+  assert(
+    redirRes.status === 200 &&
+      redirText.includes('variant/media.m3u8') &&
+      redirRes.headers.get('x-acedeck-final-url') === `${MOCK_SOURCE_URL}/nested/sub/master.m3u8`,
+    'GET /api/hls-proxy follows safe redirect and exposes resolved X-AceDeck-Final-Url',
+    `status=${redirRes.status}, final=${redirRes.headers.get('x-acedeck-final-url')}`
+  );
+
+  // 3. Streams binary MPEG-TS segment intact
+  const segRes = await nodeFetch(
+    `${BACKEND_URL}/api/hls-proxy?url=${encodeURIComponent(`${MOCK_SOURCE_URL}/hls-seg1.ts`)}`
+  );
+  const segBuf = Buffer.from(await segRes.arrayBuffer());
+  assert(
+    segRes.status === 200 &&
+      segRes.headers.get('content-type') === 'video/mp2t' &&
+      segBuf.length === 128 * 1024 &&
+      segBuf[0] === 0x47,
+    'GET /api/hls-proxy streams binary MPEG-TS segment intact',
+    `status=${segRes.status}, ct=${segRes.headers.get('content-type')}, bytes=${segBuf.length}`
+  );
+
+  // 4. Passes through upstream 403 status cleanly (/hls-seg-403.ts returns 403; /hls-blocked.m3u8 returns 200 playlist)
+  const blockedRes = await nodeFetch(
+    `${BACKEND_URL}/api/hls-proxy?url=${encodeURIComponent(`${MOCK_SOURCE_URL}/hls-seg-403.ts`)}`
+  );
+  const blockedText = await blockedRes.text();
+  assert(
+    blockedRes.status === 403 && blockedText === 'Upstream HTTP 403',
+    'GET /api/hls-proxy passes through upstream HTTP 403 status',
+    `status=${blockedRes.status}, body=${blockedText}`
+  );
+
+  // 5. Blocks SSRF redirect (302 -> cloud metadata) and self-proxy loopback targets (including 127.0.0.2 & IPv4-mapped IPv6)
+  const ssrfRedirRes = await nodeFetch(
+    `${BACKEND_URL}/api/hls-proxy?url=${encodeURIComponent(`${MOCK_SOURCE_URL}/hls-redirect-ssrf.m3u8`)}`
+  );
+  assert(
+    ssrfRedirRes.status === 400,
+    'GET /api/hls-proxy blocks SSRF redirect to cloud metadata with HTTP 400',
+    `status=${ssrfRedirRes.status}`
+  );
+
+  const selfProxyRes = await nodeFetch(
+    `${BACKEND_URL}/api/hls-proxy?url=${encodeURIComponent(`${BACKEND_URL}/api/store`)}`
+  );
+  const mappedSelfUrl = `http://[::ffff:127.0.0.1]:${BACKEND_PORT}/api/store`;
+  const mappedSelfRes = await nodeFetch(
+    `${BACKEND_URL}/api/hls-proxy?url=${encodeURIComponent(mappedSelfUrl)}`
+  );
+  assert(
+    selfProxyRes.status === 400 && mappedSelfRes.status === 400,
+    'GET /api/hls-proxy blocks self-proxy to AceDeck own port (127.0.0.1 & IPv4-mapped IPv6) with HTTP 400',
+    `self=${selfProxyRes.status}, mapped=${mappedSelfRes.status}`
+  );
+}
+
 async function main() {
   console.log('╔══════════════════════════════════════════════════╗');
   console.log('║   AceDeck E2E Backend Test Suite (Node 16)      ║');
@@ -2480,6 +2561,7 @@ async function main() {
     await testAceStreamProberAndPreflightEdgeCases();
     await testStoreSanitizationOnLoadAndCurate();
     await testAuditHardeningAndLocalRoutes();
+    await testHlsProxyEndpoint();
     await testDiskMigrationAndCorruptRecovery();
 
     // ── Report ──

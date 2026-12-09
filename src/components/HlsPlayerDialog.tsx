@@ -23,7 +23,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
-import { isNativeAndroid } from '@/native/platform';
+import { isNativeAndroid, isNativePlatform } from '@/native/platform';
 
 export interface HlsBackupOption {
   cidIndex: number;
@@ -57,7 +57,7 @@ export interface HlsPlayerDialogProps {
 type PlayerStatus = 'loading' | 'ready' | 'playing' | 'error';
 
 const DEFAULT_PLAYBACK_ERROR =
-  'ไม่สามารถเล่นสตรีมนี้ในเบราว์เซอร์ได้ (ต้นทางอาจติด CORS หรือออฟไลน์)';
+  'ไม่สามารถเล่นสตรีมนี้ในเบราว์เซอร์ได้ (ต้นทางอาจออฟไลน์ ถูกบล็อกภูมิภาค หรือรูปแบบไม่รองรับ)';
 const AUDIO_ONLY_ERROR = 'สตรีมนี้มีแต่เสียง ไม่มีภาพ (Audio-only)';
 
 const MAX_NETWORK_RECOVERIES = 2;
@@ -311,12 +311,17 @@ export const HlsPlayerDialog: React.FC<HlsPlayerDialogProps> = ({
         if (!active) return;
 
         if (Hls.isSupported()) {
-          // On native Android, wrap default XHR loader with CapacitorHttp fallback for CORS-blocked IPTV streams
+          // On native Android, wrap default XHR loader with CapacitorHttp fallback for CORS-blocked IPTV streams.
+          // On desktop web, route cross-origin HLS requests through AceDeck's local /api/hls-proxy to bypass CORS.
           let loader = Hls.DefaultConfig.loader;
           if (isNativeAndroid()) {
             const { createCapacitorHlsLoader } = await import('@/native/capacitorHlsLoader');
             if (!active) return;
             loader = createCapacitorHlsLoader(Hls.DefaultConfig.loader);
+          } else if (!isNativePlatform()) {
+            const { createWebProxyHlsLoader } = await import('@/utils/webProxyHlsLoader');
+            if (!active) return;
+            loader = createWebProxyHlsLoader(Hls.DefaultConfig.loader);
           }
           // Stability-tuned live buffering: liveSyncDurationCount=2 stays inside short CDN windows
           // while lowLatencyMode=false + 30s maxBuffer prevents micro-stutters on public IPTV
